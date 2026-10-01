@@ -105,8 +105,11 @@ surfaces now make the posture obvious at a glance:
   `seclog` so you run one command instead of six.
 - **zsh login banner** — one line at session start: `✓ hardened …` or
   `⚠ INSTALL MODE — …`. Shown once per login session.
-- **conky HEALTH panel** — the top two rows are `hardening` (green when
+- **HEALTH panel** — the top two rows are `hardening` (green when
   hardened, yellow in install mode) and `disk crypto` (LUKS on `/`).
+  Rendered by the conky window on the i3 path and by the
+  `org.dotfiles.securitypanel` desktop widget on the plasma path —
+  same checks, same helpers, same state files.
 
 These read a world-readable marker `/etc/dotfiles-hardened` (written by
 `harden`, removed by `unharden`) — necessary because the narrow sudoers
@@ -511,24 +514,31 @@ audit" for the same pattern). For full USB lockdown look at
 
 ---
 
-## Conky security monitoring (always-on, top-right of screen)
+## Security monitoring (always-on, top-right of screen)
 
-Conky's three security-oriented panels run continuously while you're
-logged in. They're not a replacement for proper EDR — they're cheap
-visual indicators that complement auditd's forensic log, and the same
-checks are also available from the CLI via `scripts/audit.sh` and
+The three security-oriented panels run continuously while you're
+logged in — as the conky HEALTH panel on the i3 path and as the
+`org.dotfiles.securitypanel` desktop widget on the plasma path (see
+[`readme/plasma.md`](plasma.md) → "Security panel widget"). Same
+checks, same helper scripts — still under `~/.config/conky/`, the
+directory name is retained so both desktops and the poller service
+share one data layer — and the same state files. They're not a
+replacement for proper EDR — they're cheap visual indicators that
+complement auditd's forensic log, and the same checks are also
+available from the CLI via `scripts/audit.sh` and
 `scripts/dotfiles-doctor.sh` (see [`readme/system.md`](system.md) →
 "Drift monitoring" and "Security monitoring").
 
 ### HEALTH panel — `~/.config/conky/health.py`
 
-Eighteen checks total, of which these four are the security stack:
+Twenty-five checks total (the `CHECKS` list in `health.py`), of which
+these four are the security stack:
 
 | Check | What it tracks | Conky label |
 |---|---|---|
 | `check_critical_file_drift` | sha256 of `/etc/passwd`, `/etc/shadow`, `/etc/sudoers`, every file under `/etc/sudoers.d/`, `~/.ssh/authorized_keys`, systemd unit files, `/etc/cron.d/` against a stored baseline. Any change is BAD. | `critical files` |
 | `check_recent_sudo_invocations` | Successful `sudo` invocations in the last 24 h (from auth.log / journal). Pure visibility — high count isn't BAD by itself, but a spike when you weren't sudo'ing is. Distinct from the existing `failed sudo 24h` counter (which tracks **failed** sudo attempts, the brute-force indicator). | `sudo ok 24h` |
-| `check_suid_drift` | Full-rootfs SUID/SGID inventory. New SUID binary appearing between runs is BAD. Cached for 23 h to avoid re-`find /` every conky cycle (the scan is ~seconds even with hot cache). | `suid drift` |
+| `check_suid_drift` | Full-rootfs SUID/SGID inventory. New SUID binary appearing between runs is BAD. Cached for 23 h to avoid re-`find /` every poll cycle (the scan is ~seconds even with hot cache). | `suid drift` |
 | `check_parent_anomaly` | Walks the process tree looking for interactive shells whose parent is a long-running daemon (`sshd`, `cron`, `apache2`, etc.) — the canonical post-exploit reverse-shell pattern. | `parent anomaly` |
 
 The baselines live next to the conky configs:
@@ -895,11 +905,12 @@ even when half the manifests also happen to be stale. `--strict-fresh`
 promotes stale → exit 2 for crons that want stale dates treated as
 hard failures. The same exit codes feed `scripts/audit.sh`'s `pins`
 pseudo-baseline row, `scripts/dotfiles-doctor.sh`'s new SUPPLY CHAIN
-section (between DRIFT and SYSTEM), and the conky HEALTH overlay's
-`supply chain` row (`check_pins()` in
+section (between DRIFT and SYSTEM), and the HEALTH overlay's
+`supply chain` row — conky panel on i3, securitypanel widget on
+plasma (`check_pins()` in
 [`~/.config/conky/health.py`](../config/conky/health.py): green = all
 fresh, yellow = N stale, red = N failed, dim when the script is missing
-/ timed out — see "Conky security monitoring" below).
+/ timed out — see "Security monitoring" below).
 
 ### Periodic refresh, no auto-commit
 

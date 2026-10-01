@@ -200,6 +200,7 @@ def _refresh_integrity(st: dict, path: Path) -> int:
     except OSError:
         mtime_ns = 0
     st["integrity"] = {
+        "path": str(path),
         "sha256": hashlib.sha256(data).hexdigest(),
         "size": len(data),
         "mtime_ns": mtime_ns,
@@ -296,6 +297,12 @@ def _detect(st: dict, path: Path, tier: int) -> list[dict]:
     """
     base = st.get("integrity")
     if not base:
+        return []
+    if base.get("path") != str(path):
+        # The baseline belongs to a DIFFERENT log file — a tier switch
+        # (harden flips Tier-1→Tier-2, unharden flips back).  Comparing
+        # across files would emit a spurious "log edited" event; the
+        # next verify/append re-baselines on the new path.
         return []
     try:
         live = path.read_bytes()
@@ -512,10 +519,12 @@ def verify() -> tuple[str, str]:
             n_events = live.count(b"\n")
 
             st = _load_state()
-            if not st.get("integrity"):
-                # First sight of this log → trust current content as the
-                # baseline.  We can't retroactively prove the past; Tier-2
-                # +a covers the offline/no-watcher window.
+            base = st.get("integrity")
+            if not base or base.get("path") != str(path):
+                # First sight of this log (or a tier switch away from the
+                # file the baseline was taken from) → trust current content
+                # as the baseline.  We can't retroactively prove the past;
+                # Tier-2 +a covers the offline/no-watcher window.
                 _refresh_integrity(st, path)
                 _save_state(st)
                 return ("dim", f"baseline ({n_events})")

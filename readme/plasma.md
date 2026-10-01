@@ -1,6 +1,6 @@
 # Plasma 6 / Wayland desktop path
 
-The cyberpunk dotfiles ship a second desktop stack — KDE Plasma 6 on Wayland — alongside the original i3 / X11 stack. Both paths share the same shell stack (alacritty, nvim, tmux, zsh + oh-my-zsh + starship), the same wallpaper PNG, and the same conky overlay. The only thing that changes is the WM/DM/compositor and a few audio/clipboard pieces.
+The cyberpunk dotfiles ship a second desktop stack — KDE Plasma 6 on Wayland — alongside the original i3 / X11 stack. Both paths share the same shell stack (alacritty, nvim, tmux, zsh + oh-my-zsh + starship), the same wallpaper PNG, and the same monitoring data layer (the conky window on i3; the security panel widget on plasma — see [Security panel widget](#security-panel-widget) below). The only thing that changes is the WM/DM/compositor and a few audio/clipboard pieces.
 
 ## When to pick which
 
@@ -269,15 +269,139 @@ The cyberpunk dotfiles do **not** install Polonium, Bismuth, Krohnkite, or any o
 
 The four-virtual-desktop + Meta-prefix workflow above already gives i3-style window placement at the desktop granularity; floating window placement is the one remaining behavioural gap. If a future Debian release ships Polonium (or you install it manually), add `polonium` to `DESKTOP_PLASMA_PACKAGES` and document its Meta-binding claims here before re-running deploy.
 
-## Conky — yes, it still works
+## Conky — replaced on this path by the security panel widget
 
-Conky is X11-only. Under plasma it runs via XWayland with two adjustments handled automatically by the deploy phase:
+The i3 path runs the conky hardware-monitor window; the plasma path does
+**not**. The top-right slot conky used to occupy is now the native
+**security panel widget** (`org.dotfiles.securitypanel`) — same data,
+native Plasma chrome. On every `deploy` the conky desktop integration is
+retired (detection-based, idempotent — a second run finds nothing and is
+a no-op):
 
-1. `patch_conky_window_type` swaps `own_window_type='override'` to `'normal'` in the deployed `~/.config/conky/conky.conf`. **Both `'override'` and `'desktop'` get mapped by KWin's XWayland bridge into a stacking layer below plasmashell's desktop wallpaper layer** — the conky process keeps running (you see it in `ps`) but the window is buried, looking like a crash. A managed `'normal'` window with a kwin rule pinning it below is the only combination that actually renders on Plasma + Wayland.
-2. `~/.config/kwinrulesrc` ships a window rule matching `WM_CLASS=Conky` that forces below + skip-taskbar / skip-switcher / skip-pager + no-border + no-focus + all-desktops. This is what keeps the now-managed window from stealing focus, showing in the taskbar, or floating above other apps.
-3. `~/.config/autostart/conky.desktop` (XDG autostart, `OnlyShowIn=KDE`) launches conky on every plasma login.
+- `~/.config/autostart/conky.desktop` (the old plasma autostart) is removed;
+  any *other* `conky*.desktop` entry is left alone and warned about.
+- the `conky-desktop-pin` rule is removed from `~/.config/kwinrulesrc`
+  (the old KWin below/skip-taskbar pin for the XWayland window) — surgically:
+  other rules in the file, and the `count=`/`rules=` bookkeeping, are
+  preserved, so the file stays valid KConfig.
+- `own_window_type='normal'` in `~/.config/conky/conky.conf` (the old
+  plasma patch residue — under KWin XWayland, `'override'`/`'desktop'`
+  both mapped below the wallpaper layer and the window went invisible) is
+  restored to the repo state `'override'`.
+- a running `conky` process is stopped (best-effort `pkill`).
 
-Same `conky.conf` file is used by both desktops; only the deployed copy is patched. The repo source stays at `'override'` so the i3 path keeps working unchanged.
+What is deliberately **not** removed: the `conky-all` package and
+`~/.config/conky/`. The python helpers there (`health.py`, `netstat.py`,
+`listenports.py`, `network.py`, `gpu.py`, …) are the widget's data layer,
+and keeping the package means switching back (`setup --i3`) works without
+package surgery. The i3 path still runs conky exactly as before —
+see [readme/conky.md](conky.md).
+
+## Security panel widget
+
+The top-right dashboard is a native Plasma desktop widget, not an
+XWayland window. It renders the same monitoring data the conky panel
+did, with colours from the CyberpunkCyan theme roles (the QML ships no
+hex colours of its own).
+
+### How the data reaches the widget
+
+QML cannot run processes, so a **poller user service**
+(`dotfiles-security-panel.service`, enabled at install and started by
+systemd at login) bridges the shell helpers and the widget:
+
+```
+~/.config/conky/*.py helpers (per-section cadence: network / gpu /
+disk / system every 5 s tick, connections 6 s, listening 9 s,
+cpu_temp / clipboard 10 s, health 30 s)
+        │  every 5 s (ticks grid-aligned to 5 s wall boundaries)
+        ▼
+dotfiles-security-panel.service → poller.py (aggregator)
+        │  atomic writes
+        ▼
+$XDG_RUNTIME_DIR/dotfiles/security-panel.json            (0600; verification copy)
+$XDG_RUNTIME_DIR/dotfiles/security-panel-data-c<cell>.qml (one per 5 s cell)
+        │  cell = floor(ts / 5) — written exactly once, pruned to the
+        │  3-cell window the widget probes
+        ▼  Loader candidates c, c−1, c−2; strictly-newest ts wins
+org.dotfiles.securitypanel (desktop containment [1], top-right)
+```
+
+Why per-cell files at all: the QQmlEngine caches a compiled QML wrapper
+by its resolved path, so re-loading the *same* path never re-reads the
+document. Giving every document a path that was never compiled before
+makes the cache key work for us instead of against us. Poller
+(`time.time()`) and widget (`Date.now()`) derive the same cell from the
+same system clock — no pointer file, no discovery step, no shared state.
+
+Expected behaviours (by design, not bugs):
+
+- **Journal noise** — `plasmashell` logs
+  `file:///run/user/<uid>/dotfiles/security-panel-data-c<N>.qml:
+  No such file or directory` lines. That is the candidate-window race:
+  a widget tick landing within ~1–4 s of a cell boundary probes cell c
+  before the poller's grid-aligned write lands, then falls through to
+  c−1/c−2, which hold the last good document. Data age stays well
+  under the 15 s stale threshold.
+- **Stale indicator** — if the poller dies or stops advancing, the
+  widget keeps the last good document and shows a stale note after
+  15 s.
+- **1366×768** — the CONNECTIONS section's tail can clip (fixed-height
+  document at the smallest supported resolution; larger resolutions
+  show it fully).
+
+### Sections
+
+SYSTEM (host/OS/uptime/load/CPU°) · HEALTH (25 checks — the same set as
+the conky panel; see [readme/security.md](security.md) → "Security
+monitoring") · CLIPBOARD · GPU (only when a GPU reports) · DISK (mounts
++ bars + I/O) · NETWORK (interfaces + ▲/▼ rates) · LISTENING PORTS
+(proto :port process, three severity styles) · CONNECTIONS (per-
+connection direction/remote/process/bandwidth, collapsed with "…N more").
+The i3 panel's NEW PROCESSES / TOP PROCESSES sections have no widget
+equivalent in v1.
+
+### Placement and geometry
+
+Installed top-right on the desktop (where conky sat), seeded by
+`local_setup.sh` into `~/.config/plasma-org.kde.plasma.desktop-appletsrc`
+with a multi-resolution `ItemGeometries` matrix. Entries are
+pre-normalized — 16-unit grid multiples the shell's restart
+normalization round-trips unchanged:
+
+```
+right_units = round_half_up(W / (16·Sx)) · 16
+gh_units    = floor((H − 88) / (16·Sy)) · 16   # 88 = 28 px top + 60 px panel
+w_units     = round_half_up(496 / Sx / 16) · 16  # 496 px widget width
+entry       = (right_units − w_units, 0, w_units, gh_units, 0)
+```
+
+`Sx`/`Sy` are the desktop grid step in px per grid unit (1 on the test
+rig; other displays can differ, which is why the placement is
+resolution-matrixed rather than single-position). Behaviour by context:
+
+| Deploy context | What runs |
+|---|---|
+| appletsrc absent (fresh install, session down) | a one-shot, self-disarming first-login autostart (`~/.config/autostart/dotfiles-securitypanel-placement.desktop` + `~/.local/share/dotfiles/securitypanel/seed-placement.{py,sh}`) seeds the standard Sx=Sy=1 matrix at the first plasma login (it never fabricates the appletsrc itself, so the factory panel layout survives first login) |
+| appletsrc present, session down | standard Sx=Sy=1 matrix seeded offline |
+| appletsrc present, session up, widget already placed | the grid step is measured empirically — the widget is moved to two probe slots (496×160 at (64,0) and (224,80) grid units, both 16-unit fixed points), a full-screen shot is taken at each, the diff's changed-pixel bbox (union of the two slots: 656×240 grid units) yields `Sx = round(bw/656)`, `Sy = round(bh/240)` with sanity gates, and the matrix is written from the live resolution. A collision guard aborts if another applet overlaps the probe slots. Any failure aborts to the standard matrix and logs why — the standard matrix is always a safe fallback because the shell's restart normalization self-corrects the live row once |
+
+Right-click → **Configure Security Panel…** → *Use built-in mock data*
+renders the bundled mock document (UI development / verification without
+the poller); stored per-applet in appletsrc
+(`[Containments][1][Applets][N][Configuration] mockMode=true`).
+
+### Uninstall
+
+```bash
+systemctl --user disable --now dotfiles-security-panel
+kpackagetool6 -t Plasma/Applet -r org.dotfiles.securitypanel
+```
+
+then remove the widget from the desktop (right-click → Remove) or delete
+its `[Containments][1][Applets][N]` block and `Applet-N:` geometry
+entries from the appletsrc. `~/.config/conky/` and `conky-all` remain —
+they are shared with the i3 path.
 
 ## Lock screen
 
@@ -344,7 +468,8 @@ Alacritty ships with `decorations = "full"`, requesting server-side decorations 
 - **Black screen after reboot on the 3080 Ti** — `nvidia-drm.fbdev=1` and / or the early-KMS modules didn't make it onto the cmdline. Run `cat /proc/cmdline` and `lsinitramfs /boot/initrd.img-$(uname -r) | grep nvidia`. Re-run `./local_setup.sh install --plasma --nvidia` and reboot.
 - **Resume from suspend leaves garbled textures** — `NVreg_PreserveVideoMemoryAllocations=1` isn't in effect. Check `cat /etc/modprobe.d/nvidia-power-management.conf` and `lsmod | grep nvidia`. Re-run `add_nvidia_pm_options` via `./local_setup.sh install --plasma`.
 - **SDDM doesn't appear at boot — text console only** — lightdm and sddm both enabled. `sudo systemctl disable lightdm`, then `sudo systemctl enable sddm`, reboot. The deploy phase does this, but if it raced you may need to manually fix once.
-- **Conky window invisible under plasma (process running per `ps`)** — the window-type patch didn't run, or didn't run with the new value. `grep own_window_type ~/.config/conky/conky.conf` should show `'normal'`. If it still shows `'override'` or `'desktop'`, re-run `./local_setup.sh deploy --plasma` and then `~/.config/conky/launch.sh` to relaunch. Verify the kwin rule is loaded: `grep -A1 conky-desktop-pin ~/.config/kwinrulesrc` should show `below=true belowrule=2`.
+- **Security panel widget empty / stuck on "waiting for data"** — the poller user service isn't producing documents: `systemctl --user status dotfiles-security-panel` and `journalctl --user -u dotfiles-security-panel -n 20`. The service aggregates the helpers in `~/.config/conky/` and imports them as siblings — a *partial* deploy of that directory (one helper missing) makes every tick fail with `AttributeError`. `security-panel-data-c*.qml: No such file or directory` lines in the *plasmashell* journal are by design (candidate-window race; see the Security panel widget section above) — they are not the error to chase.
+- **Security panel widget data frozen, stale note after 15 s** — the poller stopped advancing: `ls -l --time-style=full-iso $XDG_RUNTIME_DIR/dotfiles/` should show `security-panel.json` (0600) rewritten every ~5 s. If the service is dead, `systemctl --user restart dotfiles-security-panel`; the widget re-converges within ~15 s.
 - **Plasma network applet doesn't show wifi networks / current connection** — almost always means a *standalone* `wpa_supplicant.service` is still running and holding the wifi device, leaving NetworkManager's view of it as `unavailable`. Diagnose with `nmcli device status` (look for `wifi unavailable`) and `systemctl is-active wpa_supplicant`. Fix: `./scripts/take-over-wifi.sh` (interactive — backs up `/etc/network/interfaces`, stops + disables wpa_supplicant, drops a NM `conf.d` snippet, restarts NM, prompts for SSID + PSK). The installer auto-runs this at the end of `setup` when creds are recoverable from `/etc/network/interfaces`; manual run is required when they aren't (e.g. fresh Debian install with wifi configured by `nmtui` only). After the takeover the plasma-nm tray icon populates correctly within seconds.
 - **Hotkeys (Meta+Return / Meta+1..4 / Meta+Q / Meta+. / Meta+,) not working** — kglobalaccel didn't pick up the new shortcuts. On Plasma 6 Wayland kglobalaccel runs inside `kwin_wayland`, so `kquitapp6 kglobalaccel` does NOT work (there's no separate daemon). Either log out / back in, or live-reload by re-running `~/.config/plasma/apply-theme.sh` — the dbus-send loop at the bottom of the script pushes every binding via `org.kde.KGlobalAccel.setShortcut` with flag=4 (NoAutoloading). If only Meta+1..4 or Meta+Q is broken specifically, plasmashell's `activate task manager entry N` / `manage activities` bindings clawed back the key — re-running `apply-theme.sh` clears them again. If Meta+. is broken, the Emoji Selector `_launch` re-took the key for the same reason.
 - **Panel didn't shrink / autohide** — `qdbus6` missing or `apply-theme.sh` couldn't reach plasmashell. `dpkg -s qdbus-qt6` should show `Status: install ok installed`; if not, `sudo apt install qdbus-qt6` then `~/.config/plasma/apply-theme.sh`.

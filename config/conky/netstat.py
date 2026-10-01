@@ -32,14 +32,37 @@ so the panel still gives a one-glance "is anything weird happening?".
 
 Listening/bound-only sockets are excluded — they're shown by the
 LISTENING PORTS section (listenports.py) of the same conky panel.
+
+Data-layer split (2026-09): the top-level script flow is now collect()
+— it parses ss, diffs the byte counters, persists state, detects
+beacons, sorts, and splits individual/collapsed, returning a structured
+result.  render_conky() rebuilds the EXACT stdout the old script printed
+from renderer-internal strings collect() captured, so `python3
+netstat.py` is byte-identical to the pre-split script.  The Plasma
+security-panel aggregator (securitypanel_data.py) imports collect() with
+its own state_dir so the widget and the i3 panel never share the
+netstat_bw state file.  Side effects (state write, seclog.note) stay in
+collect().
 """
-import subprocess, re, sys, json, os, time, ipaddress, statistics
+import subprocess, re, json, os, time, ipaddress, statistics
 
 # Bumped from 12 to 28 after the conky NEW PROCESSES + TOP PROCESSES
 # blocks were retired — CONNECTIONS now fills the bottom of the panel.
 # 28 fits comfortably in conky's default panel height at JetBrainsMono
 # size 8.  If the panel ever wraps off-screen, drop this number.
+# This cap governs the CONKY text rows (_row_lines / _collapsed_lines,
+# i3 path) only — see MAX_SHOW_JSON below.
 MAX_SHOW = 28
+
+# JSON row budget for the Plasma securitypanel widget (2026-09-26):
+# the widget now fills the screen height (main.qml sizes off
+# plasmoid.availableHeight; appletsrc ItemGeometries give ~full-height
+# applets per resolution), so its CONNECTIONS list can show far more
+# than the fixed-height conky window did.  64 individual rows +
+# collapsed summaries; the "…N more" note covers the rest, and any
+# overflow on a short screen just clips at the bottom (transparent
+# backing, same as conky's overflow behaviour).
+MAX_SHOW_JSON = 64
 
 # Anomaly thresholds.  Tunable here; not exposed as env vars yet.
 NEW_HIGHLIGHT_SECONDS = 10 * 60   # ★ marker fades after this long
@@ -85,17 +108,21 @@ COLLAPSE_PROCS: set[str] = {
 # could read.  XDG_RUNTIME_DIR is exactly /run/user/$UID (created by
 # logind, mode 0700, wiped at logout).  Falls back to ~/.cache/conky
 # on systems without logind.
-def _state_path() -> str:
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime:
-        base = os.path.join(runtime, "conky")            # /run/user/$UID/conky
+def _state_path(state_dir: str | None = None) -> str:
+    """Resolve the byte-counter state file.  `state_dir` (the aggregator's
+    cache dir) wins; None → today's conky defaults, in the same priority
+    order as before the split.  The dir is created 0700."""
+    if state_dir is not None:
+        base = str(state_dir)
     else:
-        base = os.path.join(os.path.expanduser("~/.cache"), "conky")
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if runtime:
+            base = os.path.join(runtime, "conky")            # /run/user/$UID/conky
+        else:
+            base = os.path.join(os.path.expanduser("~/.cache"), "conky")
     os.makedirs(base, mode=0o700, exist_ok=True)
     return os.path.join(base, "netstat_bw")
 
-
-STATE = _state_path()
 
 def fmt_rate(bps):
     if bps <= 0:
@@ -260,260 +287,385 @@ def parse_ss(flags, proto, keep_states):
         i += 1
     return conns
 
-now   = time.time()
-conns = parse_ss(["-ta"], "TCP", keep_states={"ESTAB"})
-conns += parse_ss(["-ua"], "UDP", keep_states={"UNCONN", "ESTAB"})
-conns += parse_ss(["-wa"], "ICM", keep_states={"UNCONN", "ESTAB"})
 
-# Load previous snapshot.  Schema:
-#   {"time": <epoch>,
-#    "conns":   {key: [sent, recv, first_seen]},
-#    "history": {triple_key: [epoch, epoch, ...]}}
-# Older snapshots (pre-first-seen) have 2-element conn lists, and even
-# older ones lack "history" entirely — we tolerate both so an upgrade
-# doesn't lose byte-rate continuity OR force a beacon-state rebuild.
-prev = {}
-prev_history: dict[str, list[float]] = {}
-try:
-    with open(STATE) as f:
-        data = json.load(f)
-        prev         = data.get("conns", {})
-        prev_history = data.get("history", {}) or {}
-        prev_time    = data.get("time", now)
-except Exception:
-    prev_time = now
+def collect(state_dir: str | None = None) -> dict:
+    """Parse ss, diff the byte counters, persist state, detect beacons,
+    sort, and split individual/collapsed — everything the top-level script
+    used to do — and return a structured result.
 
-dt = max(now - prev_time, 0.1)
+    Return shape (renderer-internal `_`-prefixed fields are stripped from
+    the JSON by the aggregator):
+        empty         bool — no active connections
+        summary       {total, public, long, new, beacon}  (ALL conns)
+        rows          per individual connection: marker, proto (lowercase
+                      tcp/udp/icm), dir ("<"|"<>"), lport, raddr,
+                      up_rate/down_rate (bytes/s raw), up_human/down_human,
+                      age_s (float), age_str, proc, sev (ok/warn/bad)
+        collapsed     per folded process: proc, count, public, new,
+                      up_human, down_human
+        truncated     connections hidden by MAX_SHOW_JSON (plasma budget)
+        _header       the rendered Σ summary line
+        _row_lines    the rendered row strings (in display order)
+        _collapsed_lines  the rendered collapsed summary strings
 
-# Build the new snapshot.  For each currently-active conn, carry the
-# old `first_seen` forward if we've seen this key before; otherwise
-# stamp it as new.  Connections that aren't in `conns` this poll are
-# simply dropped — no history of closed connections is retained.
-#
-# A conn is "newly-appeared" (worth logging an event for beacon
-# detection) when it wasn't in the previous poll's conns map.  That's
-# exactly the case where we'd stamp first_seen = now, so we hook in
-# there.  The triple key is (remote_ip, dest_port, proc) — coarser than
-# the full conn key so periodic-reconnect patterns collapse to one row.
-new_conns_state = {}
-new_history: dict[str, list[float]] = {key: list(ts) for key, ts in prev_history.items()}
-# Track which triples already got an event THIS poll — a process that
-# fans out N parallel sockets in one wave is still ONE callback for
-# beacon-cadence purposes.  Without this, 8 simultaneous conns smear
-# 8 timestamps onto `now` and destroy the regularity signal.
-triples_logged_this_poll: set[str] = set()
-for c in conns:
-    old = prev.get(c["key"])
-    if old and len(old) >= 3:
-        first_seen = old[2]
-        is_newly_appeared = False
-    else:
-        first_seen = now
-        is_newly_appeared = True
-    new_conns_state[c["key"]] = [c["sent"], c["recv"], first_seen]
-    c["age"]        = now - first_seen
-    c["is_new"]     = c["age"] < NEW_HIGHLIGHT_SECONDS
-    c["is_long"]    = c["age"] >= LONG_LIVED_SECONDS
-    # Use the bare remote IP (no port, untruncated) — see parse_ss for
-    # why c["raddr"] is unsafe here.
-    c["is_public"]  = not is_private(c["rip"])
+    Side effects (state file write + seclog.note) run here, in the same
+    order as the original top-level script.
+    """
+    state = _state_path(state_dir)
 
-    # Dest port stays constant across a beacon's repeated callbacks,
-    # but the local source port is randomized on each new socket — so
-    # we MUST key on rport+rip+proc and not on c["key"].
-    triple = f"{c['rip']}|{c['rport']}|{c['proc']}"
-    c["triple"] = triple
-    if is_newly_appeared and triple not in triples_logged_this_poll:
-        triples_logged_this_poll.add(triple)
-        hist = new_history.setdefault(triple, [])
-        hist.append(now)
-        # Cap per-triple history — only the recent cadence matters; older
-        # events get crowded out by the same regularity test we'd run anyway.
-        if len(hist) > BEACON_HISTORY_MAX:
-            del hist[:-BEACON_HISTORY_MAX]
+    now = time.time()
+    conns = parse_ss(["-ta"], "TCP", keep_states={"ESTAB"})
+    conns += parse_ss(["-ua"], "UDP", keep_states={"UNCONN", "ESTAB"})
+    conns += parse_ss(["-wa"], "ICM", keep_states={"UNCONN", "ESTAB"})
 
-# TTL-prune triples whose newest event is older than BEACON_HISTORY_TTL.
-# Without this the file grows monotonically for any host you ever talked
-# to, and the noise floor for "regularity" rises until nothing alerts.
-new_history = {
-    k: ts for k, ts in new_history.items()
-    if ts and (now - ts[-1]) < BEACON_HISTORY_TTL
-}
-
-# Hard-cap by count too — if some pathological case (e.g. tor exit
-# rotation) blows past TTL pruning we still want the file under ~50KB.
-# Keep the most-recently-active triples since those are the only ones
-# beacon detection could still fire on.
-if len(new_history) > BEACON_HISTORY_CAP:
-    ordered = sorted(new_history.items(), key=lambda kv: kv[1][-1], reverse=True)
-    new_history = dict(ordered[:BEACON_HISTORY_CAP])
-
-# Compute the set of currently-beaconing triples.  Coefficient of
-# variation (stdev/mean) under BEACON_CV_THRESHOLD = "too regular for a
-# human-driven workload".  We also skip very-frequent triples since
-# DNS/NTP/metrics scrapes naturally look periodic but aren't C2.
-beaconing: set[str] = set()
-for triple, ts in new_history.items():
-    if len(ts) < BEACON_MIN_EVENTS:
-        continue
-    intervals = [ts[i] - ts[i - 1] for i in range(1, len(ts))]
-    if not intervals:
-        continue
-    mean_iv = statistics.fmean(intervals)
-    if mean_iv < BEACON_MIN_MEAN_SECS:
-        continue
+    # Load previous snapshot.  Schema:
+    #   {"time": <epoch>,
+    #    "conns":   {key: [sent, recv, first_seen]},
+    #    "history": {triple_key: [epoch, epoch, ...]}}
+    # Older snapshots (pre-first-seen) have 2-element conn lists, and even
+    # older ones lack "history" entirely — we tolerate both so an upgrade
+    # doesn't lose byte-rate continuity OR force a beacon-state rebuild.
+    prev = {}
+    prev_history: dict[str, list[float]] = {}
     try:
-        cv = statistics.stdev(intervals) / mean_iv
-    except statistics.StatisticsError:
-        continue
-    if cv < BEACON_CV_THRESHOLD:
-        beaconing.add(triple)
+        with open(state) as f:
+            data = json.load(f)
+            prev         = data.get("conns", {})
+            prev_history = data.get("history", {}) or {}
+            prev_time    = data.get("time", now)
+    except Exception:
+        prev_time = now
 
-for c in conns:
-    c["is_beacon"] = c["triple"] in beaconing
+    dt = max(now - prev_time, 0.1)
 
-snap = {"time": now, "conns": new_conns_state, "history": new_history}
-try:
-    fd = os.open(STATE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(snap, f)
-except Exception:
-    pass
+    # Build the new snapshot.  For each currently-active conn, carry the
+    # old `first_seen` forward if we've seen this key before; otherwise
+    # stamp it as new.  Connections that aren't in `conns` this poll are
+    # simply dropped — no history of closed connections is retained.
+    #
+    # A conn is "newly-appeared" (worth logging an event for beacon
+    # detection) when it wasn't in the previous poll's conns map.  That's
+    # exactly the case where we'd stamp first_seen = now, so we hook in
+    # there.  The triple key is (remote_ip, dest_port, proc) — coarser
+    # than the full conn key so periodic-reconnect patterns collapse to
+    # one row.
+    new_conns_state = {}
+    new_history: dict[str, list[float]] = {key: list(ts) for key, ts in prev_history.items()}
+    # Track which triples already got an event THIS poll — a process that
+    # fans out N parallel sockets in one wave is still ONE callback for
+    # beacon-cadence purposes.  Without this, 8 simultaneous conns smear
+    # 8 timestamps onto `now` and destroy the regularity signal.
+    triples_logged_this_poll: set[str] = set()
+    for c in conns:
+        old = prev.get(c["key"])
+        if old and len(old) >= 3:
+            first_seen = old[2]
+            is_newly_appeared = False
+        else:
+            first_seen = now
+            is_newly_appeared = True
+        new_conns_state[c["key"]] = [c["sent"], c["recv"], first_seen]
+        c["age"]        = now - first_seen
+        c["is_new"]     = c["age"] < NEW_HIGHLIGHT_SECONDS
+        c["is_long"]    = c["age"] >= LONG_LIVED_SECONDS
+        # Use the bare remote IP (no port, untruncated) — see parse_ss for
+        # why c["raddr"] is unsafe here.
+        c["is_public"]  = not is_private(c["rip"])
 
-if not conns:
-    print("  no active connections")
-    sys.exit(0)
+        # Dest port stays constant across a beacon's repeated callbacks,
+        # but the local source port is randomized on each new socket — so
+        # we MUST key on rport+rip+proc and not on c["key"].
+        triple = f"{c['rip']}|{c['rport']}|{c['proc']}"
+        c["triple"] = triple
+        if is_newly_appeared and triple not in triples_logged_this_poll:
+            triples_logged_this_poll.add(triple)
+            hist = new_history.setdefault(triple, [])
+            hist.append(now)
+            # Cap per-triple history — only the recent cadence matters; older
+            # events get crowded out by the same regularity test we'd run anyway.
+            if len(hist) > BEACON_HISTORY_MAX:
+                del hist[:-BEACON_HISTORY_MAX]
 
-# ── Summary header: total / public / long-lived counts ─────────────
-# Useful even when MAX_SHOW would truncate the row list — the counts
-# always reflect ALL connections, not just the rendered subset.
-total    = len(conns)
-n_public = sum(1 for c in conns if c["is_public"])
-n_long   = sum(1 for c in conns if c["is_long"])
-n_new    = sum(1 for c in conns if c["is_new"])
-n_beacon = sum(1 for c in conns if c["is_beacon"])
-# Colour the public + long counts when they're non-zero, since those
-# are the "look at this" buckets.  ${color3}=yellow, ${color5}=red.
-pub_str  = f"${{color3}}{n_public}${{color}}→public" if n_public else f"{n_public}→public"
-# A long-lived connection to a PUBLIC IP is the scariest case — paint
-# the long count red specifically when there's also public traffic.
-long_col = "${color5}" if (n_long and n_public) else "${color3}" if n_long else ""
-long_str = f"{long_col}{n_long}${{color}} long" if n_long else f"{n_long} long"
-new_col  = "${color3}" if n_new else ""
-new_str  = f"{new_col}{n_new}${{color}} new" if n_new else f"{n_new} new"
-# Beaconing count only renders when non-zero — empty space is the
-# expected steady-state and we don't want to teach the eye to ignore it.
-header = f"  Σ {total}   {pub_str}   {long_str}   {new_str}"
-if n_beacon:
-    header += f"   ${{color3}}{n_beacon}${{color}} beaconing"
-print(header)
+    # TTL-prune triples whose newest event is older than BEACON_HISTORY_TTL.
+    # Without this the file grows monotonically for any host you ever talked
+    # to, and the noise floor for "regularity" rises until nothing alerts.
+    new_history = {
+        k: ts for k, ts in new_history.items()
+        if ts and (now - ts[-1]) < BEACON_HISTORY_TTL
+    }
 
-# ── Security event log: record periodic-reconnect beacons ──────────
-# A beacon (too-regular reconnect cadence) is the canonical C2 implant
-# signature, so it belongs in the persistent security log alongside the
-# health.py drift/anomaly events.  Best-effort: a logging hiccup must
-# never break the conky panel.
-try:
-    import seclog
+    # Hard-cap by count too — if some pathological case (e.g. tor exit
+    # rotation) blows past TTL pruning we still want the file under ~50KB.
+    # Keep the most-recently-active triples since those are the only ones
+    # beacon detection could still fire on.
+    if len(new_history) > BEACON_HISTORY_CAP:
+        ordered = sorted(new_history.items(), key=lambda kv: kv[1][-1], reverse=True)
+        new_history = dict(ordered[:BEACON_HISTORY_CAP])
+
+    # Compute the set of currently-beaconing triples.  Coefficient of
+    # variation (stdev/mean) under BEACON_CV_THRESHOLD = "too regular for a
+    # human-driven workload".  We also skip very-frequent triples since
+    # DNS/NTP/metrics scrapes naturally look periodic but aren't C2.
+    beaconing: set[str] = set()
+    for triple, ts in new_history.items():
+        if len(ts) < BEACON_MIN_EVENTS:
+            continue
+        intervals = [ts[i] - ts[i - 1] for i in range(1, len(ts))]
+        if not intervals:
+            continue
+        mean_iv = statistics.fmean(intervals)
+        if mean_iv < BEACON_MIN_MEAN_SECS:
+            continue
+        try:
+            cv = statistics.stdev(intervals) / mean_iv
+        except statistics.StatisticsError:
+            continue
+        if cv < BEACON_CV_THRESHOLD:
+            beaconing.add(triple)
+
+    for c in conns:
+        c["is_beacon"] = c["triple"] in beaconing
+
+    snap = {"time": now, "conns": new_conns_state, "history": new_history}
+    # tmp+rename, never O_TRUNC in place: the poller can SIGKILL this
+    # process at its 45 s timeout mid-write; a truncated state file
+    # makes the next tick re-see every connection as "newly appeared"
+    # (★ storm + beacon history rebuilt).  Same dir → same filesystem
+    # → os.replace is atomic.
+    tmp = state + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(snap, f)
+        os.replace(tmp, state)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+    if not conns:
+        return {"empty": True,
+                "summary": {"total": 0, "public": 0, "long": 0,
+                            "new": 0, "beacon": 0},
+                "rows": [], "collapsed": [], "truncated": 0,
+                "_header": "", "_row_lines": [], "_collapsed_lines": [],
+                "_empty_line": "  no active connections"}
+
+    # ── Summary header: total / public / long-lived counts ─────────────
+    # Useful even when MAX_SHOW_JSON would truncate the row list — the counts
+    # always reflect ALL connections, not just the rendered subset.
+    total    = len(conns)
+    n_public = sum(1 for c in conns if c["is_public"])
+    n_long   = sum(1 for c in conns if c["is_long"])
+    n_new    = sum(1 for c in conns if c["is_new"])
+    n_beacon = sum(1 for c in conns if c["is_beacon"])
+    # Colour the public + long counts when they're non-zero, since those
+    # are the "look at this" buckets.  ${color3}=yellow, ${color5}=red.
+    pub_str  = f"${{color3}}{n_public}${{color}}→public" if n_public else f"{n_public}→public"
+    # A long-lived connection to a PUBLIC IP is the scariest case — paint
+    # the long count red specifically when there's also public traffic.
+    long_col = "${color5}" if (n_long and n_public) else "${color3}" if n_long else ""
+    long_str = f"{long_col}{n_long}${{color}} long" if n_long else f"{n_long} long"
+    new_col  = "${color3}" if n_new else ""
+    new_str  = f"{new_col}{n_new}${{color}} new" if n_new else f"{n_new} new"
+    # Beaconing count only renders when non-zero — empty space is the
+    # expected steady-state and we don't want to teach the eye to ignore it.
+    header = f"  Σ {total}   {pub_str}   {long_str}   {new_str}"
     if n_beacon:
-        bdetail = {"beacons": [
-            {"remote": c["raddr"], "rport": c["rport"], "proc": c["proc"]}
-            for c in conns if c["is_beacon"]][:20]}
-        seclog.note("netstat_beacon", "bad",
-                    f"{n_beacon} beaconing connection(s)", bdetail)
-    else:
-        seclog.note("netstat_beacon", "ok", "no beacons")
-except Exception:
-    pass
+        header += f"   ${{color3}}{n_beacon}${{color}} beaconing"
 
-# Sort: long-lived public connections first (most interesting), then
-# new ones, then everything else by recency.  Keeps the alerting rows
-# at the TOP where the user actually looks; mundane housekeeping conns
-# (NM dispatcher → 127.0.0.1, dbus, …) sink to the bottom and get
-# truncated by MAX_SHOW if needed — losing those is the right tradeoff.
-#
-# Beacon rows slot in BETWEEN their severity peers: a public beacon
-# sits just under a public long-lived row but above private long-lived,
-# because periodic callbacks to a public IP is closer in severity to
-# "⚠ long-lived public" than to "∞ long-lived private".
-def _sort_key(c):
-    if   c["is_long"]   and c["is_public"]:  bucket = 0
-    elif c["is_beacon"] and c["is_public"]:  bucket = 1
-    elif c["is_long"]:                       bucket = 2
-    elif c["is_beacon"]:                     bucket = 3
-    elif c["is_new"]:                        bucket = 4
-    else:                                     bucket = 5
-    return (bucket, -c["age"])
-conns.sort(key=_sort_key)
+    # ── Security event log: record periodic-reconnect beacons ──────────
+    # A beacon (too-regular reconnect cadence) is the canonical C2 implant
+    # signature, so it belongs in the persistent security log alongside the
+    # health.py drift/anomaly events.  Best-effort: a logging hiccup must
+    # never break the conky panel.
+    try:
+        import seclog
+        if n_beacon:
+            bdetail = {"beacons": [
+                {"remote": c["raddr"], "rport": c["rport"], "proc": c["proc"]}
+                for c in conns if c["is_beacon"]][:20]}
+            seclog.note("netstat_beacon", "bad",
+                        f"{n_beacon} beaconing connection(s)", bdetail)
+        else:
+            seclog.note("netstat_beacon", "ok", "no beacons")
+    except Exception:
+        pass
 
-# Split: anomalous connections always get individual rows; normal connections
-# from COLLAPSE_PROCS are folded into a single summary row per process so
-# they don't consume all available display budget.
-individual: list[dict] = []
-collapsed:  dict[str, list[dict]] = {}
-for c in conns:
-    proc_base = c["proc"].split()[0] if c["proc"] else c["proc"]
-    if proc_base in COLLAPSE_PROCS and not (c["is_long"] or c["is_beacon"]):
-        collapsed.setdefault(proc_base, []).append(c)
-    else:
-        individual.append(c)
+    # Sort: long-lived public connections first (most interesting), then
+    # new ones, then everything else by recency.  Keeps the alerting rows
+    # at the TOP where the user actually looks; mundane housekeeping conns
+    # (NM dispatcher → 127.0.0.1, dbus, …) sink to the bottom and get
+    # truncated by MAX_SHOW_JSON (JSON) / MAX_SHOW (conky text) if needed —
+    # losing those is the right tradeoff.
+    #
+    # Beacon rows slot in BETWEEN their severity peers: a public beacon
+    # sits just under a public long-lived row but above private long-lived,
+    # because periodic callbacks to a public IP is closer in severity to
+    # "⚠ long-lived public" than to "∞ long-lived private".
+    def _sort_key(c):
+        if   c["is_long"]   and c["is_public"]:  bucket = 0
+        elif c["is_beacon"] and c["is_public"]:  bucket = 1
+        elif c["is_long"]:                       bucket = 2
+        elif c["is_beacon"]:                     bucket = 3
+        elif c["is_new"]:                        bucket = 4
+        else:                                     bucket = 5
+        return (bucket, -c["age"])
+    conns.sort(key=_sort_key)
 
-for c in individual[:MAX_SHOW]:
-    old = prev.get(c["key"])
-    if old:
-        up_rate   = max(0, c["sent"] - old[0]) / dt
-        down_rate = max(0, c["recv"] - old[1]) / dt
-    else:
-        up_rate = down_rate = 0
+    # Split: anomalous connections always get individual rows; normal
+    # connections from COLLAPSE_PROCS are folded into a single summary row
+    # per process so they don't consume all available display budget.
+    individual: list[dict] = []
+    collapsed:  dict[str, list[dict]] = {}
+    for c in conns:
+        proc_base = c["proc"].split()[0] if c["proc"] else c["proc"]
+        if proc_base in COLLAPSE_PROCS and not (c["is_long"] or c["is_beacon"]):
+            collapsed.setdefault(proc_base, []).append(c)
+        else:
+            individual.append(c)
 
-    # Row-prefix marker — single glyph, no extra column width.
-    # ⚠ long-lived to PUBLIC is the strongest signal — surface in red.
-    # ⏱ beacons sit below long-lived rows but above ★ new — they're a
-    # weaker signal than a long-running session but stronger than a
-    # one-off connection (a regular callback IS a session, just chunked).
-    if c["is_long"] and c["is_public"]:
-        marker, row_color = "⚠", "${color5}"
-    elif c["is_long"]:
-        marker, row_color = "∞", "${color3}"
-    elif c["is_beacon"]:
-        marker, row_color = "⏱", "${color3}"
-    elif c["is_new"]:
-        marker, row_color = "★", "${color3}"
-    else:
-        marker, row_color = " ", ""    # inherit default (green) from caller
-
-    # Layout: marker + protocol + direction + local port + remote addr
-    # + ↑/↓ rates + age + process.  Process is last so a long name
-    # only clips itself, not the bandwidth/age columns.  Age is short
-    # (max 3 chars) so it slips in without widening the row.
-    age_s = fmt_age(c["age"])
-    line = (f" {marker}{c['proto']:<3} {c['dir']} :{c['lport']:<5}  "
-            f"{c['raddr']:<16}  "
-            f"↑{fmt_rate(up_rate):<8} ↓{fmt_rate(down_rate):<8} "
-            f"{age_s:<3} {c['proc']}")
-    if row_color:
-        print(f"{row_color}{line}${{color}}")
-    else:
-        print(line)
-
-# One summary row per collapsed process.  Shows connection count, public
-# count (security signal), new count, and aggregate bandwidth.
-budget_used = min(len(individual), MAX_SHOW)
-for proc_base, clist in collapsed.items():
-    if budget_used >= MAX_SHOW:
-        break
-    n     = len(clist)
-    n_pub = sum(1 for c in clist if c["is_public"])
-    n_new = sum(1 for c in clist if c["is_new"])
-    up_tot = dn_tot = 0.0
-    for c in clist:
+    # Two display budgets from one pass (2026-09-26): the Plasma widget's
+    # JSON rows get MAX_SHOW_JSON (full-screen-height widget); the i3
+    # conky text lines keep MAX_SHOW (fixed window).  Both share the
+    # same sort order, marker logic, and per-connection rate math below;
+    # each side gates its own append, so the lists can differ in length.
+    rows: list[dict] = []
+    row_lines: list[str] = []
+    conky_used = 0
+    for c in individual[:max(MAX_SHOW, MAX_SHOW_JSON)]:
         old = prev.get(c["key"])
         if old:
-            up_tot += max(0, c["sent"] - old[0]) / dt
-            dn_tot += max(0, c["recv"] - old[1]) / dt
-    pub_str = (f"  ${{color3}}{n_pub}→pub${{color}}" if n_pub else "  0→pub")
-    new_str = f"  {n_new} new" if n_new else ""
-    line = (f"  [{proc_base} ×{n}{pub_str}{new_str}"
-            f"  ↑{fmt_rate(up_tot)} ↓{fmt_rate(dn_tot)}]")
-    print(line)
-    budget_used += 1
+            up_rate   = max(0, c["sent"] - old[0]) / dt
+            down_rate = max(0, c["recv"] - old[1]) / dt
+        else:
+            up_rate = down_rate = 0
+
+        # Row-prefix marker — single glyph, no extra column width.
+        # ⚠ long-lived to PUBLIC is the strongest signal — surface in red.
+        # ⏱ beacons sit below long-lived rows but above ★ new — they're a
+        # weaker signal than a long-running session but stronger than a
+        # one-off connection (a regular callback IS a session, just chunked).
+        if c["is_long"] and c["is_public"]:
+            marker, row_color = "⚠", "${color5}"
+        elif c["is_long"]:
+            marker, row_color = "∞", "${color3}"
+        elif c["is_beacon"]:
+            marker, row_color = "⏱", "${color3}"
+        elif c["is_new"]:
+            marker, row_color = "★", "${color3}"
+        else:
+            marker, row_color = " ", ""    # inherit default (green) from caller
+
+        # Layout: marker + protocol + direction + local port + remote addr
+        # + ↑/↓ rates + age + process.  Process is last so a long name
+        # only clips itself, not the bandwidth/age columns.  Age is short
+        # (max 3 chars) so it slips in without widening the row.
+        age_s = fmt_age(c["age"])
+        line = (f" {marker}{c['proto']:<3} {c['dir']} :{c['lport']:<5}  "
+                f"{c['raddr']:<16}  "
+                f"↑{fmt_rate(up_rate):<8} ↓{fmt_rate(down_rate):<8} "
+                f"{age_s:<3} {c['proc']}")
+        if conky_used < MAX_SHOW:
+            row_lines.append(f"{row_color}{line}${{color}}" if row_color else line)
+            conky_used += 1
+        if len(rows) < MAX_SHOW_JSON:
+            rows.append({
+                "marker": marker,
+                "proto": c["proto"].lower(),
+                "dir": "<" if c["dir"].startswith("←") else ">",
+                "lport": c["lport"],
+                "raddr": c["raddr"],
+                "up_rate": up_rate,
+                "down_rate": down_rate,
+                "up_human": fmt_rate(up_rate),
+                "down_human": fmt_rate(down_rate),
+                "age_s": c["age"],
+                "age_str": age_s,
+                "proc": c["proc"],
+                "sev": {"${color5}": "bad", "${color3}": "warn"}.get(row_color, "ok"),
+            })
+
+    # One summary row per collapsed process.  Shows connection count, public
+    # count (security signal), new count, and aggregate bandwidth.
+    # Dual budgets again: JSON rows vs conky lines (see above).
+    shown_individual = min(len(individual), MAX_SHOW_JSON)
+    budget_used = shown_individual
+    conky_budget_used = conky_used
+    collapsed_rows: list[dict] = []
+    collapsed_lines: list[str] = []
+    shown_collapsed_conns = 0
+    for proc_base, clist in collapsed.items():
+        json_full  = budget_used >= MAX_SHOW_JSON
+        conky_full = conky_budget_used >= MAX_SHOW
+        if json_full and conky_full:
+            break
+        n     = len(clist)
+        n_pub = sum(1 for c in clist if c["is_public"])
+        n_new = sum(1 for c in clist if c["is_new"])
+        up_tot = dn_tot = 0.0
+        for c in clist:
+            old = prev.get(c["key"])
+            if old:
+                up_tot += max(0, c["sent"] - old[0]) / dt
+                dn_tot += max(0, c["recv"] - old[1]) / dt
+        pub_str = (f"  ${{color3}}{n_pub}→pub${{color}}" if n_pub else "  0→pub")
+        new_str = f"  {n_new} new" if n_new else ""
+        line = (f"  [{proc_base} ×{n}{pub_str}{new_str}"
+                f"  ↑{fmt_rate(up_tot)} ↓{fmt_rate(dn_tot)}]")
+        if not conky_full:
+            collapsed_lines.append(line)
+            conky_budget_used += 1
+        if not json_full:
+            collapsed_rows.append({
+                "proc": proc_base,
+                "count": n,
+                "public": n_pub,
+                "new": n_new,
+                "up_human": fmt_rate(up_tot),
+                "down_human": fmt_rate(dn_tot),
+            })
+            shown_collapsed_conns += n
+            budget_used += 1
+
+    # Connections hidden by MAX_SHOW_JSON (JSON/plasma budget): individual
+    # rows beyond the cap plus any collapsed processes (and their conns)
+    # that didn't fit the budget.  The conky text path prints nothing for
+    # its own cutoff (documented) so it needs no count.
+    truncated = len(conns) - shown_individual - shown_collapsed_conns
+
+    return {
+        "empty": False,
+        "summary": {"total": total, "public": n_public, "long": n_long,
+                    "new": n_new, "beacon": n_beacon},
+        "rows": rows,
+        "collapsed": collapsed_rows,
+        "truncated": truncated,
+        "_header": header,
+        "_row_lines": row_lines,
+        "_collapsed_lines": collapsed_lines,
+    }
+
+
+def render_conky(data: dict) -> str:
+    """Rebuild the exact stdout the original top-level script printed:
+    the Σ header followed by the individual rows, then the collapsed
+    summary rows.  `_header` / `_row_lines` / `_collapsed_lines` are the
+    verbatim strings collect() formatted, so joining them with single
+    newlines (and main() printing the result) reproduces the old per-line
+    print() byte-for-byte.  Empty state → the single "no active
+    connections" line."""
+    if data["empty"]:
+        return data["_empty_line"]
+    lines = [data["_header"], *data["_row_lines"], *data["_collapsed_lines"]]
+    return "\n".join(lines)
+
+
+def main() -> int:
+    print(render_conky(collect()))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

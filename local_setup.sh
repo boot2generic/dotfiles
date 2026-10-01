@@ -16,9 +16,13 @@
 #                         monitor / high-refresh-rate panels.
 #
 # All non-WM configs (alacritty, nvim, tmux, conky, wallpaper, zsh
-# stack) carry over identically between the two paths.  See
-# readme/plasma.md for the Plasma-specific details and NVIDIA-on-
-# Wayland gotchas.
+# stack) deploy identically on both paths, but the conky *window*
+# only runs on the i3 path: on plasma the deploy retires conky's
+# desktop integration and installs the org.dotfiles.securitypanel
+# widget instead (same real-time data, Plasma-native placement —
+# see retire_conky_plasma / install_security_panel_widget /
+# seed_security_panel_placement below).  See readme/plasma.md for
+# the Plasma-specific details and NVIDIA-on-Wayland gotchas.
 #
 # Use case: you're sitting at the box you want to configure (laptop or
 # desktop) and you want the FULL desktop install: drivers, fonts,
@@ -89,6 +93,12 @@
 #                                     #          updates, auditd rules,
 #                                     #          systemd-resolved + DoT (Quad9)
 #   ./local_setup.sh unharden         # revert harden (re-broaden sudoers etc.)
+#   ./local_setup.sh baseline         # sweep existing security features,
+#                                     # apply the harden baseline to what's
+#                                     # missing (foreign files backed up),
+#                                     # write /etc/dotfiles-hardened.
+#                                     # Same as setup's final stage — for
+#                                     # re-checking an installed system.
 #   ./local_setup.sh status           # read-only security/health dashboard:
 #                                     #   hardened mode, LUKS, pins, drift, alerts
 #   ./local_setup.sh --show-overrides # list per-host overrides currently in
@@ -489,8 +499,14 @@ BASE_PACKAGES=(
   nodejs npm
   # Shell tools
   rsync curl wget git htop fastfetch
-  # Pretty CLI — conky-all stays in common; it runs under Xwayland on
-  # the plasma path via a kwin rule (see patch_conky_window_type).
+  # Pretty CLI — conky-all stays in common: the i3 path runs the conky
+  # panel, and the python helpers under ~/.config/conky/ are also the
+  # data layer of the plasma security-panel widget (the poller's
+  # aggregator imports its siblings from there — a partial deploy
+  # breaks every poller tick).  The conky *binary* itself is unused
+  # on the plasma path; keeping the package in common means a
+  # --desktop=i3 re-run needs no package surgery.  Documented in
+  # readme/plasma.md ("Conky" section).
   # eza: modern ls (icons + git status), aliased in .zshrc when present.
   # imagemagick: `convert` generates the blurred lock-screen wallpaper
   # (apply-theme.sh) and the i3 lock overlay.
@@ -829,6 +845,13 @@ apt_update() {
 apt_install() {
   local label="$1"; shift
   local pkgs=("$@")
+  local p
+  for p in "${pkgs[@]}"; do
+    # Empty-string element = caller bug (e.g. mapfile captured the blank
+    # line printf emits for an empty array).  apt 3.0 rejects "" with
+    # `E: Unable to locate package` — fail loud here, not inside apt.
+    [[ -n "$p" ]] || { err "apt_install '${label}': empty package name in list (caller bug) — refusing to run apt with \"\""; return 1; }
+  done
   [[ ${#pkgs[@]} -eq 0 ]] && return 0
   log "Installing ${label} (${#pkgs[@]} packages) …"
   if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
@@ -1002,6 +1025,16 @@ driver_packages_for() {
     pkgs+=("${INTEL_CPU_PACKAGES[@]}")
   fi
 
+  # Empty list → emit NOTHING.  `printf '%s\n' "${pkgs[@]}"` on an empty
+  # array prints ONE blank line; the mapfile at the call site turns that
+  # into drivers=("") — a single empty-string element that defeats
+  # apt_install's count guard and makes apt die with `E: Unable to
+  # locate package`.  Reachable on xen/lxc/container guests (virt
+  # fall-through with no GPU match) and on physical boxes whose GPU
+  # vendor + CPU combo adds no packages.
+  if [[ ${#pkgs[@]} -eq 0 ]]; then
+    return 0
+  fi
   printf '%s\n' "${pkgs[@]}"
 }
 
@@ -1424,10 +1457,17 @@ deploy_nvidia_wayland_env() {
     warn "$src missing — skipping nvidia-wayland env"
     return 1
   fi
-  sudo install -D -m 0644 -o root -g root "$src" \
-       /etc/environment.d/95-nvidia-wayland.conf
-  ok "/etc/environment.d/95-nvidia-wayland.conf (VRR/G-Sync, cursor, Firefox Wayland)"
-  log "  Log out + back in for new env vars to apply (pam_systemd reads at session start)"
+  # Guarded (not bare): this function runs under `|| warn`, which
+  # suppresses set -e — an unguarded install failure would fall through
+  # and print ok for a file that was never installed.
+  if sudo install -D -m 0644 -o root -g root "$src" \
+       /etc/environment.d/95-nvidia-wayland.conf; then
+    ok "/etc/environment.d/95-nvidia-wayland.conf (VRR/G-Sync, cursor, Firefox Wayland)"
+    log "  Log out + back in for new env vars to apply (pam_systemd reads at session start)"
+  else
+    warn "could not install 95-nvidia-wayland.conf — set the VRR/cursor/Firefox-Wayland env vars manually (source: ${src})"
+    return 1
+  fi
 }
 
 # --- Plasma 6 explicit-sync (NVIDIA 555+) ----------------------------
@@ -1477,9 +1517,16 @@ enable_plasma_explicit_sync() {
     return 1
   fi
   local f="${HOME}/.config/kwinrc"
-  kwriteconfig6 --file "$f" --group Wayland \
-    --key EnableExplicitSync true
-  ok ".config/kwinrc [Wayland] EnableExplicitSync=true (NVIDIA explicit-sync)"
+  # Guarded (not bare): called under `|| warn`, which suppresses set -e —
+  # an unguarded failure would fall through and print ok for a key that
+  # was never written.
+  if kwriteconfig6 --file "$f" --group Wayland \
+    --key EnableExplicitSync true; then
+    ok ".config/kwinrc [Wayland] EnableExplicitSync=true (NVIDIA explicit-sync)"
+  else
+    warn "kwriteconfig6 failed — set it manually: kwriteconfig6 --file ~/.config/kwinrc --group Wayland --key EnableExplicitSync true"
+    return 1
+  fi
 }
 
 install_phase() {
@@ -1828,6 +1875,15 @@ CONFIG_MAP_COMMON=(
   "tmux:.config/tmux"
   "nvim:.config/nvim"
   "starship:.config/starship"
+  # conky — deployed on BOTH paths, whole directory, no exceptions:
+  # on i3 it is the panel itself (launch.sh + conky.conf + helpers);
+  # on plasma the helpers are the security-panel widget's data layer
+  # — config/plasma/securitypanel/securitypanel_data.py imports its
+  # siblings (health/netstat/listenports/network/gpu/clipboard_data)
+  # from ~/.config/conky/, so a partial deploy would raise
+  # AttributeError on every 5 s tick.  conky.conf's own_window_type
+  # stays 'override' on the plasma path (unused; see
+  # patch_conky_window_type).
   "conky:.config/conky"
 )
 
@@ -1848,9 +1904,12 @@ CONFIG_MAP_I3=(
 # color scheme and wallpaper (no-op if plasmashell isn't running).
 # The autostart entries (deployed separately via deploy_templated_file
 # below — they contain @HOME@ that must be substituted at deploy time,
-# because the XDG Desktop Entry spec has no %h field code) ensure conky
-# launches under KDE and apply-theme re-runs idempotently on subsequent
-# logins.
+# because the XDG Desktop Entry spec has no %h field code) keep
+# apply-theme re-running idempotently on subsequent logins.  (The
+# conky.desktop entry is no longer deployed: conky's desktop
+# integration is retired on the plasma path — see
+# retire_conky_plasma — and the dashboard is the securitypanel
+# widget, placed via appletsrc, not XDG autostart.)
 #
 # IMPORTANT: this array is intentionally EMPTY.  Every plasma file is
 # deployed as an individual install -D in the plasma branch of
@@ -2078,19 +2137,17 @@ patch_conky_window_type() {
   #
   #   • i3   (X11/EWMH)   — 'override' produces an unmanaged window that
   #                         i3 ignores entirely.  Correct under X11.
-  #   • plasma (Wayland)  — under XWayland, neither 'override' nor
-  #                         'desktop' work: KWin maps both into stacking
-  #                         layers BELOW plasmashell's desktop wallpaper
-  #                         layer, so conky's window disappears (process
-  #                         keeps running — you see it in `ps` — but the
-  #                         window is buried) OR jumps to the FRONT when
-  #                         no KWin rule has classified it yet.  The fix
-  #                         is to use 'normal' (a managed window) and let
-  #                         KWin rules in config/plasma/kwinrulesrc force
-  #                         it below + skip-taskbar / skip-pager /
-  #                         skip-switcher + no border + no focus.  See
-  #                         the [conky-desktop-pin] section there for
-  #                         the rule keys.
+  #   • plasma (Wayland)  — the conky *window* no longer exists on the
+  #                         plasma path: retire_conky_plasma() removes
+  #                         the desktop integration (autostart entry,
+  #                         kwinrulesrc pin rule, running processes)
+  #                         and the org.dotfiles.securitypanel widget
+  #                         takes over the same real-time data.  So the
+  #                         plasma branch is a deliberate no-op — the
+  #                         deployed conky.conf keeps 'override'
+  #                         (correct if the user ever launches conky by
+  #                         hand, and what a future --desktop=i3 switch
+  #                         wants), and nothing is relaunched.
   #
   # Live-DE detection (NOT $DESKTOP):
   #   $DESKTOP carries the value of --desktop= passed to this script,
@@ -2124,21 +2181,14 @@ patch_conky_window_type() {
 
   case "$live_de" in
     plasma)
-      sed -i "s/own_window_type[[:space:]]*=[[:space:]]*'[^']*'/own_window_type    = 'normal'/" "$conf"
-      ok "conky own_window_type → normal (live desktop: plasma; kwinrulesrc pins layer)"
-      # KWin caches rules at session start.  After the dotfiles deploy
-      # writes a new ~/.config/kwinrulesrc, KWin still has the OLD
-      # ruleset in memory — the conky-desktop-pin rule that forces
-      # conky `below=true` never triggers until next login.  Tell KWin
-      # to reread its config now via the same dbus method `systemsettings`
-      # uses.  Best-effort: silent failure if dbus is unavailable
-      # (e.g. running setup from an ssh session with no DBUS_SESSION_BUS_ADDRESS).
-      # `|| true` is LOAD-BEARING: the helper returns 1 when KWin is
-      # unreachable (ssh session, ISO build chroot), and a bare call under
-      # set -e aborts the whole deploy here — silently skipping everything
-      # after it (wallpaper download/generation, Pictures dir, …). That was
-      # exactly the "ISO ships without wallpaper.png" bug.
-      _conky_reload_kwin_rules || true
+      # No-op — see function header.  The plasma path retires conky's
+      # desktop integration (retire_conky_plasma) and the
+      # securitypanel widget replaces it, so there is no conky window
+      # to patch and nothing to relaunch.  Early return also skips
+      # _conky_relaunch below (correct: no conky should be running on
+      # this path after retirement).
+      ok "conky: plasma path — desktop integration retired, nothing to patch"
+      return 0
       ;;
     i3|*)
       sed -i "s/own_window_type[[:space:]]*=[[:space:]]*'[^']*'/own_window_type    = 'override'/" "$conf"
@@ -2153,29 +2203,10 @@ patch_conky_window_type() {
   _conky_relaunch
 }
 
-# Tell KWin to re-read its rulesrc.  Three transports in fall-back order:
-#   1. kwriteconfig + qdbus reconfigure (Plasma 6 dbus method)
-#   2. dbus-send (no qdbus available — minimal Plasma installs)
-# Failure is non-fatal — the user can also log out and back in to
-# pick up the new rules.
-_conky_reload_kwin_rules() {
-  if command -v qdbus6 >/dev/null 2>&1; then
-    qdbus6 org.kde.KWin /KWin reconfigure 2>/dev/null && return 0
-  fi
-  if command -v qdbus >/dev/null 2>&1; then
-    qdbus org.kde.KWin /KWin reconfigure 2>/dev/null && return 0
-  fi
-  if command -v dbus-send >/dev/null 2>&1; then
-    dbus-send --session --type=method_call --dest=org.kde.KWin \
-      /KWin org.kde.KWin.reconfigure 2>/dev/null && return 0
-  fi
-  warn "could not reload KWin rules — log out and back in for conky-desktop-pin to take effect"
-  return 1
-}
-
 # Re-launch conky so any already-running instance picks up the patched
-# own_window_type + the freshly-loaded KWin rule.  Reuses the canonical
-# launch.sh which already does pkill-and-wait.
+# own_window_type.  i3 path only — patch_conky_window_type returns
+# early on plasma (retired desktop integration, nothing running).
+# Reuses the canonical launch.sh which already does pkill-and-wait.
 _conky_relaunch() {
   local launcher="${HOME}/.config/conky/launch.sh"
   [[ -x "$launcher" ]] || return 0
@@ -2185,7 +2216,7 @@ _conky_relaunch() {
   if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
     setsid nohup "$launcher" >/dev/null 2>&1 < /dev/null &
     disown 2>/dev/null || true
-    ok "conky relaunched (picks up patched config + new KWin rule)"
+    ok "conky relaunched (picks up patched config)"
   else
     log "no display session — skipping conky relaunch (will start on next login)"
   fi
@@ -2202,20 +2233,1069 @@ deploy_templated_file() {
   local tmp; tmp="$(mktemp)" || die "mktemp failed for $src"
   # shellcheck disable=SC2064
   trap "rm -f '$tmp'" RETURN
-  HOME="$HOME" TPL_IN="$src" python3 -c '
+  HOME="$HOME" TPL_IN="$src" DOTFILES_REPO="$SCRIPT_DIR" python3 -c '
 import os, sys
 sys.stdout.write(
     open(os.environ["TPL_IN"]).read()
     .replace("@HOME@", os.environ["HOME"])
+    .replace("@DOTFILES_REPO@", os.environ.get("DOTFILES_REPO", ""))
 )
 ' > "$tmp" \
     || die "template substitution failed for $src"
   if [[ "$dest" == /etc/* ]]; then
-    sudo install -m "$mode" "$tmp" "$dest"
+    sudo install -D -m "$mode" "$tmp" "$dest"
   else
     install -D -m "$mode" "$tmp" "$dest"
   fi
   ok "$dest (templated for \$HOME)"
+}
+
+# ============================================================
+# Plasma security panel — org.dotfiles.securitypanel widget
+# ============================================================
+# On the plasma path the top-right dashboard is a native Plasma
+# desktop widget, not an XWayland conky window.  The data layer is
+# the same refactored helpers deployed to ~/.config/conky/
+# (CONFIG_MAP_COMMON) — a poller user service aggregates them every
+# 5 s into $XDG_RUNTIME_DIR/dotfiles/security-panel.json plus per-
+# cell QML wrapper documents that the widget's Loader re-reads
+# (one unique file path per document: the QQmlEngine caches compiled
+# wrappers by resolved path).  Full docs: readme/plasma.md →
+# "Security panel widget".
+SECURITY_PANEL_PLASMID="org.dotfiles.securitypanel"
+SECURITY_PANEL_UNIT="dotfiles-security-panel"
+
+sp_user_bus() {
+  # Best-effort: make the user systemd/dbus bus reachable from this
+  # context.  A graphical terminal already has DBUS_SESSION_BUS_ADDRESS;
+  # an ssh/tty context does not — but logind keeps the user manager's
+  # socket at /run/user/<uid>/bus, so pointing at it works.
+  if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "/run/user/$(id -u)/bus" ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+  fi
+  [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]
+}
+
+sp_shell_unit() {
+  # Name of the user unit running plasmashell, or nothing.  Plasma
+  # ships plasma-plasmashell.service as a user unit.  If we can't
+  # identify one we refuse to restart the compositor blind (the
+  # grid-step measurement falls back to the standard matrix instead).
+  if ! sp_user_bus; then return 0; fi
+  local u
+  u="$(systemctl --user list-unit-files 2>/dev/null | awk '{print $1}' \
+       | grep -E '^(plasma-plasmashell|plasmashell)\.service$' | head -1)"
+  printf '%s\n' "${u:-}"
+}
+
+sp_shell_down() {
+  # Stop plasmashell (user unit $1).  appletsrc is owned by the
+  # running session — every offline write happens while it is down
+  # (mid-session edits race the session writer; on the VM test rig
+  # layout reloads crashed the shell).  Returns 1 if the shell is
+  # still up after 15 s — caller must NOT write appletsrc then.
+  local u="${1:-}"
+  if [[ -z "$u" ]]; then return 1; fi
+  systemctl --user stop "$u" 2>/dev/null || true
+  local _i
+  for _i in $(seq 1 30); do
+    if ! have pgrep || ! pgrep -x plasmashell >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+sp_shell_up() {
+  # Start plasmashell (user unit $1) and wait for it to settle
+  # (desktop containment loaded, lock screen gone).  No-op success
+  # if no unit is given (session was down — nothing to bring up).
+  local u="${1:-}"
+  if [[ -z "$u" ]]; then return 0; fi
+  systemctl --user start "$u" 2>/dev/null || true
+  local _i
+  for _i in $(seq 1 60); do
+    if have pgrep && pgrep -x plasmashell >/dev/null 2>&1; then break; fi
+    sleep 0.5
+  done
+  if ! have pgrep || ! pgrep -x plasmashell >/dev/null 2>&1; then
+    return 1
+  fi
+  sleep 6
+  return 0
+}
+
+sp_screenshot() {
+  # Full-screen shot to $1.  Wayland → spectacle (kde-spectacle, in
+  # DESKTOP_PLASMA_PACKAGES); X11 fallback → ImageMagick import
+  # (KWin X11 composites to root, so `import -window root` IS the
+  # composited output).
+  local out="$1"
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]] && have spectacle; then
+    if spectacle --backend screen --output "$out" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if [[ -n "${DISPLAY:-}" ]] && have import; then
+    if import -window root "$out" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+sp_unlock() {
+  # Best-effort ksmserver unlock before shots (a locked screen would
+  # show in the diff and poison the grid-step analysis).
+  local q
+  for q in qdbus6 qdbus-qt6 qdbus; do
+    if have "$q"; then
+      "$q" org.kde.ksmserver /ScreenSaver SetActive false 2>/dev/null || true
+      break
+    fi
+  done
+  pkill -x kscreenlocker_greet 2>/dev/null || true
+  sleep 3
+  return 0
+}
+
+retire_conky_plasma() {
+  # Plasma-path conky retirement (user requirement): when (re)installing
+  # on the plasma path, if conky is DETECTED at the place the
+  # securitypanel widget should occupy, DELETE conky's desktop
+  # integration and install the widget instead.  "Deleting conky" is
+  # the integration ONLY — the conky-all package stays in
+  # BASE_PACKAGES (the python helpers under ~/.config/conky/ are the
+  # widget's data layer, and a later --desktop=i3 switch works without
+  # package surgery).  Idempotent: a second run detects nothing and
+  # is a no-op.
+  local detected=()
+  # our_conky = evidence THIS repo's conky integration exists (any of
+  # detectors 1–3).  Detector 4 alone (a running conky) may be the
+  # user's OWN custom conky — the pkill below must not fire on that.
+  local our_conky=0
+  local conky_running=0
+
+  # 1) XDG autostart entry (shipped by the old deploy)
+  local autostart="${HOME}/.config/autostart/conky.desktop"
+  if [[ -e "$autostart" ]]; then
+    detected+=("autostart/conky.desktop")
+    our_conky=1
+  fi
+  # 2) KWin pin rule in the live kwinrulesrc (shipped by the old deploy;
+  #    the repo file carries ONLY this rule — evidence: full-repo grep
+  #    2026-09 — so nothing else depends on the file existing)
+  local kwinrulesrc="${HOME}/.config/kwinrulesrc"
+  if [[ -f "$kwinrulesrc" ]] \
+     && grep -q 'conky-desktop-pin' "$kwinrulesrc" 2>/dev/null; then
+    detected+=("kwinrulesrc conky-desktop-pin rule")
+    our_conky=1
+  fi
+  # 3) conky.conf still carrying the old plasma patch
+  #    (own_window_type='normal' was the plasma marker this script's
+  #    previous version wrote)
+  local conf="${HOME}/.config/conky/conky.conf"
+  if [[ -f "$conf" ]] \
+     && grep -q "own_window_type[[:space:]]*=[[:space:]]*'normal'" "$conf" 2>/dev/null; then
+    detected+=("conky.conf own_window_type='normal' (pre-patch residue)")
+    our_conky=1
+  fi
+  # 4) running conky process(es) — NOT by itself evidence of our
+  # integration (see our_conky above)
+  if have pgrep && pgrep -x conky >/dev/null 2>&1; then
+    conky_running=1
+    detected+=("running conky process(es)")
+  fi
+
+  if [[ ${#detected[@]} -eq 0 ]]; then
+    # package presence is informational only — never acted on here
+    if have dpkg && dpkg -s conky-all >/dev/null 2>&1; then
+      log "conky-all package present, no conky desktop integration — nothing to retire"
+    fi
+    ok "conky: no desktop integration detected on plasma path (already retired)"
+    return 0
+  fi
+
+  log "retiring conky desktop integration on plasma path: ${detected[*]}"
+
+  # (1) autostart entry — ours.  Any OTHER conky*.desktop is not ours
+  # (another tool's) — warn, leave it.
+  if [[ -e "$autostart" ]]; then
+    rm -f "$autostart" && ok "removed autostart/conky.desktop"
+  fi
+  local other
+  for other in "${HOME}"/.config/autostart/conky*.desktop; do
+    if [[ -e "$other" && "$other" != "$autostart" ]]; then
+      warn "other conky autostart present, left alone: $other"
+    fi
+  done
+
+  # (2) kwinrulesrc pin — surgical two-pass removal: drop the
+  # [conky-desktop-pin] section, remove the name from rules=,
+  # decrement count=, preserve every other rule.  The file stays
+  # valid KConfig (KWin reads count= + rules=); if the pin was the
+  # only rule the file ends up `[General] count=0 rules=` — a valid
+  # empty ruleset.
+  if [[ -f "$kwinrulesrc" ]] \
+     && grep -q 'conky-desktop-pin' "$kwinrulesrc" 2>/dev/null; then
+    # Token-aware, not line-aware: KConfig may carry count=/rules=
+    # one-per-line (repo state) or combined (count=1 rules=...) —
+    # rewrite only the matching tokens, preserve the rest of the
+    # line.  count= is decremented only in [General] (where KWin
+    # keeps it) and only if the pin was actually listed.
+    if python3 - "$kwinrulesrc" <<'PYEOF'
+import re, sys
+path = sys.argv[1]
+NAME = "conky-desktop-pin"
+lines = open(path).read().splitlines()
+has_block = any(l.strip() == "[" + NAME + "]" for l in lines)
+RULES_RE = re.compile(r"\brules=([^\s=]*)")
+def rule_names(l):
+    m = RULES_RE.search(l)
+    if not m:
+        return None
+    return [r for r in m.group(1).split(";") if r]
+has_rule = any(NAME in (rule_names(l) or []) for l in lines)
+if not (has_block or has_rule):
+    print("absent (race — removed between detect and surgery)")
+    sys.exit(0)
+section = ""
+skip = False
+out = []
+for l in lines:
+    s = l.strip()
+    if s.startswith("["):
+        section = s.strip("[]")
+        skip = (section == NAME)
+        if skip:
+            continue  # drop the section header entirely
+        out.append(l)
+        continue
+    if skip:
+        continue
+    names = rule_names(l)
+    if has_rule and names is not None and NAME in names:
+        names = [n for n in names if n != NAME]
+        l = RULES_RE.sub("rules=" + ";".join(names), l, count=1)
+    if has_rule and section == "General" and re.search(r"\bcount=\d+", l):
+        l = re.sub(r"\bcount=(\d+)",
+                   lambda m: "count=" + str(max(0, int(m.group(1)) - 1)),
+                   l, count=1)
+    out.append(l)
+open(path, "w").write("\n".join(out) + "\n")
+print("removed block=%s rule=%s" % (has_block, has_rule))
+PYEOF
+    then
+      ok "removed conky-desktop-pin from kwinrulesrc"
+    else
+      warn "kwinrulesrc surgery failed — inspect ${HOME}/.config/kwinrulesrc"
+    fi
+  fi
+
+  # (3) restore conky.conf to the repo state ('override') so a manual
+  # `conky` launch on this box (or a future --desktop=i3 re-run) gets
+  # the correct type.  The repo deploys 'override'; only the old
+  # plasma patch could have turned it into 'normal'.
+  if [[ -f "$conf" ]] \
+     && grep -q "own_window_type[[:space:]]*=[[:space:]]*'normal'" "$conf" 2>/dev/null; then
+    sed -i "s/own_window_type[[:space:]]*=[[:space:]]*'normal'/own_window_type    = 'override'/" "$conf"
+    ok "conky.conf own_window_type restored to 'override'"
+  fi
+
+  # (4) stop running conky so the widget takes the top-right slot
+  # immediately (best-effort — the process will also be gone by the
+  # time the next session starts, autostart no longer firing).
+  # Gated on our_conky: a running conky alone may be the user's own
+  # custom conky — an unscoped pkill would kill an unrelated user
+  # process.
+  if [[ "$our_conky" -eq 1 ]] && [[ "$conky_running" -eq 1 ]]; then
+    pkill -x conky 2>/dev/null || true
+    ok "stopped running conky process(es)"
+  elif [[ "$conky_running" -eq 1 ]]; then
+    log "a conky process is running but none of ours was detected — leaving it alone"
+  fi
+
+  return 0
+}
+
+install_security_panel_widget() {
+  # Deploy the securitypanel plasmoid + poller + user service on the
+  # plasma path.  Every step is idempotent and non-fatal: a failure
+  # here must not abort the rest of the deploy (validate_phase flags
+  # whatever is missing).
+  local src="${DOTFILES_DIR}/plasma/plasmoids/${SECURITY_PANEL_PLASMID}"
+  local sp_src="${DOTFILES_DIR}/plasma/securitypanel"
+  local dest="${HOME}/.local/share/plasma/plasmoids/${SECURITY_PANEL_PLASMID}"
+
+  # --- plasmoid package
+  if [[ -d "$src" ]]; then
+    # ~/.local/share/plasma/plasmoids/ is SHARED with every other
+    # installed plasmoid — never rsync --delete at that level.  We
+    # own exactly this subdirectory: remove it wholesale, then copy
+    # per file — orphan-free AND idempotent (a repo revision that
+    # deletes a plasmoid file must not leave the orphan behind; the
+    # old additive-only loop never pruned).  kpackagetool6 -i
+    # (kde-cli-tools, in DESKTOP_PLASMA_PACKAGES) is the proper
+    # registration path — it is additive, so the per-file copy is
+    # the source of truth.
+    rm -rf "${dest}"
+    if have kpackagetool6; then
+      kpackagetool6 -t Plasma/Applet -i "$src" >/dev/null 2>&1 \
+        || warn "kpackagetool6 install failed — per-file copy still runs"
+    fi
+    local rel failed=0
+    while IFS= read -r -d '' rel; do
+      # Guarded: this function is called bare under set -e — an
+      # unguarded per-file failure would abort the whole deploy, and
+      # a `|| true` variant would fall through to the ok below.
+      install -D -m 0644 "${src}/${rel}" "${dest}/${rel}" \
+        || { warn "plasmoid copy failed: ${rel}"; failed=1; }
+    done < <(cd "$src" && find . -type f \
+                  ! -path '*/__pycache__/*' ! -name '*.pyc' -printf '%P\0')
+    if [[ "$failed" -eq 0 ]]; then
+      ok "plasmoid ${SECURITY_PANEL_PLASMID} → .local/share/plasma/plasmoids/"
+    else
+      warn "plasmoid ${SECURITY_PANEL_PLASMID} copied with errors — validate will flag the missing files"
+    fi
+    # The repo ships contents/ui/dataconstants.qml with an
+    # @XDG_RUNTIME_DIR@ placeholder (QML cannot read env vars — one
+    # load-bearing occurrence in dataDir, one cosmetic in a comment).
+    # Rewrite the INSTALLED copy, after the install so re-deploys
+    # can't clobber it.  Compute the runtime dir from `id` rather
+    # than $XDG_RUNTIME_DIR: a setup run from ssh/tty may not have
+    # that variable, and /run/user/<uid> is the logind-guaranteed
+    # location.
+    local dc="${dest}/contents/ui/dataconstants.qml"
+    if [[ -f "$dc" ]] && grep -q '@XDG_RUNTIME_DIR@' "$dc" 2>/dev/null; then
+      sed -i "s|@XDG_RUNTIME_DIR@|/run/user/$(id -u)|g" "$dc"
+      ok "dataconstants.qml @XDG_RUNTIME_DIR@ → /run/user/$(id -u)"
+    fi
+  else
+    warn "plasmoid source ${src} not found in repo — widget install skipped"
+  fi
+
+  # --- poller: the widget's data source.  Aggregates the helpers that
+  # CONFIG_MAP_COMMON deployed to ~/.config/conky/ — that whole set
+  # MUST be present or every 5 s tick fails.
+  if [[ -f "${sp_src}/poller.py" ]]; then
+    install -D -m 0755 "${sp_src}/poller.py" \
+      "${HOME}/.local/share/dotfiles/securitypanel/poller.py"
+    ok ".local/share/dotfiles/securitypanel/poller.py (0755)"
+  else
+    warn "poller.py missing from ${sp_src} — widget will sit on 'waiting for data'"
+  fi
+
+  # --- systemd user unit.  Enabled ALWAYS, started WHEN POSSIBLE:
+  # the wants-symlink is the durable state (on a fresh box the unit
+  # starts at first login), but a re-deploy on a RUNNING box must
+  # start the poller here or the already-placed widget sits on
+  # "waiting for data" until the next login.  `systemctl --user
+  # enable` is a wants-symlink + manager reload; the symlink is
+  # written directly as the universal path and the bus (when present)
+  # reconciles — from an ssh/tty context there is no user bus and the
+  # symlink alone still works.
+  local unit="${SECURITY_PANEL_UNIT}.service"
+  local unit_src="${sp_src}/${unit}"
+  local unit_dst="${HOME}/.config/systemd/user/${unit}"
+  if [[ -f "$unit_src" ]]; then
+    deploy_templated_file "$unit_src" "$unit_dst" 0644
+    local wants="${HOME}/.config/systemd/user/default.target.wants"
+    mkdir -p "$wants"
+    ln -sf "$unit_dst" "${wants}/${unit}"
+    if sp_user_bus && systemctl --user daemon-reload >/dev/null 2>&1; then
+      if systemctl --user enable "$unit" >/dev/null 2>&1; then
+        ok "user service ${SECURITY_PANEL_UNIT} enabled"
+      else
+        warn "systemctl --user enable failed — wants symlink written anyway"
+      fi
+      # Start it now when a live user manager answers.  Fresh box:
+      # there is no manager yet, the start fails, and the wants
+      # symlink above is what matters (first login starts it).
+      if systemctl --user start "$unit" >/dev/null 2>&1; then
+        sleep 1   # Type=simple — let the first tick settle before judging
+        if systemctl --user is-active --quiet "$unit"; then
+          ok "poller running — the widget gets data within ~5 s"
+        else
+          warn "poller did not come up — journalctl --user -u ${SECURITY_PANEL_UNIT}"
+        fi
+      else
+        log "poller start skipped in this context — it will start at next login"
+      fi
+    else
+      log "no user dbus in this context — ${SECURITY_PANEL_UNIT} enabled via wants symlink (starts at login)"
+    fi
+  else
+    warn "unit ${unit_src} not found in repo — poller will not autostart"
+  fi
+
+  return 0
+}
+
+sp_seed_python() {
+  # Single source for the offline appletsrc seeder — piped to python3
+  # by sp_seed_offline and written to disk by sp_seed_helper_files
+  # (the first-login helper runs the SAME program).
+  cat <<'PYEOF'
+"""Offline appletsrc seeder for the org.dotfiles.securitypanel
+desktop widget.  Generated by local_setup.sh (deploy time or
+first-login helper) — do not hand-edit the generator.
+
+Usage: seed_placement <appletsrc> <Sx> <Sy> <liveW> <liveH>
+  Sx, Sy : desktop grid step in px per grid unit (measured by
+           local_setup.sh when a live session allows it, else 1 1).
+  liveW, liveH : px size of the display the seeder runs against
+           (0 0 = unknown, e.g. session down — no live row written).
+
+Writes, idempotently:
+  1. [Containments][1][Applets][N] block (immutability=1,
+     plugin=org.dotfiles.securitypanel) +
+     [Configuration][General] mockMode=false — reuses the existing
+     applet id when present (re-deploys never create duplicates).
+  2. ItemGeometries rows: SET semantics — our Applet-N entry is
+     replaced on every matching row and added where missing; other
+     applets' entries on those rows are preserved verbatim.
+
+Geometry (pre-normalized fixed points — the shell's restart
+normalization round-trips these unchanged, verified in the VM):
+  right_units = round_half_up(W / (16*Sx)) * 16
+  gh_units    = floor((H - 88) / (16*Sy)) * 16
+  w_units     = round_half_up(528 / Sx / 16) * 16
+  entry       = (right_units - w_units, 0, w_units, gh_units, 0)
+88 px = 28 px top desktop margin + 60 px bottom panel.
+WINDOW WIDTH is 528, not the 496 the content wants: the desktop
+containment insets the applet CONTENT box by ~28 px (14 px shadow +
+14 px frame margin, verified live 2026-09-30 on the X11 test stack —
+a 496 window settled to a 468 px availableWidth, position-
+independent).  528-28 = 500 px content holds the full 75-slot conky
+layout at the 100-DPI 6.59 px advance; on boxes with a smaller (or
+zero) inset the content is simply wider and the sections' runtime
+slot budgets (SlotMeter.qml) keep the table aligned.  528 = 33*16,
+so every entry stays a grid-normalization fixed point.  At
+Sx = Sy = 1 this reproduces the VM-verified matrix verbatim:
+  1280x720:752,0,528,624,0   1280x800:752,0,528,704,0
+  1366x768:832,0,528,672,0   1600x900:1072,0,528,800,0
+  1920x1080:1392,0,528,992,0 2560x1440:2032,0,528,1344,0
+  3440x1440:2912,0,528,1344,0 3840x2160:3312,0,528,2064,0
+"""
+import math
+import os
+import re
+import sys
+
+PLUGIN = "org.dotfiles.securitypanel"
+COMMON = [(1280, 720), (1280, 800), (1366, 768), (1600, 900),
+          (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)]
+WIDTH = 528          # applet WINDOW width (px) — see docstring: the
+                     # ~28 px containment inset leaves ~500 px of
+                     # content, the width the table layout wants
+MARGIN = 88          # 28px top + 60px bottom panel (px)
+SNAP = 16            # shell normalization quantum (grid units)
+
+
+def rhu(v):
+    # round half-up (the shell's tie-break, per live observation)
+    return int(math.floor(v + 0.5))
+
+
+def entry_units(W, H, Sx, Sy):
+    right = rhu(W / (SNAP * Sx)) * SNAP
+    gh = ((H - MARGIN) // (SNAP * Sy)) * SNAP
+    w = rhu((WIDTH / Sx) / SNAP) * SNAP
+    return (right - w, 0, max(w, SNAP), max(gh, SNAP), 0)
+
+
+def main():
+    path = sys.argv[1]
+    Sx = max(1, int(sys.argv[2]))
+    Sy = max(1, int(sys.argv[3]))
+    W, H = int(sys.argv[4]), int(sys.argv[5])
+    lines = open(path).read().splitlines()
+
+    applet_hdr = re.compile(r"^\[Containments\]\[1\]\[Applets\]\[(\d+)\]$")
+
+    # locate our applet id (reuse — idempotency)
+    nid = None
+    for idx, l in enumerate(lines):
+        if l.strip() == "plugin=" + PLUGIN:
+            for j in range(idx, -1, -1):
+                m = applet_hdr.match(lines[j].strip())
+                if m:
+                    nid = int(m.group(1))
+                    break
+            break
+    fresh = False
+    if nid is None:
+        allids = [int(m) for m in re.findall(
+            r"^\[Containments\]\[\d+\]\[Applets\]\[(\d+)\]$",
+            "\n".join(lines), re.M)]
+        nid = (max(allids) + 1) if allids else 1
+        fresh = True
+
+    # row key -> units.  Horizontal = the fallback key Plasma uses
+    # when the live resolution has no specific row.
+    rows = {"Horizontal": entry_units(1920, 1080, Sx, Sy)}
+    for (w, h) in COMMON:
+        rows["%dx%d" % (w, h)] = entry_units(w, h, Sx, Sy)
+    if W >= 640 and H >= 480:
+        rows["%dx%d" % (W, H)] = entry_units(W, H, Sx, Sy)
+
+    out = []
+    in1 = False
+    seen = set()
+    for l in lines:
+        s = l.strip()
+        if s == "[Containments][1]":
+            in1 = True
+        elif s.startswith("["):
+            in1 = False
+        if in1 and s.startswith("ItemGeometries"):
+            key = s.split("=", 1)[0]
+            res = "Horizontal" if key == "ItemGeometriesHorizontal" \
+                else key[len("ItemGeometries-"):]
+            if res in rows:
+                seen.add(res)
+                pre, _, body = s.partition("=")
+                entries = [e for e in body.split(";") if e]
+                entries = [e for e in entries
+                           if not e.startswith("Applet-%d:" % nid)]
+                x, y, ww, hh, r = rows[res]
+                entries.append("Applet-%d:%d,%d,%d,%d,%d"
+                               % (nid, x, y, ww, hh, r))
+                out.append(pre + "=" + ";".join(entries) + ";")
+                continue
+        out.append(l)
+
+    # missing rows: append at the end of the bare [1] section
+    added = [res for res in rows if res not in seen]
+    ins = None
+    for k, l in enumerate(out):
+        if l.strip() == "[Containments][1]":
+            ins = k + 1
+            while ins < len(out) and not out[ins].strip().startswith("["):
+                ins += 1
+            break
+    if ins is None:
+        # no [1] section at all — create a minimal one (Plasma
+        # normalizes wallpaper/keys on the next restart)
+        out += ["", "[Containments][1]", "formfactor=0", "immutability=1",
+                "location=0", "plugin=org.kde.plasma.folder"]
+        ins = len(out)
+    for res in added:
+        x, y, ww, hh, r = rows[res]
+        key = "ItemGeometriesHorizontal" if res == "Horizontal" \
+            else "ItemGeometries-" + res
+        out.insert(ins, "%s=Applet-%d:%d,%d,%d,%d,%d;"
+                   % (key, nid, x, y, ww, hh, r))
+        ins += 1
+
+    # applet block: after the last [Containments][1]* section
+    if fresh:
+        last1 = -1
+        cur1 = False
+        for k, l in enumerate(out):
+            s = l.strip()
+            if s.startswith("["):
+                cur1 = s.startswith("[Containments][1]")
+            if cur1:
+                last1 = k
+        block = ["",
+                 "[Containments][1][Applets][%d]" % nid,
+                 "immutability=1",
+                 "plugin=" + PLUGIN,
+                 "",
+                 "[Containments][1][Applets][%d][Configuration][General]"
+                 % nid,
+                 "mockMode=false"]
+        if last1 >= 0:
+            out = out[:last1 + 1] + block + out[last1 + 1:]
+        else:
+            out = out + block
+
+    # Atomic write (tmp + rename): appletsrc is owned by the running
+    # session — a truncated in-place write raced with KConfig's own
+    # save could lose EVERY desktop placement, not just ours.
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, path)
+    print("seed-placement: applet id %d (%s), %d geometry rows "
+          "(Sx=%d Sy=%d)" % (nid, "reused" if not fresh else "allocated",
+                            len(rows), Sx, Sy))
+
+
+main()
+PYEOF
+}
+
+sp_seed_offline() {
+  # sp_seed_offline <appletsrc> <Sx> <Sy> <W> <H>
+  # Write the applet block + geometry matrix while the shell is
+  # stopped.  Returns 1 if the shell is up AND cannot be stopped
+  # (never write appletsrc mid-session — the session owns the file).
+  local appletsrc="$1" Sx="$2" Sy="$3" W="$4" H="$5"
+  local unit; unit="$(sp_shell_unit)"
+  local shell_up=0
+  if have pgrep && pgrep -x plasmashell >/dev/null 2>&1; then
+    shell_up=1
+  fi
+  if [[ "$shell_up" -eq 1 ]]; then
+    if [[ -z "$unit" ]] || ! sp_shell_down "$unit"; then
+      log "plasmashell is up but could not be stopped — not writing appletsrc mid-session"
+      return 1
+    fi
+  fi
+  if ! sp_seed_python | python3 - "$appletsrc" "$Sx" "$Sy" "$W" "$H"; then
+    if [[ "$shell_up" -eq 1 ]]; then
+      sp_shell_up "$unit" || warn "plasmashell did not come back up — log out and in to restore the session"
+    fi
+    warn "appletsrc seed failed"
+    return 1
+  fi
+  if [[ "$shell_up" -eq 1 ]]; then
+    if ! sp_shell_up "$unit"; then
+      warn "plasmashell did not come back up — log out and in to restore the session"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+sp_move_applet() {
+  # sp_move_applet <appletsrc> <gx> <gy> — temporary measurement
+  # position: set our Applet-N entry to (gx,gy,496,160,0) on EVERY
+  # ItemGeometries row (the shell reads the live-resolution row or
+  # the Horizontal fallback — whichever, it lands where we point it).
+  # 160 units = short measurement slot, deliberately NOT oversized:
+  # the shot-diff union must span exactly y 0..240 grid units
+  # (P0 y=0..160, P1 y=80..240) for the Sy derivation; a full-height
+  # clamp would make the union the grid height instead.  All values
+  # are 16-unit multiples, so shell normalization is a no-op
+  # (fixed points).  Other applets' entries are preserved.
+  python3 - "$1" "$2" "$3" <<'PYEOF'
+import os, re, sys
+path, gx, gy = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path).read().splitlines()
+nid = None
+for idx, l in enumerate(lines):
+    if l.strip() == "plugin=org.dotfiles.securitypanel":
+        for j in range(idx, -1, -1):
+            m = re.match(r"\[Containments\]\[1\]\[Applets\]\[(\d+)\]",
+                         lines[j].strip())
+            if m:
+                nid = m.group(1)
+                break
+        break
+if nid is None:
+    sys.exit("no securitypanel applet in appletsrc — seed first")
+# desktop applets are placed by [Containments][1]'s rows only —
+# other containments (panels) have their own ItemGeometries rows
+# that must be preserved verbatim
+out = []
+in1 = False
+for l in lines:
+    s = l.strip()
+    if s == "[Containments][1]":
+        in1 = True
+    elif s.startswith("["):
+        in1 = False
+    if in1 and s.startswith("ItemGeometries"):
+        pre, _, body = s.partition("=")
+        entries = [e for e in body.split(";") if e]
+        entries = [e for e in entries
+                   if not e.startswith("Applet-%s:" % nid)]
+        entries.append("Applet-%s:%s,%s,496,160,0" % (nid, gx, gy))
+        out.append(pre + "=" + ";".join(entries) + ";")
+    else:
+        out.append(l)
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    f.write("\n".join(out) + "\n")
+os.replace(tmp, path)
+print("temp geometry: Applet-%s at %s,%s (measurement)" % (nid, gx, gy))
+PYEOF
+}
+
+sp_seed_helper_files() {
+  # One-shot first-login placement helper.  Armed when appletsrc does
+  # not exist yet (fresh install, session down) — we must NOT fabricate
+  # the file here: a hand-made [1]-only appletsrc would strip the
+  # factory panel layout (bottom panel + systray) at first login.
+  # Instead: XDG autostart runs seed-placement.sh at the first plasma
+  # login, which stops the shell, seeds the standard matrix with the
+  # SAME python the deploy path uses, restarts the shell, and removes
+  # its own autostart entry.  Self-disarming on any later run where
+  # the widget is already placed.
+  local d="${HOME}/.local/share/dotfiles/securitypanel"
+  mkdir -p "$d"
+  sp_seed_python > "${d}/seed-placement.py"
+  chmod 0755 "${d}/seed-placement.py"
+  cat > "${d}/seed-placement.sh" <<'SPHELPER'
+#!/usr/bin/env bash
+# One-shot: place org.dotfiles.securitypanel on the desktop at first
+# plasma login, then remove this autostart entry.  Never fails a
+# login: every step is guarded; worst case the widget is simply not
+# placed until the next login.  Generated by local_setup.sh.
+state="${HOME}/.local/state"
+mkdir -p "$state" 2>/dev/null || true
+log() {
+  echo "[securitypanel-seed $(date +%s)] $*" >> "${state}/dotfiles-securitypanel-seed.log" 2>/dev/null || true
+}
+autostart="${HOME}/.config/autostart/dotfiles-securitypanel-placement.desktop"
+applet="${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc"
+seedpy="${HOME}/.local/share/dotfiles/securitypanel/seed-placement.py"
+disarm() { rm -f "$autostart"; }
+
+# already placed (re-deploy, manual add, …) — nothing to do
+if grep -q 'plugin=org.dotfiles.securitypanel' "$applet" 2>/dev/null; then
+  log "widget already placed — disarming"
+  disarm
+  exit 0
+fi
+if [[ ! -f "$seedpy" ]]; then
+  log "seed-placement.py missing — keeping autostart, retry next login"
+  exit 0
+fi
+
+# wait for plasmashell (autostart fires around session start)
+i=0
+while [[ "$i" -lt 90 ]]; do
+  if pgrep -x plasmashell >/dev/null 2>&1; then break; fi
+  sleep 1
+  i=$((i + 1))
+done
+if ! pgrep -x plasmashell >/dev/null 2>&1; then
+  log "plasmashell never came up — retrying next login"
+  exit 0
+fi
+
+# stop the shell — appletsrc is owned by the running session
+unit=""
+if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" || -S "/run/user/$(id -u)/bus" ]]; then
+  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
+  unit="$(systemctl --user list-unit-files 2>/dev/null | awk '{print $1}' \
+         | grep -E '^(plasma-plasmashell|plasmashell)\.service$' | head -1)"
+fi
+if [[ -n "$unit" ]]; then
+  systemctl --user stop "$unit" 2>/dev/null || true
+  i=0
+  while [[ "$i" -lt 30 ]] && pgrep -x plasmashell >/dev/null 2>&1; do
+    sleep 0.5
+    i=$((i + 1))
+  done
+fi
+
+# appletsrc is owned by the RUNNING session.  If the shell is still up
+# here (its unit name was not recognised above, or the stop failed and
+# the wait expired), a write now races KConfig's own saves — and we
+# must NOT disarm on a raced attempt, so leave the helper armed: it
+# re-fires next login.
+if pgrep -x plasmashell >/dev/null 2>&1; then
+  log "plasmashell still running (stop failed or unit unknown) — retrying next login"
+  exit 0
+fi
+
+# the session should have created appletsrc by now; if not, retry later
+if [[ ! -f "$applet" ]]; then
+  log "appletsrc still absent after session start — retrying next login"
+  if [[ -n "$unit" ]]; then
+    systemctl --user start "$unit" 2>/dev/null || true
+  fi
+  exit 0
+fi
+
+if python3 "$seedpy" "$applet" 1 1 0 0 >> "${state}/dotfiles-securitypanel-seed.log" 2>&1; then
+  log "placement seeded (standard Sx=Sy=1 matrix)"
+else
+  log "seed failed (see ${state}/dotfiles-securitypanel-seed.log) — retrying next login"
+  if [[ -n "$unit" ]]; then
+    systemctl --user start "$unit" 2>/dev/null || true
+  fi
+  exit 0
+fi
+if [[ -n "$unit" ]]; then
+  systemctl --user start "$unit" 2>/dev/null || true
+fi
+log "done — disarming"
+disarm
+exit 0
+SPHELPER
+  chmod 0755 "${d}/seed-placement.sh"
+  cat > "${HOME}/.config/autostart/dotfiles-securitypanel-placement.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=dotfiles-securitypanel-placement
+Comment=One-shot: place the security panel widget on the desktop (safe to delete after first login)
+Exec=${HOME}/.local/share/dotfiles/securitypanel/seed-placement.sh
+X-SystemdType=simple
+OnlyShowIn=KDE;
+X-KDE-autostart-after=panel
+Terminal=false
+Hidden=false
+EOF
+  chmod 0644 "${HOME}/.config/autostart/dotfiles-securitypanel-placement.desktop"
+  ok "first-login placement helper armed (autostart + ${d}/seed-placement.{py,sh})"
+  return 0
+}
+
+seed_security_panel_placement() {
+  # Desktop placement: securitypanel widget top-right on containment
+  # [1] (where conky used to sit) + the multi-resolution
+  # ItemGeometries matrix.  appletsrc is owned by the running shell —
+  # every offline write happens while plasmashell is stopped
+  # (mid-session edits race the session writer; on the VM rig
+  # layout reloads crashed the shell).  Three cases:
+  #
+  #   A. appletsrc absent (fresh install, session down) → arm the
+  #      one-shot first-login helper (sp_seed_helper_files) that
+  #      seeds the standard matrix at the first plasma login.
+  #   B. appletsrc present, session DOWN → offline seed with the
+  #      standard matrix (Sx=Sy=1 px/unit — the VM-verified fixed
+  #      points; the shell normalizes the active row at the first
+  #      restart, so even if the real grid step differs the live
+  #      position self-corrects once, and a later in-session deploy
+  #      re-measures below).
+  #   C. appletsrc present, session UP → attempt the EMPIRICAL
+  #      grid-step measurement (A's 1-cell-offset method, ported):
+  #      two shots of the desktop with the widget at two 16-unit
+  #      grid positions, diff → Sx/Sy, then the matrix computed
+  #      from the live resolution.  Any gate/analysis failure →
+  #      standard matrix, logged.
+  local appletsrc="${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc"
+
+  if [[ ! -f "$appletsrc" ]]; then
+    sp_seed_helper_files
+    log "appletsrc not present yet — first-login helper armed (seeds placement at next plasma login)"
+    return 0
+  fi
+
+  local shell_up=0
+  if have pgrep && pgrep -x plasmashell >/dev/null 2>&1; then
+    shell_up=1
+  fi
+  local unit; unit="$(sp_shell_unit)"
+  if [[ "$shell_up" -eq 0 || -z "$unit" ]]; then
+    # session down (or no manageable user unit) — offline seed, standard matrix
+    if sp_seed_offline "$appletsrc" 1 1 0 0; then
+      ok "securitypanel placement seeded (offline, standard Sx=Sy=1 matrix)"
+    else
+      warn "securitypanel placement not seeded (see log) — first-login helper will pick it up"
+      sp_seed_helper_files
+    fi
+    return 0
+  fi
+
+  # --- session up: measurement gates (all must pass)
+  local gates=""
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]] && have spectacle; then
+    :
+  elif [[ -n "${DISPLAY:-}" ]] && have import; then
+    :
+  else
+    gates+="screenshot tool (spectacle/import) "
+  fi
+  if ! have magick && ! have convert; then
+    gates+="ImageMagick "
+  fi
+  if ! sp_user_bus; then
+    gates+="user dbus "
+  fi
+  if [[ -n "$gates" ]]; then
+    log "grid-step measurement skipped (missing: ${gates%?}) — seeding standard matrix"
+    if sp_seed_offline "$appletsrc" 1 1 0 0; then
+      ok "securitypanel placement seeded (standard Sx=Sy=1 matrix)"
+    else
+      warn "securitypanel placement not seeded (session up, no stop path) — first-login helper will pick it up"
+      sp_seed_helper_files
+    fi
+    return 0
+  fi
+
+  # Measurement moves the EXISTING widget to two probe positions, so
+  # it only applies to re-installs (case C).  A first placement while
+  # the session is up seeds the standard matrix instead (the shell's
+  # restart normalization self-corrects the live row).
+  if ! grep -q "plugin=${SECURITY_PANEL_PLASMID}" "$appletsrc" 2>/dev/null; then
+    log "first placement with session up — standard matrix (measurement needs an existing widget)"
+    if sp_seed_offline "$appletsrc" 1 1 0 0; then
+      ok "securitypanel placement seeded (standard Sx=Sy=1 matrix)"
+    else
+      warn "securitypanel placement not seeded — first-login helper will pick it up"
+      sp_seed_helper_files
+    fi
+    return 0
+  fi
+
+  # --- empirical grid-step measurement (A's 1-cell-offset method,
+  # ported).  Move the widget to two positions that are normalized
+  # fixed points (16-unit snaps add zero drift at both):
+  #   P0 = (64, 0),   P1 = (224, 80)   → delta (160, 80) grid units
+  # Both written as short 160-unit-tall slots (496×160 — all 16-unit
+  # multiples, so normalization is a no-op at either position).  The
+  # diff of the two shots is the union of the two slot rectangles:
+  #   bbox width  = 656·Sx px   (x spans 64..720 grid units)
+  #   bbox height = 240·Sy px   (y spans 0..240 grid units)
+  # (P1's bottom, 240 units, stays inside the grid at every
+  # supported resolution; if the slot overflows at an exotic step the
+  # sanity gates below abort and the standard matrix is seeded.)
+  # → Sx = round(bw/656), Sy = round(bh/240), each sanity-gated.
+  # Every appletsrc write happens while the shell is stopped; any
+  # failure falls back to the standard matrix (sp_seed_offline),
+  # which also restores proper geometry if a temp position was left.
+  local tmpd shotA shotB
+  tmpd="$(mktemp -d 2>/dev/null)" || {
+    warn "mktemp failed — seeding standard matrix"
+    sp_seed_offline "$appletsrc" 1 1 0 0
+    return 0
+  }
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmpd'" RETURN
+
+  local abort_reason=""
+  if ! sp_shell_down "$unit"; then
+    abort_reason="could not stop plasmashell for shot 1"
+  elif ! sp_move_applet "$appletsrc" 64 0; then
+    abort_reason="temp geometry P0 not written"
+  elif ! sp_shell_up "$unit"; then
+    abort_reason="plasmashell did not come up for shot 1"
+  else
+    sp_unlock
+    shotA="${tmpd}/A.png"
+    if ! sp_screenshot "$shotA"; then
+      abort_reason="screenshot A failed"
+    elif ! sp_shell_down "$unit"; then
+      abort_reason="could not stop plasmashell for shot 2"
+    elif ! sp_move_applet "$appletsrc" 224 80; then
+      abort_reason="temp geometry P1 not written"
+    elif ! sp_shell_up "$unit"; then
+      abort_reason="plasmashell did not come up for shot 2"
+    else
+      sp_unlock
+      shotB="${tmpd}/B.png"
+      if ! sp_screenshot "$shotB"; then
+        abort_reason="screenshot B failed"
+      else
+        # diff → bounding box of ALL changed pixels (the union of the
+        # two slot rectangles) → Sx/Sy.  -format %@ gives the trim box
+        # directly; no connected-components pass (the compare mask
+        # carries several colours, so its components are fragments of
+        # the union, not the union itself).  Input image FIRST: this
+        # ImageMagick 7 rejects -define/-connected-components before
+        # the input.
+        local ccbin diffmask bbox
+        if have magick; then
+          ccbin=magick
+        else
+          ccbin=convert
+        fi
+        diffmask="${tmpd}/diff.png"
+        if [[ "$ccbin" == "magick" ]]; then
+          magick compare -fuzz 8% "$shotA" "$shotB" "$diffmask" 2>/dev/null || true
+          bbox="$("$ccbin" "$diffmask" -format %@ info: 2>/dev/null || true)"
+        else
+          compare -fuzz 8% "$shotA" "$shotB" "$diffmask" 2>/dev/null || true
+          bbox="$(convert "$diffmask" -format %@ info: 2>/dev/null || true)"
+        fi
+        local wh
+        wh="$(identify -format '%w %h' "$shotA" 2>/dev/null || true)"
+        local liveW liveH
+        liveW="${wh%% *}"
+        liveH="${wh##* }"
+        local cells
+        cells="$(python3 - "$bbox" "$liveW" "$liveH" "$appletsrc" 2>"${tmpd}/py-err.txt" <<'PYEOF'
+import re, sys
+bbox, W, H, appletsrc = sys.argv[1:5]
+W, H = int(W), int(H)
+m = re.match(r"(\d+)x(\d+)\+(\d+)\+(\d+)", bbox or "")
+if not m or H < 600:
+    sys.exit("no changed region / screen too small")
+bw, bh = int(m.group(1)), int(m.group(2))
+if bw < 100 or bh < 50:
+    sys.exit("changed region too small (bw=%d bh=%d)" % (bw, bh))
+# expected union: x 64..720 units (656), y 0..240 units (240)
+Sx = max(1, int(round(bw / 656.0)))
+Sy = max(1, int(round(bh / 240.0)))
+if abs(bw - 656 * Sx) > 24 * Sx or abs(bh - 240 * Sy) > 24 * Sy:
+    sys.exit("implausible grid step (bw=%d bh=%d → Sx=%d Sy=%d)" % (bw, bh, Sx, Sy))
+if Sx > 8 or Sy > 8:
+    sys.exit("implausible grid step Sx=%d Sy=%d" % (Sx, Sy))
+# collision guard: another applet overlapping P0/P1 rects on the live
+# row would have displaced the widget → the numbers above are bogus
+lines = open(appletsrc).read().splitlines()
+key = None
+for l in lines:
+    if l.strip().startswith("ItemGeometries-%dx%d=" % (W, H)):
+        key = l.strip()
+        break
+if key is None:
+    for l in lines:
+        if l.strip().startswith("ItemGeometriesHorizontal="):
+            key = l.strip()
+            break
+if key is not None:
+    ours = "org.dotfiles.securitypanel"
+    nid = None
+    for idx, l in enumerate(lines):
+        if l.strip() == "plugin=" + ours:
+            for j in range(idx, -1, -1):
+                m2 = re.match(r"\[Containments\]\[1\]\[Applets\]\[(\d+)\]", lines[j].strip())
+                if m2:
+                    nid = m2.group(1)
+                    break
+            break
+    rects = []
+    for e in key.split("=", 1)[1].split(";"):
+        e = e.strip()
+        if not e or (nid is not None and e.startswith("Applet-%s:" % nid)):
+            continue
+        m3 = re.match(r"Applet-\d+:(\d+),(\d+),(\d+),(\d+)", e)
+        if m3:
+            x, y, w, h = (int(m3.group(1)) * Sx, int(m3.group(2)) * Sy,
+                          int(m3.group(3)) * Sx, int(m3.group(4)) * Sy)
+            rects.append((x, y, w, h))
+    for (px, py, pw, ph) in [(64 * Sx, 0, 496 * Sx, 160 * Sy),
+                             (224 * Sx, 80 * Sy, 496 * Sx, 160 * Sy)]:
+        for (x, y, w, h) in rects:
+            if x < px + pw and px < x + w and y < py + ph and py < y + h:
+                sys.exit("another applet overlaps the measurement slot")
+print("%d %d" % (Sx, Sy))
+PYEOF
+)" || {
+          abort_reason="grid-step analysis failed: $(head -1 "${tmpd}/py-err.txt" 2>/dev/null || echo 'no output')"
+          cells=""
+        }
+      fi
+    fi
+  fi
+
+  if [[ -n "$abort_reason" ]]; then
+    warn "grid-step measurement aborted (${abort_reason}) — restoring standard matrix"
+    if sp_seed_offline "$appletsrc" 1 1 0 0; then
+      ok "securitypanel placement re-seeded (standard Sx=Sy=1 matrix)"
+    else
+      warn "standard-matrix restore refused or failed — the temp measurement geometry may remain in appletsrc; re-run the seeder when the session is idle"
+    fi
+    # The measurement chain stopped the shell BEFORE the abort;
+    # sp_seed_offline only restarts what it found UP at its own entry,
+    # so a shell that died mid-measurement would never come back — and
+    # the ok above would have printed on top of a session with kwin
+    # but no plasmashell (no panels, no desktop).  Restore it here.
+    if [[ -n "$unit" ]] && ! pgrep -x plasmashell >/dev/null 2>&1; then
+      sp_shell_up "$unit" \
+        || warn "plasmashell did not come back up — log out and in to restore the session"
+    fi
+    return 0
+  fi
+
+  local Sx Sy
+  read -r Sx Sy <<< "$cells"
+  # final matrix with the measured step + live resolution
+  if sp_seed_offline "$appletsrc" "$Sx" "$Sy" "${liveW:-0}" "${liveH:-0}"; then
+    ok "securitypanel placement seeded (measured grid step Sx=${Sx} Sy=${Sy}, live ${liveW}x${liveH})"
+  else
+    warn "final matrix write failed — leaving standard matrix if present"
+  fi
+  return 0
 }
 
 # ============================================================
@@ -2321,6 +3401,24 @@ deploy_phase() {
     deploy_one "$name" "$dest"
   done
 
+  # Repo-root pointer for the deployed python helpers.  health.py's
+  # supply-chain row needs the checkout path to find
+  # scripts/verify-pins.sh: the poller's user unit gets it as
+  # DOTFILES_REPO (template substitution), but conky's execpi
+  # children (i3 mode) inherit no env — the pointer is what resolves
+  # it there (candidate #2 in check_pins).
+  local pointer_dir="${HOME}/.local/state/dotfiles"
+  local pointer="${pointer_dir}/dotfiles-repo"
+  if install -d -m 0700 "$pointer_dir" \
+     && printf '%s\n' "$SCRIPT_DIR" > "${pointer}.tmp"; then
+    chmod 0600 "${pointer}.tmp"
+    mv -f "${pointer}.tmp" "$pointer"
+    ok ".local/state/dotfiles/dotfiles-repo (repo-root pointer for the deployed helpers)"
+  else
+    rm -f "${pointer}.tmp"
+    warn "could not write the repo-root pointer — the supply-chain row degrades in conky mode"
+  fi
+
   # Desktop-specific config trees.
   case "$DESKTOP" in
     i3)
@@ -2340,13 +3438,17 @@ deploy_phase() {
       # a subdir).  Each is a direct copy; idempotent re-runs overwrite.
       local plasma_src="${DOTFILES_DIR}/plasma"
       local f
-      # kdeglobals / kwinrc / kwinrulesrc / plasmarc / konsolerc /
-      # breezerc — full-file overwrite is safe.  These contain only
-      # OUR theme tunables (cyberpunk colours, kwin desktops/effects,
-      # window rules for conky); plasma's runtime additions go in
-      # other files (plasma-org.kde.plasma.desktop-appletsrc,
-      # kactivitymanagerdrc, …) that we deliberately don't touch.
-      for f in kdeglobals kwinrc kwinrulesrc plasmarc konsolerc breezerc krunnerrc; do
+      # kdeglobals / kwinrc / plasmarc / konsolerc / breezerc —
+      # full-file overwrite is safe.  These contain only OUR theme
+      # tunables (cyberpunk colours, kwin desktops/effects); plasma's
+      # runtime additions go in other files (plasma-org.kde.plasma.
+      # desktop-appletsrc, kactivitymanagerdrc, …) that we deliberately
+      # don't touch.  kwinrulesrc is NO LONGER deployed: its only
+      # rule was the conky-desktop-pin, and conky's desktop integration
+      # is retired on this path (retire_conky_plasma removes the pin
+      # from any pre-existing file; on a fresh box the file is simply
+      # never created — KWin runs with the default empty ruleset).
+      for f in kdeglobals kwinrc plasmarc konsolerc breezerc krunnerrc; do
         if [[ -f "${plasma_src}/${f}" ]]; then
           install -D -m 0644 "${plasma_src}/${f}" "${HOME}/.config/${f}"
           ok ".config/${f}"
@@ -2525,9 +3627,10 @@ deploy_phase() {
       # would fail.  Substituting @HOME@ → real $HOME at deploy time is
       # the only correct fix here.  apply-theme.sh lives at ~/.config/
       # plasma/apply-theme.sh and is referenced by cyberpunk-theme.desktop.
-      deploy_templated_file \
-        "${plasma_src}/autostart/conky.desktop" \
-        "${HOME}/.config/autostart/conky.desktop" 0644
+      # (The former conky.desktop entry is no longer deployed: conky's
+      # desktop integration is retired on this path — retire_conky_plasma
+      # removes any pre-existing one.  The dashboard is now the
+      # securitypanel widget, placed via appletsrc, not XDG autostart.)
       deploy_templated_file \
         "${plasma_src}/autostart/cyberpunk-theme.desktop" \
         "${HOME}/.config/autostart/cyberpunk-theme.desktop" 0644
@@ -2603,6 +3706,20 @@ deploy_phase() {
       deploy_templated_file \
         "${plasma_src}/cyberpunk-cheatsheet.desktop" \
         "${HOME}/.local/share/applications/cyberpunk-cheatsheet.desktop" 0644
+
+      # ── Security panel widget (replaces conky on the plasma path) ──
+      # retire_conky_plasma:      remove conky's desktop integration
+      #                           (autostart entry, kwin pin rule,
+      #                           running processes — NOT the package)
+      # install_security_panel_widget: plasmoid + poller + user service
+      # seed_security_panel_placement: desktop [1] top-right + the
+      #                           multi-resolution geometry matrix
+      # (measures the live grid step when a session is up; standard
+      # matrix otherwise).  Every sub-step is non-fatal by design —
+      # validate_phase flags anything that is missing.
+      retire_conky_plasma
+      install_security_panel_widget
+      seed_security_panel_placement
       ;;
   esac
 
@@ -2662,8 +3779,11 @@ deploy_phase() {
   case "$DESKTOP" in
     i3) patch_picom_backend ;;
   esac
-  # Always patch conky window type — the function handles both desktops.
-  # Must run after deploy so rsync doesn't overwrite the patched config.
+  # Always patch conky window type — the function handles both desktops
+  # (i3: sed to 'override' + relaunch; plasma: deliberate no-op, since
+  # retire_conky_plasma removed the conky desktop integration there and
+  # the securitypanel widget replaced it).  Must run after deploy so
+  # rsync doesn't overwrite the patched config.
   patch_conky_window_type
 
   # Wallpaper: prefer the curated Unsplash hacker image
@@ -2734,8 +3854,11 @@ deploy_phase() {
       fi
 
       log "Enabling lightdm …"
-      sudo systemctl enable lightdm >/dev/null 2>&1 || true
-      ok "lightdm enabled (run \`sudo systemctl start lightdm\` to start now)"
+      if sudo systemctl enable lightdm >/dev/null 2>&1; then
+        ok "lightdm enabled (run \`sudo systemctl start lightdm\` to start now)"
+      else
+        warn "could not enable lightdm (sudo refused or unit missing) — if not already enabled, run \`sudo systemctl enable lightdm\`"
+      fi
       ;;
     plasma)
       # SDDM dropin (Wayland default session, breeze theme) — root-owned.
@@ -2744,6 +3867,70 @@ deploy_phase() {
         sudo install -d -m 0755 /etc/sddm.conf.d
         sudo install -m 0644 "$sddm_src" /etc/sddm.conf.d/10-wayland.conf
         ok "/etc/sddm.conf.d/10-wayland.conf"
+      fi
+
+      # VMs / no-KMS hypervisors: Plasma Wayland does not come up on
+      # virtio/vbox/VMware-SVGA/bochs GPUs — plasmashell crash-loops and
+      # the login screen freezes (verified on a Debian 13 virtio VM:
+      # kwin_wayland "failed to create dri2 screen", kdeconnectd/copyq
+      # coredumps, no :0 plasmashell).  Pin sddm to the X11 display
+      # server so only "Plasma (X11)" (plasmax11.desktop) is offered.
+      # Real NVIDIA hardware keeps the unpinned default from
+      # 10-wayland.conf and picks the session at the greeter.
+      # Probe the DRIVER (installed OR loaded), not just a loaded module:
+      # on a fresh NVIDIA box the dkms module is installed in stage 1 but
+      # not loaded until first reboot — probing lsmod alone mis-pinned
+      # brand-new NVIDIA hardware to X11.  Symmetric unpin: a pin written
+      # before the driver was present must be removed once NVIDIA shows
+      # up, or it survives every later re-run.
+      local nvidia_present=0
+      if modinfo nvidia >/dev/null 2>&1 \
+         || lsmod 2>/dev/null | grep -q '^nvidia' \
+         || [[ -d /proc/driver/nvidia ]] \
+         || dpkg -l 'nvidia-kernel-*' 'nvidia-open-kernel-*' 'nvidia-driver*' 2>/dev/null | grep -q '^ii'; then
+        nvidia_present=1
+      fi
+      if [[ "$nvidia_present" -eq 1 ]]; then
+        if [[ -f /etc/sddm.conf.d/20-displayserver-x11.conf ]]; then
+          sudo rm -f /etc/sddm.conf.d/20-displayserver-x11.conf
+          ok "removed stale /etc/sddm.conf.d/20-displayserver-x11.conf (NVIDIA present — Wayland session available)"
+        else
+          log "NVIDIA driver present — not pinning SDDM to X11 (Wayland session available)"
+        fi
+      else
+        sudo bash -c 'printf "[Main]\nDisplayServer=x11\n" > /etc/sddm.conf.d/20-displayserver-x11.conf'
+        ok "/etc/sddm.conf.d/20-displayserver-x11.conf (X11 pinned — no NVIDIA driver installed or loaded)"
+      fi
+
+      # Passwordless read-only ss for the securitypanel's data layer.
+      # The netstat/listenports helpers prefer `sudo -n ss`: without
+      # root, `ss -p` only reports process names for sockets the calling
+      # user owns, so every root-owned connection (sshd, NetworkManager,
+      # VPN daemons, …) degrades to proc "-" in CONNECTIONS / LISTENING
+      # PORTS.  The narrow sudoers ruleset (harden) carries the same
+      # DOTFILES_NET alias; this drop-in gives non-hardened boxes the
+      # minimal equivalent for the widget.  Read-only commands only.
+      # Validate with visudo BEFORE installing — a broken sudoers file
+      # can lock root out (same discipline as _install_sudoers_file).
+      local net_sudoers
+      net_sudoers="$(mktemp)" || net_sudoers=""
+      if [[ -z "$net_sudoers" ]]; then
+        warn "mktemp failed — dotfiles-net sudoers not installed (root-owned sockets show no process name in the widget until a re-run or \`harden\`)"
+      fi
+      if [[ -n "$net_sudoers" ]]; then
+        cat > "$net_sudoers" <<EOF
+# /etc/sudoers.d/dotfiles-net — passwordless read-only ss for the
+# Plasma securitypanel widget (dotfiles netstat.py / listenports.py).
+# Generated by local_setup.sh on $(date -Iseconds).
+${USER} ALL=(root) NOPASSWD: /usr/bin/ss -ta -nip, /usr/bin/ss -ua -nip, /usr/bin/ss -wa -nip, /usr/bin/ss -tl -nlp, /usr/bin/ss -ul -nlp
+EOF
+        if visudo -cf "$net_sudoers" >/dev/null 2>&1; then
+          sudo install -m 0440 "$net_sudoers" /etc/sudoers.d/dotfiles-net
+          ok "/etc/sudoers.d/dotfiles-net (passwordless ss — full process names in the widget)"
+        else
+          warn "dotfiles-net sudoers failed visudo validation — not installed (widget degrades to user-owned procs only)"
+        fi
+        rm -f "$net_sudoers"
       fi
 
       # Disable lightdm (if present from a previous i3 install) BEFORE
@@ -2755,8 +3942,11 @@ deploy_phase() {
       fi
 
       log "Enabling sddm …"
-      sudo systemctl enable sddm >/dev/null 2>&1 || true
-      ok "sddm enabled (run \`sudo systemctl start sddm\` to start now)"
+      if sudo systemctl enable sddm >/dev/null 2>&1; then
+        ok "sddm enabled (run \`sudo systemctl start sddm\` to start now)"
+      else
+        warn "could not enable sddm (sudo refused or unit missing) — if not already enabled, run \`sudo systemctl enable sddm\`"
+      fi
 
       # Live-apply theme + wallpaper if plasmashell is already running
       # (e.g. re-deploying from a plasma session).  Otherwise the
@@ -3179,12 +4369,11 @@ terminal_phase() {
 # Common checks — relevant under either desktop.  Terminal stack, CLI
 # tooling, VPN, network backbone, hardware diagnostics.
 declare -a VAL_CHECKS_COMMON=(
-  # Use `sudo -ln` (list permissions) — exits 0 whenever the user has
-  # ANY passwordless capability, so this works in both broad-sudo
-  # (install mode) and narrow-sudo (post-harden) configurations.
-  # `sudo -n true` would have falsely failed on a hardened system because
-  # /usr/bin/true isn't on the narrow allowlist.
-  "sudo (NOPASSWD)|sudo -ln 2>/dev/null | grep -q NOPASSWD"
+  # (The former "sudo (NOPASSWD)" validate line was removed: on a FRESH
+  # box the dotfiles sudoers drop-in is only written in stage 6, so the
+  # check always failed on healthy fresh installs and printed a
+  # spurious bad line in the final report.  Sudo state is reported by
+  # stage 6 itself and the /etc/dotfiles-hardened marker instead.)
   "alacritty|command -v alacritty"
   "wallpaper|test -f ${HOME}/.config/wallpaper/wallpaper.png"
   "tmux|command -v tmux"
@@ -3274,14 +4463,27 @@ declare -a VAL_CHECKS_PLASMA=(
   "plasma-pa|dpkg -l plasma-pa 2>/dev/null | grep -q '^ii'"
   "kdeglobals|test -f ${HOME}/.config/kdeglobals"
   "kwinrc|test -f ${HOME}/.config/kwinrc"
-  "kwinrulesrc (conky pin)|test -f ${HOME}/.config/kwinrulesrc"
+  # conky desktop integration must be RETIRED on the plasma path —
+  # these verify the removal (absent file / absent pin block), not
+  # presence.  A leftover kwinrulesrc with no pin is fine (KWin
+  # defaults); a leftover conky.desktop is a real regression.
+  "conky autostart retired|! test -e ${HOME}/.config/autostart/conky.desktop"
+  "conky pin retired|! grep -q 'conky-desktop-pin' ${HOME}/.config/kwinrulesrc 2>/dev/null"
   "kscreenlockerrc|test -f ${HOME}/.config/kscreenlockerrc"
   "CyberpunkCyan color scheme|test -f ${HOME}/.local/share/color-schemes/CyberpunkCyan.colors"
   "konsole CyberpunkCyan profile|test -f ${HOME}/.local/share/konsole/CyberpunkCyan.profile"
   "apply-theme.sh|test -x ${HOME}/.config/plasma/apply-theme.sh"
-  "conky autostart|test -f ${HOME}/.config/autostart/conky.desktop"
   "cyberpunk-theme autostart|test -f ${HOME}/.config/autostart/cyberpunk-theme.desktop"
   "/etc/sddm.conf.d/10-wayland.conf|test -f /etc/sddm.conf.d/10-wayland.conf"
+  # securitypanel widget — the plasma-path dashboard (replaces conky).
+  # Placement passes if the applet is already in appletsrc OR the
+  # first-login helper is armed (fresh install: appletsrc does not
+  # exist yet and the helper seeds it at first login).
+  "securitypanel plasmoid|test -f ${HOME}/.local/share/plasma/plasmoids/org.dotfiles.securitypanel/metadata.json"
+  "securitypanel poller|test -x ${HOME}/.local/share/dotfiles/securitypanel/poller.py"
+  "securitypanel unit|test -f ${HOME}/.config/systemd/user/dotfiles-security-panel.service"
+  "securitypanel unit enabled|systemctl --user is-enabled dotfiles-security-panel 2>/dev/null | grep -qx enabled || test -L ${HOME}/.config/systemd/user/default.target.wants/dotfiles-security-panel.service"
+  "securitypanel placement|grep -q 'plugin=org.dotfiles.securitypanel' ${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc 2>/dev/null || test -f ${HOME}/.config/autostart/dotfiles-securitypanel-placement.desktop"
 )
 
 # ============================================================
@@ -3308,6 +4510,13 @@ declare -a VAL_CHECKS_PLASMA=(
 # `./local_setup.sh unharden` reverses each of these (broad NOPASSWD
 # back, ufw disable, unattended-upgrades disabled, dhcpcd DNS restored).
 # Both sub-commands are idempotent and safe to re-run.
+#
+# As of 2026-09-27 `setup` ALSO runs this baseline automatically as its
+# final stage — `./local_setup.sh baseline` (security_baseline_phase)
+# sweeps an existing system first and applies only the missing pieces,
+# with foreign-config guards in the components below (backup before
+# replace; ufw rules preserved).  Manual `harden`/`baseline` remain the
+# way to re-apply or re-check on an installed system.
 
 # --- 1. Sudoers narrowing -----------------------------------
 # Path layout: we keep /etc/sudoers.d/<user> as the canonical sudoers
@@ -3411,7 +4620,18 @@ _install_sudoers_file() {
     err "sudoers content failed visudo -c — refusing to install"
     return 1
   fi
-  sudo install -m 0440 -o root -g root "$tmp" "/etc/sudoers.d/${USER}"
+  # Foreign-config guard: if the target already exists and is NOT one of
+  # ours (no dotfiles generation marker), it is the user's own sudoers
+  # policy — preserve it verbatim before replacing it.  The backup name
+  # contains a '.', so sudo's parser skips it (sudoers.d ignores any file
+  # with a dot or trailing '~'): it can never affect live sudo behaviour.
+  local target="/etc/sudoers.d/${USER}"
+  if [[ -f "$target" ]] && ! sudo grep -q "Generated by ./local_setup.sh" "$target" 2>/dev/null; then
+    sudo install -m 0440 -o root -g root "$target" "${target}.dotfiles-pre-$(date +%Y%m%d-%H%M%S)" \
+      && warn "pre-existing ${target} backed up to ${target}.dotfiles-pre-* (restored by \`unharden\`)" \
+      || warn "could not back up ${target} — replacing it with the dotfiles ruleset"
+  fi
+  sudo install -m 0440 -o root -g root "$tmp" "$target"
 }
 
 harden_sudo() {
@@ -3421,6 +4641,20 @@ harden_sudo() {
 }
 
 unharden_sudo() {
+  # Correct inverse on an existing system: if the baseline/harden guard
+  # preserved the user's pre-existing sudoers file, restoring THAT is
+  # the right revert — not re-broadening on top of it.
+  local target="/etc/sudoers.d/${USER}" backup
+  backup="$(ls -1 "${target}".dotfiles-pre-* 2>/dev/null | sort | tail -1 || true)"
+  if [[ -n "$backup" ]]; then
+    if sudo visudo -c -f "$backup" >/dev/null; then
+      sudo install -m 0440 -o root -g root "$backup" "$target"
+      sudo rm -f "$backup"
+      ok "sudoers restored from pre-baseline backup (${backup##*/})"
+      return 0
+    fi
+    warn "backup ${backup} failed visudo -c — leaving it in place and continuing"
+  fi
   log "Restoring broad NOPASSWD sudoers (install-mode)…"
   _install_sudoers_file "$(_sudoers_broad)" \
     && ok "sudoers re-broadened (suitable for setup re-runs)"
@@ -3491,9 +4725,14 @@ harden_ufw() {
       >"${LOG_DIR}/apt_ufw.log" 2>&1 \
       || { warn "ufw install failed — see ${LOG_DIR}/apt_ufw.log"; return 1; }
   fi
+  # Existing ufw policy is PRESERVED: `ufw enable` does not clear user
+  # rules, and we only add the ssh allow if it isn't already present
+  # (re-running on a hardened system must not pile up duplicate rules).
   sudo /usr/sbin/ufw default deny incoming   >/dev/null
   sudo /usr/sbin/ufw default allow outgoing  >/dev/null
-  sudo /usr/sbin/ufw allow ssh               >/dev/null   # <-- BEFORE enable
+  if ! sudo /usr/sbin/ufw status 2>/dev/null | grep -q '^22/tcp'; then
+    sudo /usr/sbin/ufw allow ssh             >/dev/null   # <-- BEFORE enable
+  fi
   sudo /usr/sbin/ufw --force enable          >/dev/null
   ok "ufw enabled (SSH allowed, everything else denied inbound)"
 }
@@ -3537,9 +4776,22 @@ harden_uu() {
   # Drop the security-only origin policy.  The repo file is canonical;
   # use `sudo install` (NOT `cp`) so mode + ownership are predictable.
   local src50="${DOTFILES_DIR}/system/etc/apt/apt.conf.d/50unattended-upgrades"
+  local live50="/etc/apt/apt.conf.d/50unattended-upgrades"
   if [[ -f "$src50" ]]; then
-    sudo install -D -m 0644 -o root -g root "$src50" \
-         /etc/apt/apt.conf.d/50unattended-upgrades
+    # Foreign-config guard: a hand-customized 50-file (differs from ours,
+    # no dotfiles marker) is the user's apt policy — preserve it before
+    # replacing.  Backup lands in /var/backups, NOT in apt.conf.d: apt
+    # parses every regular file in apt.conf.d, so a duplicate there would
+    # silently override ours by alphabetical order.
+    if [[ -f "$live50" ]] && ! grep -q "Managed by ./local_setup.sh harden" "$live50" \
+         && ! cmp -s "$live50" "$src50"; then
+      sudo install -d -m 0755 /var/backups
+      sudo install -m 0644 -o root -g root "$live50" \
+           "/var/backups/50unattended-upgrades.dotfiles-pre-$(date +%Y%m%d-%H%M%S)" \
+        && warn "custom ${live50} backed up to /var/backups/ (restored by \`unharden\`)" \
+        || warn "could not back up ${live50} — replacing it with the dotfiles policy"
+    fi
+    sudo install -D -m 0644 -o root -g root "$src50" "$live50"
     ok "/etc/apt/apt.conf.d/50unattended-upgrades (security-only origins)"
   else
     warn "${src50} missing — keeping distro default 50unattended-upgrades"
@@ -3574,6 +4826,17 @@ EOF
 }
 
 unharden_uu() {
+  # Correct inverse on an existing system: if the baseline guard preserved
+  # the user's custom 50-file, restore it.  Otherwise our security-only
+  # file stays in place — disabling 20auto-upgrades below is what actually
+  # halts the upgrades.
+  local backup50
+  backup50="$(ls -1 /var/backups/50unattended-upgrades.dotfiles-pre-* 2>/dev/null | sort | tail -1 || true)"
+  if [[ -n "$backup50" ]]; then
+    sudo install -m 0644 -o root -g root "$backup50" /etc/apt/apt.conf.d/50unattended-upgrades
+    sudo rm -f "$backup50"
+    ok "pre-baseline 50unattended-upgrades restored from /var/backups/"
+  fi
   log "Disabling unattended-upgrades…"
   sudo install -D -m 0644 /dev/stdin /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "0";
@@ -3870,12 +5133,15 @@ harden_phase() {
   log "Running security-hardening pass — narrow sudoers, ufw, "
   log "unattended-upgrades, DNS-over-TLS.  Reverse with \`unharden\`."
   local measures=""
+  # NOTE: seclog MUST run before sudo — once sudoers is narrowed, the
+  # `sudo install/chattr` calls inside harden_seclog are no longer
+  # allowlisted and Tier-2 silently never arms.
   harden_uu     && measures+="unattended-upgrades," || warn "(unattended-upgrades step had warnings)"
   harden_auditd && measures+="auditd,"              || warn "(auditd step had warnings)"
   harden_dot    && measures+="dot,"                 || warn "(DNS-over-TLS step had warnings)"
   harden_ufw    && measures+="ufw,"                 || warn "(ufw step had warnings)"
-  harden_sudo   && measures+="narrow-sudo,"         || die  "(sudoers step failed — refusing to leave system half-hardened)"
   harden_seclog && measures+="seclog-tier2,"        || warn "(security-log Tier-2 step had warnings; Tier-1 user log still active)"
+  harden_sudo   && measures+="narrow-sudo,"         || die  "(sudoers step failed — refusing to leave system half-hardened)"
   _write_hardened_marker "${measures%,}" \
     || warn "(could not write ${HARDENED_MARKER}; status indicators may show install mode)"
   echo
@@ -3910,6 +5176,223 @@ unharden_phase() {
   echo
   ok "Hardening reverted (suitable for re-running setup)."
   warn "Remember to re-run \`./local_setup.sh harden\` once setup is complete."
+}
+
+# --- install-time security baseline (sweep + guarded harden) ----
+#
+# Runs as the LAST stage of `setup` (also standalone: `./local_setup.sh
+# baseline`) so that installing on a system which may already have
+# security features in place never requires a separate `harden` run:
+#
+#   1. SWEEP  — read-only inventory of the six baseline components.
+#               Each probe reports one state word:
+#                 absent   nothing there
+#                 foreign  user-managed config present (no dotfiles
+#                          generation marker) — will be BACKED UP, not
+#                          clobbered, by the component's guard
+#                 partial  some pieces present, baseline not complete
+#                 full     baseline in place (narrow = in place for sudo)
+#   2. APPLY  — run the harden_* components for every non-full state.
+#               The guards live in the components themselves (foreign
+#               file backups, ufw rule preservation) so a manual
+#               `harden` is equally safe on an existing system.
+#   3. MARKER — write /etc/dotfiles-hardened from the FINAL in-place
+#               state.  This is the only thing the security panel's
+#               top HEALTH section renders (live, every 5 s poll —
+#               health.py reads the marker in a fresh subprocess each
+#               tick); the sections below it are pure per-tick
+#               telemetry and are unaffected by the baseline.
+#
+# Fully in place → no-op (marker untouched, or rewritten if it was
+# removed by hand while everything else is intact).
+
+# Probes are three-valued:
+#   narrow/full   baseline in place
+#   absent|broad|foreign|installed-off|partial
+#                 definitive NOT in place (apply)
+#   unknown       can't tell without root, and root refused (e.g. the
+#                 system is ALREADY narrowed, so `sudo test`/`sudo ufw`
+#                 aren't allowlisted).  The phase then trusts the
+#                 user-readable marker: unknown + marker lists the
+#                 measure → treated as in place.
+_bsl_state_sudo() {
+  local f="/etc/sudoers.d/${USER}"
+  # /etc/sudoers.d is often 0750 root:root — a user-level -f/grep would
+  # then report "absent" for a file that IS there.  Try user first,
+  # fall back to sudo (cached creds from ensure_sudo), then unknown.
+  if [[ -r "$f" ]]; then
+    if   grep -q "Generated by ./local_setup.sh harden"   "$f" 2>/dev/null; then echo narrow
+    elif grep -q "Generated by ./local_setup.sh unharden" "$f" 2>/dev/null; then echo broad
+    else echo foreign; fi
+  elif sudo true 2>/dev/null; then
+    # Root queries work (install-mode sudo) — classify as root sees it.
+    # A refused sudo (already-narrowed system) skips this branch and
+    # falls through to 'unknown'.
+    if sudo test -f "$f" 2>/dev/null; then
+      if   sudo grep -q "Generated by ./local_setup.sh harden"   "$f" 2>/dev/null; then echo narrow
+      elif sudo grep -q "Generated by ./local_setup.sh unharden" "$f" 2>/dev/null; then echo broad
+      else echo foreign; fi
+    else
+      echo absent
+    fi
+  else
+    echo unknown
+  fi
+}
+_bsl_state_ufw() {
+  dpkg -l ufw 2>/dev/null | grep -q '^ii' || { echo absent; return; }
+  local st
+  if ! st="$(sudo /usr/sbin/ufw status verbose 2>/dev/null)"; then
+    echo unknown; return
+  fi
+  if ! grep -q "Status: active" <<<"$st"; then echo installed-off; return; fi
+  grep -q "deny (incoming)" <<<"$st" || { echo partial; return; }
+  grep -q '^22/tcp' <<<"$st"        || { echo partial; return; }
+  echo full
+}
+_bsl_state_uu() {
+  dpkg -l unattended-upgrades 2>/dev/null | grep -q '^ii' || { echo absent; return; }
+  grep -q 'Update-Package-Lists "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null || { echo partial; return; }
+  grep -q "Managed by ./local_setup.sh harden" /etc/apt/apt.conf.d/50unattended-upgrades 2>/dev/null \
+    && echo full || echo partial
+}
+_bsl_state_auditd() {
+  dpkg -l auditd 2>/dev/null | grep -q '^ii' || { echo absent; return; }
+  if [[ -r /etc/audit/rules.d/dotfiles.rules ]]; then
+    echo full
+  elif sudo test -f /etc/audit/rules.d/dotfiles.rules 2>/dev/null; then
+    echo full
+  elif sudo test -d /etc/audit/rules.d 2>/dev/null; then
+    echo partial      # dir exists but rules absent
+  else
+    echo unknown      # can't even see /etc/audit
+  fi
+}
+_bsl_state_dot() {
+  local drop="no" sym="no"
+  [[ -f /etc/systemd/resolved.conf.d/cyberpunk-dot.conf ]] && drop="yes"
+  readlink /etc/resolv.conf 2>/dev/null | grep -q "stub-resolv.conf" && sym="yes"
+  [[ "$drop" == yes && "$sym" == yes ]] && echo full \
+    || { [[ "$drop" == no && "$sym" == no ]] && echo absent || echo partial; }
+}
+_bsl_state_seclog() {
+  local h="no" l="no"
+  [[ -f "$SECLOG_HELPER_DST" ]] && h="yes"
+  [[ -f "$SECLOG_ROOT_LOG" ]]   && l="yes"
+  [[ "$h" == yes && "$l" == yes ]] && echo full \
+    || { [[ "$h" == no && "$l" == no ]] && echo absent || echo partial; }
+}
+
+security_baseline_phase() {
+  ensure_sudo
+  echo
+  log "Sweeping existing security features (read-only)…"
+  local s_sudo s_ufw s_uu s_audit s_dot s_sec
+  s_sudo="$(_bsl_state_sudo)"
+  s_ufw="$(_bsl_state_ufw)"
+  s_uu="$(_bsl_state_uu)"
+  s_audit="$(_bsl_state_auditd)"
+  s_dot="$(_bsl_state_dot)"
+  s_sec="$(_bsl_state_seclog)"
+
+  # Marker measures (user-readable) — the fallback for 'unknown' probes
+  # on an already-narrowed system where root queries are refused.
+  local old_measures=""
+  [[ -f "$HARDENED_MARKER" ]] \
+    && old_measures="$(grep '^measures=' "$HARDENED_MARKER" 2>/dev/null | cut -d= -f2-)"
+  _has() { [[ ",$old_measures," == *",$1,"* ]]; }
+
+  # Needs-apply decision: definitive non-in-place → apply; unknown →
+  # apply only if the marker doesn't vouch for that measure.
+  _needs() { # $1=state $2=measure
+    [[ "$1" == full || "$1" == narrow ]] && return 1
+    [[ "$1" == unknown && "$(_has "$2" && echo y)" == y ]] && return 1
+    return 0
+  }
+
+  echo
+  log "sweep:"
+  printf '    %-12s %s\n' "sudoers:"  "$s_sudo"
+  printf '    %-12s %s\n' "ufw:"      "$s_ufw"
+  printf '    %-12s %s\n' "auto-upg:" "$s_uu"
+  printf '    %-12s %s\n' "auditd:"   "$s_audit"
+  printf '    %-12s %s\n' "dns-dot:"  "$s_dot"
+  printf '    %-12s %s\n' "seclog-t2:" "$s_sec"
+  echo
+
+  if ! _needs "$s_sudo" narrow-sudo && ! _needs "$s_ufw" ufw \
+      && ! _needs "$s_uu" unattended-upgrades && ! _needs "$s_audit" auditd \
+      && ! _needs "$s_dot" dot && ! _needs "$s_sec" seclog-tier2; then
+    if [[ ! -f "$HARDENED_MARKER" ]]; then
+      _write_hardened_marker "unattended-upgrades,auditd,dot,ufw,narrow-sudo,seclog-tier2" \
+        && ok "baseline already fully in place — rewrote missing ${HARDENED_MARKER}" \
+        || warn "(baseline in place but ${HARDENED_MARKER} could not be rewritten)"
+    else
+      ok "security baseline already fully in place — nothing to do"
+    fi
+    return 0
+  fi
+
+  local foreign=""
+  [[ "$s_sudo" == foreign ]] && foreign="sudoers"
+  [[ "$s_uu" == partial ]]   && grep -qv "Managed by ./local_setup.sh harden" /etc/apt/apt.conf.d/50unattended-upgrades 2>/dev/null \
+                               && ! cmp -s /etc/apt/apt.conf.d/50unattended-upgrades "${DOTFILES_DIR}/system/etc/apt/apt.conf.d/50unattended-upgrades" 2>/dev/null \
+                               && foreign="${foreign:+$foreign, }apt-50"
+  [[ -n "$foreign" ]] && warn "foreign config detected (${foreign}) — it will be backed up, not deleted"
+
+  log "applying missing baseline pieces (idempotent; existing rules preserved)…"
+  echo
+  local applied=""
+  if _needs "$s_uu" unattended-upgrades; then
+    harden_uu && applied+="unattended-upgrades " || warn "(unattended-upgrades step had warnings)"
+  fi
+  if _needs "$s_audit" auditd; then
+    harden_auditd && applied+="auditd " || warn "(auditd step had warnings)"
+  fi
+  if _needs "$s_dot" dot; then
+    harden_dot && applied+="dot " || warn "(DNS-over-TLS step had warnings)"
+  fi
+  if _needs "$s_ufw" ufw; then
+    harden_ufw && applied+="ufw " || warn "(ufw step had warnings)"
+  fi
+  # seclog before sudo, same reason as in harden_phase (above).
+  if _needs "$s_sec" seclog-tier2; then
+    harden_seclog && applied+="seclog-tier2 " \
+      || warn "(security-log Tier-2 step had warnings; Tier-1 user log still active)"
+  fi
+  if _needs "$s_sudo" narrow-sudo; then
+    harden_sudo && applied+="narrow-sudo " \
+      || die "(sudoers step failed — baseline not applied; retry with \`./local_setup.sh baseline\`)"
+  fi
+
+  # Compose the marker from the FINAL state without re-probing: after
+  # the sudoers narrow, the two root-gated probes (sudoers, ufw) would
+  # read 'unknown' even though we just verified them.  Final state =
+  # what was already in place (initial probes; 'unknown' counts only if
+  # the pre-run marker vouched for it) + what succeeded this run.
+  local final="" m
+  _pre_ok() { # $1=initial state $2=measure
+    [[ "$1" == full || "$1" == narrow ]] && return 0
+    [[ "$1" == unknown && ",$old_measures," == *",$2,"* ]] && return 0
+    return 1
+  }
+  _pre_ok "$s_uu"    unattended-upgrades && final+="unattended-upgrades,"
+  _pre_ok "$s_audit" auditd              && final+="auditd,"
+  _pre_ok "$s_dot"   dot                 && final+="dot,"
+  _pre_ok "$s_ufw"   ufw                 && final+="ufw,"
+  _pre_ok "$s_sudo"  narrow-sudo         && final+="narrow-sudo,"
+  _pre_ok "$s_sec"   seclog-tier2        && final+="seclog-tier2,"
+  for m in $applied; do
+    [[ ",$final," == *",$m,"* ]] || final+="$m,"
+  done
+
+  _write_hardened_marker "${final%,}" \
+    || warn "(could not write ${HARDENED_MARKER}; status indicators may show install mode)"
+  echo
+  ok "security baseline applied: ${final%,}"
+  log "  the panel's HEALTH section (top) now reports the baseline live;"
+  log "  the sections below it stay per-poll current telemetry."
+  log "  re-check anytime: \`./local_setup.sh baseline\`   revert: \`./local_setup.sh unharden\`"
 }
 
 # ── status — one-glance security/health dashboard ───────────
@@ -4309,12 +5792,16 @@ This stage will:
   • Deploy the --desktop=${DESKTOP} configs:
       i3      → ./config/{i3,polybar,picom,rofi,dunst,lockscreen} +
                 ~/.xsession + lightdm greeter config + lightdm enable
-      plasma  → ./config/plasma/{kdeglobals,kwinrc,kwinrulesrc,
-                plasmarc,konsolerc,kscreenlockerrc,color-schemes/,
-                konsole/,autostart/,apply-theme.sh} +
+      plasma  → ./config/plasma/{kdeglobals,kwinrc,plasmarc,
+                konsolerc,kscreenlockerrc,color-schemes/,konsole/,
+                autostart/,apply-theme.sh} +
+                security panel widget (plasmoid + poller + user
+                service + desktop placement; retires the old conky
+                desktop integration) +
                 /etc/sddm.conf.d/10-wayland.conf +
                 lightdm disable + sddm enable +
-                conky own_window_type → 'normal' patch
+                conky own_window_type → 'override' (i3 path only;
+                no-op on plasma — conky retired)
   • Generate the desktop wallpaper (Unsplash → procedural fallback)
   • Configure xrdp if it's installed (otherwise skipped)
   • Time: < 30 seconds
@@ -4366,6 +5853,32 @@ on \`--no-wifi-takeover\` and on systems where creds aren't in
 /etc/network/interfaces.
 EOF
       ;;
+    security)
+      cat <<EOF
+This stage will:
+  • SWEEP — inventory existing security features read-only
+    (sudoers policy, ufw, unattended-upgrades, auditd,
+    DNS-over-TLS, Tier-2 security log) and report each one's
+    state: absent / partial / in place / foreign
+  • APPLY the harden baseline to whatever is missing:
+      - /etc/sudoers.d/<user> narrowed to the dotfiles allowlist
+      - ufw default-deny inbound + SSH allow (existing rules kept)
+      - unattended-upgrades, Debian-Security origins only
+      - auditd rules (identity, sudoers, modules, mount, integrity)
+      - systemd-resolved opportunistic DoT + DNSSEC
+      - root-owned append-only security log (Tier 2)
+  • FOREIGN configs you already manage are BACKED UP before
+    replacement — never deleted (sudoers → beside the live file,
+    apt 50-file → /var/backups/); \`unharden\` restores them
+  • Write /etc/dotfiles-hardened — the marker the security
+    panel's HEALTH section (top) renders live on every poll.
+    The sections below it are per-poll telemetry, unaffected.
+  • If the baseline is already fully in place: report and no-op
+  • Declining this stage (n) ends setup here — re-run later
+    with \`./local_setup.sh baseline\`.  Revert with \`unharden\`.
+  • Time: 1–3 minutes (apt installs only for missing components)
+EOF
+      ;;
   esac
 }
 
@@ -4377,6 +5890,7 @@ stage_title() {
     apps)     echo "Validate + install applications" ;;
     terminal) echo "Set up terminal stack (zsh / nvim / starship)" ;;
     validate) echo "Run validation checks" ;;
+    security) echo "Security baseline sweep + harden" ;;
   esac
 }
 
@@ -4446,7 +5960,7 @@ _MODE_FLAG_SEEN=""    # tracks --interactive vs --bypass to detect conflict
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    setup|detect|install|deploy|terminal|validate|harden|unharden|status)
+    setup|detect|install|deploy|terminal|validate|harden|unharden|baseline|status)
       ACTION="$1" ;;
     --show-overrides)
       # Read-only inspection of ~/.config/dotfiles-local/.  Implemented
@@ -4547,6 +6061,8 @@ case "$ACTION" in
     harden_phase ;;
   unharden)
     unharden_phase ;;
+  baseline)
+    security_baseline_phase ;;
   status)
     status_phase
     exit 0 ;;
@@ -4568,17 +6084,29 @@ case "$ACTION" in
     fi
     ensure_sudo
 
-    run_stage 1 5 install   install_phase
-    run_stage 2 5 deploy    deploy_phase
+    # A re-run on an already-baselined box is supported (stage 6 sweeps
+    # and skips what is in place) but degraded: the install-mode NOPASSWD
+    # grants are gone, so the ensure_sudo keepalive exits on its first
+    # probe and any stage running longer than the sudo timestamp timeout
+    # (15 min default) re-prompts for a password mid-run.  Say so up
+    # front; prefer the single actions on an installed system.
+    if [[ -f /etc/dotfiles-hardened ]]; then
+      warn "narrow sudoers in effect (/etc/dotfiles-hardened present)."
+      warn "Full-setup re-run will re-prompt for sudo mid-run; on an"
+      warn "installed system prefer the single actions (deploy, validate,"
+      warn "baseline) over the full setup pipeline."
+    fi
+
+    run_stage 1 6 install   install_phase
+    run_stage 2 6 deploy    deploy_phase
     if [[ "$WANT_APPS" -eq 1 ]]; then
-      run_stage 3 5 apps    apps_install_phase
+      run_stage 3 6 apps    apps_install_phase
     else
       log "(apps skipped — --no-apps)"
     fi
-    run_stage 4 5 terminal  terminal_phase
-    # validate is read-only; failures shouldn't abort the pipeline (it's
-    # the LAST stage anyway, so just report and move on).
-    run_stage 5 5 validate  validate_phase || true
+    run_stage 4 6 terminal  terminal_phase
+    # validate is read-only; failures shouldn't abort the pipeline.
+    run_stage 5 6 validate  validate_phase || true
 
     # Auto-wifi-takeover runs AFTER all stages — by this point all
     # apt downloads, git clones, oh-my-zsh fetch, nvim plugin sync, etc.
@@ -4586,6 +6114,11 @@ case "$ACTION" in
     # unless wifi is `unmanaged` AND creds are recoverable.  See
     # auto_wifi_takeover() for the safety conditions.
     auto_wifi_takeover || true
+
+    # Security baseline runs DEAD LAST: it narrows sudoers and arms
+    # ufw/unattended-upgrades/auditd/DoT — every stage above (and the
+    # wifi takeover's nmcli) still had install-mode sudo when it ran.
+    run_stage 6 6 security  security_baseline_phase
 
     echo
     ok "Local setup complete."

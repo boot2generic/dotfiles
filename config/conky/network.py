@@ -18,20 +18,17 @@ Output format (one block per active interface):
 
 State: $XDG_RUNTIME_DIR/conky/network-bw (JSON).  Falls back to
 /run/user/<uid>/conky/network-bw or /tmp.
+
+Data-layer split (2026-09): collect() returns structured rows and
+render_conky() rebuilds the exact markup above.  The Plasma
+security-panel aggregator (securitypanel_data.py) imports collect()
+with its own state_dir so the widget and the i3 panel never share
+state files; `python3 network.py` is byte-identical to the pre-split
+script.
 """
 from __future__ import annotations
 import json, os, re, subprocess, time
 from pathlib import Path
-
-CACHE_DIR_CANDIDATES = [
-    Path(os.environ.get("XDG_RUNTIME_DIR", "")) / "conky"
-        if os.environ.get("XDG_RUNTIME_DIR") else None,
-    Path(f"/run/user/{os.getuid()}/conky"),
-    Path("/tmp") / f"conky-{os.getuid()}",
-]
-CACHE_FILE = next(p for p in CACHE_DIR_CANDIDATES if p)
-CACHE_FILE.mkdir(parents=True, exist_ok=True, mode=0o700)
-CACHE_FILE = CACHE_FILE / "network-bw.json"
 
 # Conky template colours (the conky.conf colorN aliases — keep in sync)
 # NB: up/down use green/magenta as DIRECTION hues (a throughput readout),
@@ -43,6 +40,23 @@ C_LABEL = "${color4}"
 C_VAL   = "${color}"
 C_UP    = "${color2}"   # green  — bytes sent
 C_DOWN  = "${color1}"   # magenta — bytes received
+
+
+def _cache_file(state_dir: str | Path | None = None) -> Path:
+    """Resolve the counter-cache file.  `state_dir` (the aggregator's
+    cache dir) wins; None → today's conky defaults, in the same
+    priority order as before the split."""
+    if state_dir is not None:
+        d = Path(state_dir)
+    else:
+        d = next(p for p in (
+            Path(os.environ.get("XDG_RUNTIME_DIR", "")) / "conky"
+                if os.environ.get("XDG_RUNTIME_DIR") else None,
+            Path(f"/run/user/{os.getuid()}/conky"),
+            Path("/tmp") / f"conky-{os.getuid()}",
+        ) if p)
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return d / "network-bw.json"
 
 
 def _run(cmd: list[str], timeout: int = 2) -> str:
@@ -96,23 +110,27 @@ def humanise(bps: float) -> str:
     return f"{bps:.1f} TiB/s"
 
 
-def main() -> int:
-    ifaces = default_ifaces()
-    if not ifaces:
-        print(f"{C_LABEL}(no default route){C_VAL}")
-        return 0
+def collect(state_dir: str | Path | None = None) -> list[dict]:
+    """Structured per-iface rows; [] when there is no default route.
 
-    # Load previous counters.
+    Same first-run / counter-diff behaviour as the original script:
+    the cache holds (t, rx, tx) per iface and rates are computed
+    against the previous sample when it is <60 s old.  Side effects:
+    creates/updates the cache file (mode 0600) exactly as before.
+    """
+    ifaces = default_ifaces()
+    cache = _cache_file(state_dir)
+
     prev: dict[str, dict] = {}
-    if CACHE_FILE.exists():
+    if cache.exists():
         try:
-            prev = json.loads(CACHE_FILE.read_text())
+            prev = json.loads(cache.read_text())
         except (OSError, ValueError):
             prev = {}
 
     now = time.monotonic()
     new: dict[str, dict] = {}
-
+    rows: list[dict] = []
     for iface in ifaces:
         rx, tx = read_counters(iface)
         addr = iface_addr(iface)
@@ -128,20 +146,42 @@ def main() -> int:
             tx_rate = 0.0
 
         new[iface] = {"t": now, "rx": rx, "tx": tx}
+        rows.append({"iface": iface, "addr": addr,
+                     "tx_rate": tx_rate, "rx_rate": rx_rate,
+                     "tx_human": humanise(tx_rate).strip(),
+                     "rx_human": humanise(rx_rate).strip()})
 
-        # Render block.
-        addr_str = addr if addr else "(no IPv4)"
-        print(f"{C_LABEL}{iface:<7}{C_VAL}{addr_str}")
-        print(f"{C_LABEL}  ▲ {C_UP}{humanise(tx_rate)}"
-              f"  {C_LABEL}▼ {C_DOWN}{humanise(rx_rate)}{C_VAL}")
+    # Persist updated counters for next tick.  The original script
+    # skipped the write entirely when there was no default route —
+    # keep that (no stray empty cache file on headless boots).
+    if rows:
+        try:
+            cache.write_text(json.dumps(new))
+            os.chmod(cache, 0o600)
+        except OSError:
+            pass
 
-    # Persist updated counters for next tick.
-    try:
-        CACHE_FILE.write_text(json.dumps(new))
-        os.chmod(CACHE_FILE, 0o600)
-    except OSError:
-        pass
+    return rows
 
+
+def render_conky(rows: list[dict]) -> str:
+    """Rebuild the exact conky markup the original script printed.
+    `rows` is collect()'s return; [] → the single "(no default route)"
+    line.  humanise() is re-applied to the raw rates because the
+    rendered form is width-padded (6.1f) while the JSON form is not."""
+    if not rows:
+        return f"{C_LABEL}(no default route){C_VAL}"
+    lines: list[str] = []
+    for r in rows:
+        addr_str = r["addr"] if r["addr"] else "(no IPv4)"
+        lines.append(f"{C_LABEL}{r['iface']:<7}{C_VAL}{addr_str}")
+        lines.append(f"{C_LABEL}  ▲ {C_UP}{humanise(r['tx_rate'])}"
+                     f"  {C_LABEL}▼ {C_DOWN}{humanise(r['rx_rate'])}{C_VAL}")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    print(render_conky(collect()))
     return 0
 
 

@@ -5,7 +5,9 @@ matching neon cyan/magenta colours across every tool. Drop the repo on a
 machine, run one script, get a fully-configured i3wm + tmux + neovim setup —
 plus a manifest-driven app installer (~27 third-party apps with pinned GPG +
 sha256 trust paths), a Plasma 6 / Wayland alternative desktop, hardened
-sudo / DoT / auditd posture, and a security-monitoring conky overlay.
+sudo / DoT / auditd posture, and a security-monitoring overlay (the
+conky window on i3, the Plasma security panel widget on the plasma
+path).
 
 ```
 ┌────────────┬──────────────────────────────────────────────────┐
@@ -36,10 +38,11 @@ sudo / DoT / auditd posture, and a security-monitoring conky overlay.
 - **Opt-in hardening** (`./local_setup.sh harden`) — narrow sudo, ufw,
   unattended security updates, auditd, DNS-over-TLS via systemd-resolved.
   [`readme/security.md`](readme/security.md) has the threat model.
-- **Conky security monitoring** — always-on overlay tracks critical-file +
-  SUID drift, sudo invocations, daemon→shell parent anomalies, DoT live
-  state, periodic-reconnect beacons, suspicious listeners, supply-chain
-  pin freshness.
+- **Security monitoring** (conky panel on i3, securitypanel widget on
+  plasma) — always-on overlay tracks critical-file + SUID drift, sudo
+  invocations, daemon→shell parent anomalies, DoT live state,
+  periodic-reconnect beacons, suspicious listeners, supply-chain pin
+  freshness.
 - **CLI counterparts** — `scripts/{audit,dotfiles-doctor,apps-cli,verify-pins,refresh-pins,refresh-keys}.sh`
   for SSH + cron use.
 - **Four install paths** — local-desktop, remote-VM, remote-server,
@@ -126,7 +129,7 @@ What each path supports, at a glance.  Rows are capabilities; cells are `✓` (s
 | **Per-app lockfile sidecars** (`config/apps/.locks/<name>.lock`) | ✓ | – | – | – |
 | **`freeze` / `unfreeze` / `refresh` / `verify` / `remove` lifecycle** | ✓ | – | – | – |
 | **Per-machine apps overrides** (`~/.config/dotfiles-local/apps.toml`) | ✓ | – | – | – |
-| **Supply-chain conky overlay row + `dotfiles-doctor.sh` SUPPLY CHAIN** | ✓ | ✗ | – | – |
+| **Supply-chain HEALTH overlay row + `dotfiles-doctor.sh` SUPPLY CHAIN** | ✓ | ✗ | – | – |
 
 **Where shell-only paths share code:** Path C and Path D both source `scripts/lib/install-common.sh` for package lists, distro detection, oh-my-zsh / tpm / starship / fd-bat-symlink / default-shell logic.  Adding a tool there propagates to both.
 
@@ -172,9 +175,9 @@ version + sha256; installer refuses on hash mismatch — required for
 sidecars at `config/apps/.locks/<name>.lock` record what's actually on
 disk, separately from what the manifest wants.
 
-A stale or failing pin shows up in three places: the conky HEALTH
-overlay's `supply chain` row (see "Beyond install — monitoring +
-drift" below), `scripts/dotfiles-doctor.sh`'s SUPPLY CHAIN section,
+A stale or failing pin shows up in three places: the HEALTH overlay's
+`supply chain` row — conky panel on i3, securitypanel widget on plasma
+(see "Beyond install — monitoring + drift" below), `scripts/dotfiles-doctor.sh`'s SUPPLY CHAIN section,
 and `scripts/audit.sh`'s `pins` row. See [`readme/apps.md`](readme/apps.md)
 for the subsystem reference (trust ordering, schema overview, tier
 system, lifecycle commands, per-machine overrides, add/remove
@@ -200,7 +203,7 @@ After install, two surfaces keep watch over the machine:
   re-opened ≥4 times with a coefficient-of-variation under 0.15. The listenports panel
   paints any listener whose binary lives outside `/usr/`, `/snap/`, `/var/lib/flatpak/`
   (or whose `exe` ends in `(deleted)`) in red. See [`readme/security.md`](readme/security.md)
-  → "Conky security monitoring" for the full check list.
+  → "Security monitoring" for the full check list.
 - **CLI counterparts** — `scripts/audit.sh` (drift-only) and `scripts/dotfiles-doctor.sh`
   (full one-page report) cover the same ground from SSH or cron. See the scripts table
   below.
@@ -448,7 +451,9 @@ After install completes:
 
 You can switch between stacks on the same machine by re-running
 `./local_setup.sh setup --i3` or `… --plasma`; the deploy phase
-swaps the active DM and patches the conky window-type accordingly.
+swaps the active DM — and on the plasma path retires the conky
+desktop integration in favour of the security panel widget (see
+`readme/plasma.md`).
 Both desktops' configs coexist on disk after either install. Do not
 log into BOTH stacks under the same user account during the same boot
 — some daemons (kwallet vs gnome-keyring, knotifications vs dunst)
@@ -573,7 +578,7 @@ ufw pieces:
   `chattr -i` first in case an older hardening guide pinned it
   immutable), and reloads NM. `unharden_dot` is the exact inverse.
   Opportunistic mode keeps captive portals working at the cost of
-  RST-downgradability — the conky DoT row tells you when you've been
+  RST-downgradability — the HEALTH DoT row tells you when you've been
   downgraded.
 
 Same on the remote-VM side: `python3 vm_automation.py harden`. Read
@@ -731,7 +736,7 @@ of the box. Desktops without those keys can use the `Mod+F-row` fallback.
 | [lockscreen](readme/lockscreen.md)     | i3lock + neon overlay generator                      |
 | [fzf](readme/fzf.md)                   | Fuzzy finder — keybinds, integrations, recipes       |
 | [cli-tools](readme/cli-tools.md)       | bat, grc, ripgrep, fd, htop, btop, fastfetch, lm-sensors |
-| [conky](readme/conky.md)               | Desktop hardware monitor                             |
+| [conky](readme/conky.md)               | Desktop hardware monitor (i3 window; the plasma path runs the security panel widget over the same helpers) |
 | [vpn](readme/vpn.md)                   | Mullvad + WireGuard — install, polybar, kill switch  |
 | [security](readme/security.md)         | Threat model, harden/unharden, what's still on you   |
 | [system](readme/system.md)             | Audio, brightness, clipboard, network, screenshots   |
@@ -747,13 +752,13 @@ own page yet. The most-used ones, with one-line summaries:
 | `scripts/install-shell.sh`            | Shell-only install on THIS machine. `--offline` consumes the bundle from `build-bundle.sh`. |
 | `scripts/build-bundle.sh`             | Builds `bundle/` (apt .debs + git clones + starship tarball) on a connected box for offline installs. `BUNDLE_SIGNING_KEY=<keyid>` emits a detached GPG signature over `manifest.sha256`. |
 | `scripts/audit.sh`                    | "Did anything change since I last ran this?" — diffs the current ports / kernel modules / critical-file hashes / SUID inventory against the baselines under `~/.config/conky/baseline-*.txt`. Flags: `--json`, `--refresh-baseline <name>`. Exit 0 OK / non-zero BAD — cron-friendly. Drift semantics intentionally match `health.py`'s same-named checks. |
-| `scripts/dotfiles-doctor.sh`          | One-page workstation health report (DRIFT + SYSTEM + NETWORK + DEPLOY sections); the standalone counterpart to the conky HEALTH panel. Shells out to `audit.sh` for the drift block. Flags: `--brief`, `--no-color`. Nagios-style exit codes (0 OK / 1 WARN / 2 BAD). |
+| `scripts/dotfiles-doctor.sh`          | One-page workstation health report (DRIFT + SYSTEM + NETWORK + DEPLOY sections); the standalone counterpart to the HEALTH panel (conky window on i3, securitypanel widget on plasma). Shells out to `audit.sh` for the drift block. Flags: `--brief`, `--no-color`. Nagios-style exit codes (0 OK / 1 WARN / 2 BAD). |
 | `scripts/take-over-wifi.sh`           | Hands wifi from ifupdown / iwd / wpa_supplicant / systemd-networkd to NetworkManager — pre-imports SSID/PSK from `/etc/network/interfaces` into NM before stopping the old backend so reconnect is automatic. Makes the handover **persist across reboots** (comments out the ifupdown stanzas in `/etc/network/interfaces` *and* `interfaces.d/*`, writes the NM `conf.d` snippet, disables the old backends at boot) — without that, `ifup -a` reclaims the card every boot and you'd re-run the takeover forever; see readme/system.md → "I have to re-run the takeover after every reboot". If NM already owns the card it repairs just the persistent half, without touching the live link. Run by `local_setup.sh setup` automatically when applicable; can also be invoked by hand. `--revert` undoes the takeover (restores the most recent `/etc/network/interfaces.bak.<TS>`, removes the NM conf.d snippet, re-enables the prior backend). |
 | `scripts/diagnose-wifi.sh`            | Read-only diagnostic dump for "wifi isn't working". Redacts wpa-psk / wpa-passphrase / wpa-password / wpa-preshared-key / wpa-wep-key* / wpa-eappsk / wpa-identity / wpa-anonymous-identity / wpa-private-key* / wpa-pin and replaces wpa-passphrase-file / wpa-psk-file paths with `<REDACTED-PATH>`. Safe to paste into a bug report. |
 | `scripts/apps-cli.sh`                 | Top-level apps-subsystem dispatcher. Subcommands: `validate`, `list`, `install`, `status`, `freeze`, `unfreeze`, `refresh`, `verify`, `remove`. Mutating subcommands run the validator as a pre-flight gate. See [`readme/apps.md`](readme/apps.md). |
 | `scripts/install-apps.sh`             | Per-stage installer dispatched by `apps-cli.sh install`. Loads `config/apps/apps.toml`, resolves the machine profile (`common`/`t14`/`desktop`/`i3`/`plasma`), filters by `--tier` when given, and dispatches each app to its method adapter under `scripts/install-methods/`. Flags: `--all` (default), `--app NAME`, `--list`, `--dry-run`, `--profile NAME`, `--tier T[,T,…]`, `--no-validate`, `--help`. Adapter contract: exit 0 success/intentional-skip, 1 pre-flight failure, 2 installation error. |
 | `scripts/apps-validate.py`            | Schema validator. Reads every `config/apps/*.toml` (skipping `schema*.toml`, `_*.toml`, dotfiles), enforces field shapes, mutual-exclusion rules between method subtables, pin-mode constraints, and config-source existence. Exit 0 clean, 1 errors, 2 warnings-only. Hard pre-flight gate for every mutating apps-cli subcommand. |
-| `scripts/verify-pins.sh`              | Read-only verification of every `config/apps/<name>.toml` pin block — sha256 / GPG fingerprint / freshness against `last_refreshed + refresh_after_days`. Called by `install-apps.sh` (pre-flight), `audit.sh`, `dotfiles-doctor.sh`, and conky's `check_pins()`. Exit codes are the contract: 0 ok, 1 stale, 2 verification fail, 3 `--app NAME` matched no manifest. Flags: `--all`, `--app NAME`, `--json`, `--strict-fresh` (stale → exit 2 for cron). |
+| `scripts/verify-pins.sh`              | Read-only verification of every `config/apps/<name>.toml` pin block — sha256 / GPG fingerprint / freshness against `last_refreshed + refresh_after_days`. Called by `install-apps.sh` (pre-flight), `audit.sh`, `dotfiles-doctor.sh`, and `health.py`'s `check_pins()`. Exit codes are the contract: 0 ok, 1 stale, 2 verification fail, 3 `--app NAME` matched no manifest. Flags: `--all`, `--app NAME`, `--json`, `--strict-fresh` (stale → exit 2 for cron). |
 | `scripts/refresh-pins.sh`             | Periodic pin refresher — pulls upstream metadata, rewrites `last_refreshed` (and version + sha256 for `github-release` on a tag bump) in-place into the TOML. **Never** auto-commits — a clean `git diff` is the review surface. Per-method behaviour: `apt` skipped, `apt-pinned-repo` runs a scoped `apt-get update` (bumps date if signed Release verifies; logs CRITICAL on key rotation), `github-release` recomputes SHAs on tag drift, `direct-deb` does a HEAD liveness check only. Flags: `--all`, `--app NAME`, `--method NAME`, `--dry-run`, `--quiet`. |
 | `scripts/refresh-keys.sh`             | Interactive, manual-only, single-app keyring rotation for `apt-pinned-repo` apps. Downloads `key_url`, compares fingerprints, on accept atomically swaps `config/system/etc/apt/keyrings/<keyring_file>` and updates `key_fingerprint` in the TOML. Append-only audit log at `~/.cache/dotfiles/key-rotations.log`. No `--all` by design — each rotation is its own security event. Flags: `--app NAME` (required), `--yes`. |
 
@@ -769,7 +774,7 @@ it's a silent no-op when the host can't use it:
 | `config/system/etc/environment.d/95-nvidia-wayland.conf`                     | same path under `/`                                        | `GPU_VENDOR=nvidia`               | D1 — sets `WLR_NO_HARDWARE_CURSORS=1`, `MOZ_ENABLE_WAYLAND=1`; VRR (`__GL_GSYNC_ALLOWED`/`__GL_VRR_ALLOWED`) is commented OFF by default (unstable with mixed-VRR multi-monitor on NVIDIA Wayland — uncomment for single/uniform-VRR setups). Read by `pam_systemd` at graphical-session start; logout/login required. |
 | (no file — `kwriteconfig6` writes `~/.config/kwinrc`)                        | `~/.config/kwinrc` `[Wayland] EnableExplicitSync=true`     | `--plasma` + `GPU_VENDOR=nvidia`  | D2 — opt-in for KWin 6.1.x; a documented no-op on 6.2+ where the protocol is already default-on with NVIDIA 555+. Always-write, no version-detection. |
 | `config/plasma/kscreen-baseline.py`                                          | `~/.config/plasma/kscreen-baseline.py`                     | plasma + `kscreen-doctor` present | D3/D7/D8 — per-monitor mode + VRR + HDR baseline driver. CLI: `--snapshot` (capture current state to `~/.config/dotfiles/kscreen-baseline.json`, per-machine, NOT in repo), `apply` (default; silent no-op when no baseline), `--show`, `--reset`, `--enable-hdr <output>`, `--disable-hdr <output>`. `apply-theme.sh` calls `apply` after scale enforcement, then compares connected-output count to the baseline and `qdbus6 /KWin reconfigure`s on shortage; cross-machine baselines (different `machine_id`) skip recovery rather than locking it out. |
-| `config/system/etc/systemd/resolved.conf.d/cyberpunk-dot.conf` + `config/system/etc/NetworkManager/conf.d/cyberpunk-dns.conf` | same paths under `/`                                       | `--harden`                        | X6 — DNS-over-TLS via systemd-resolved (opportunistic, DNSSEC=allow-downgrade). `harden_dot()` replaces the older `harden_dns` path; the conky HEALTH `DoT` row tracks the live state. |
+| `config/system/etc/systemd/resolved.conf.d/cyberpunk-dot.conf` + `config/system/etc/NetworkManager/conf.d/cyberpunk-dns.conf` | same paths under `/`                                       | `--harden`                        | X6 — DNS-over-TLS via systemd-resolved (opportunistic, DNSSEC=allow-downgrade). `harden_dot()` replaces the older `harden_dns` path; the HEALTH `DoT` row (conky panel / securitypanel widget) tracks the live state. |
 
 ---
 
@@ -793,7 +798,7 @@ it's a silent no-op when the host can't use it:
 │   ├── picom/                 ← compositor
 │   ├── dunst/                 ← notifications
 │   ├── starship/              ← prompt
-│   ├── conky/                 ← HW monitor
+│   ├── conky/                 ← HW monitor (i3 window + plasma widget data layer)
 │   ├── lockscreen/lock.sh     ← lockscreen renderer
 │   ├── wallpaper/             ← Pillow wallpaper generator
 │   ├── lightdm/               ← display-manager greeter theme (TEMPLATE: *.conf.in with @HOME@)

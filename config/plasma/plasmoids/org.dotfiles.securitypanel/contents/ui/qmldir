@@ -1,0 +1,2 @@
+singleton DataConstants 1.0 dataconstants.qml
+singleton MockData 1.0 mockdata.qml

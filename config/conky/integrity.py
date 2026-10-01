@@ -102,13 +102,21 @@ def _token() -> str:
         pass
     # Looks like an ordinary 40-char secret/token, not a marker.
     t = base64.urlsafe_b64encode(os.urandom(30)).decode().rstrip("=")
+    # tmp+rename: a kill mid-write would leave a partial token file,
+    # the next run would rotate the token, and every sentinel's
+    # content would then mismatch → mass "modified" events.
+    tmp = TOKEN_FILE + ".tmp"
     try:
         CONKY_DIR.mkdir(parents=True, exist_ok=True)
-        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(t + "\n")
+        os.replace(tmp, TOKEN_FILE)
     except OSError:
-        pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
     return t
 
 
@@ -320,14 +328,23 @@ def _load_baseline() -> dict[str, str]:
 
 
 def _save_baseline(base: dict[str, str]) -> None:
+    # tmp+rename: this runs on every poll whose baseline changed —
+    # exactly the window where the poller's 45 s timeout-kill lands.
+    # A truncated baseline re-seeds missing entries silently next
+    # tick (self-healing, but worth not churning).
+    tmp = BASELINE + ".tmp"
     try:
         CONKY_DIR.mkdir(parents=True, exist_ok=True)
-        fd = os.open(BASELINE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             for p in sorted(base):
                 f.write(f"{p}\t{base[p]}\n")
+        os.replace(tmp, BASELINE)
     except OSError:
-        pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 # ── Public API (used by health.py) ──────────────────────────

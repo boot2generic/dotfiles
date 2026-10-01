@@ -3,8 +3,8 @@ schema_version = 1
 [lock]
 name              = "libreoffice"
 install_method    = "apt"
-installed_at      = "2026-05-24T16:51:08Z"
-installed_version = "4:25.2.3-2+deb13u4"
+installed_at      = "2026-09-26T23:47:13Z"
+installed_version = "4:25.2.3-2+deb13u7"
 installed_sha256  = ""
 install_path      = ""
 verified_by       = "apt-archive"

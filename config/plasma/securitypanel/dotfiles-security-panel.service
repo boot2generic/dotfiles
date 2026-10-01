@@ -1,0 +1,37 @@
+# dotfiles-security-panel.service — systemd USER unit for the data poller.
+#
+# Installs to:  ~/.config/systemd/user/dotfiles-security-panel.service
+# Deployed from: config/plasma/securitypanel/dotfiles-security-panel.service
+#
+# Wave-2 (Agent D) owns installation/enabling.  The literal `@HOME@` tokens
+# below are a repo template marker — Agent D seds them to the real $HOME
+# before installing (the same `@HOME@` convention the rest of the
+# dotfiles tree uses).  Do NOT commit a hardcoded home path.
+#
+# The poller (poller.py) must be executable (chmod +x) because ExecStart
+# invokes it directly via its `#!/usr/bin/env python3` shebang.  XDG_RUNTIME_DIR
+# is set automatically for systemd user services, so the poller finds
+# /run/user/<uid>/dotfiles/ on its own.  DOTFILES_REPO is the one
+# Environment= that IS needed: the deployed helpers (health.py) can't
+# guess the repo checkout location, and the installer knows it — this
+# feeds the supply-chain verify-pins.sh lookup (deploy_templated_file
+# substitutes @DOTFILES_REPO@ with the repo root).
+
+[Unit]
+Description=Security panel data poller (feeds the Plasma securitypanel widget)
+# Reads /proc, runs python, and (via the helpers) talks to the network stack —
+# order after the network target so iface detection sees a settled link.
+After=network.target
+
+[Service]
+Type=simple
+Environment=DOTFILES_REPO=@DOTFILES_REPO@
+ExecStart=@HOME@/.local/share/dotfiles/securitypanel/poller.py
+Restart=on-failure
+RestartSec=5
+# 0600 data files are the poller's job (it sets the mode itself); a tight
+# default UMask keeps any stray temp it creates owner-only too.
+UMask=0077
+
+[Install]
+WantedBy=default.target

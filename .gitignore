@@ -65,3 +65,6 @@ Thumbs.db
 # release tarball — none of which belong in version control.  The
 # bundle is per-distro/per-arch and can be regenerated at any time.
 bundle/
+
+# agent research/scratch area (fetched sources, notes, test harness)
+.research/

@@ -4,14 +4,25 @@ A single floating, transparent panel anchored top-right that shows
 CPU/RAM/disk/network plus listening ports + active connections in real
 time. Useful when polybar's small modules aren't enough.
 
+**i3 path.** Under the plasma path the conky window is retired: its
+top-right slot is taken by the native `org.dotfiles.securitypanel`
+desktop widget, and the python helpers documented below (`~/.config/
+conky/`) are that widget's data layer instead — the whole directory is
+still deployed on both paths, and `conky-all` stays installed so
+switching back to i3 needs no package surgery. See
+[readme/plasma.md](plasma.md) → "Conky — replaced on this path…" and
+"Security panel widget". Everything below (the conky *window*) applies
+to the i3 path.
+
 **Config:** `~/.config/conky/conky.conf` (single panel — earlier versions
 shipped a second `conky-listen.conf` for listening ports; that's been
 merged into the main panel).
 
-**Scaling:** the panel auto-scales to the display — the config is Lua,
-and at load time it multiplies every pixel/point value (fonts, panel
-width, gaps, `fs_bar` sizes) by `primary output width / 1920`, detected
-via `xrandr` (works under plasma too; conky runs on XWayland there).
+**Scaling (i3 path):** the panel auto-scales to the display — the
+config is Lua, and at load time it multiplies every pixel/point value
+(fonts, panel width, gaps, `fs_bar` sizes) by `primary output width /
+1920`, detected via `xrandr`. (The plasma path has no conky window —
+the security panel widget has its own fixed layout.)
 To override the auto-detection, write a single number to a `scale`
 file — e.g. `1.5` for 150%:
 

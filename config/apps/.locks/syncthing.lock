@@ -3,7 +3,7 @@ schema_version = 1
 [lock]
 name              = "syncthing"
 install_method    = "apt-pinned-repo"
-installed_at      = "2026-05-24T16:51:47Z"
+installed_at      = "2026-09-26T23:49:12Z"
 installed_version = "1.30.0"
 installed_sha256  = ""
 install_path      = ""

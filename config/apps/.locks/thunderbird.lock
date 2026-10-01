@@ -3,8 +3,8 @@ schema_version = 1
 [lock]
 name              = "thunderbird"
 install_method    = "apt"
-installed_at      = "2026-05-24T16:51:21Z"
-installed_version = "1:140.11.0esr-1~deb13u1"
+installed_at      = "2026-09-26T23:47:44Z"
+installed_version = "1:140.16.0esr-1~deb13u1"
 installed_sha256  = ""
 install_path      = ""
 verified_by       = "apt-archive"

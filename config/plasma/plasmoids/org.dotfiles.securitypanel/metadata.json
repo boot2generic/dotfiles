@@ -1,0 +1,18 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "KPlugin": {
+        "ClassName": "Plasma::Applet",
+        "Id": "org.dotfiles.securitypanel",
+        "Name": "Security Panel",
+        "Description": "Security + system status panel (conky successor): health checks, clipboard, GPU, disk, network, listening ports and connections",
+        "Icon": "utilities-system-monitor",
+        "Version": "0.1",
+        "License": [ "GPL-3.0+" ],
+        "Author": "generic",
+        "Dependencies": {
+            "Plasma": "6.3",
+            "Qt": "6.5"
+        }
+    }
+}

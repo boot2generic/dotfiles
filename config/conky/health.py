@@ -35,6 +35,19 @@ Checks (ordered by severity / how-much-you-want-to-know-immediately):
  14. DoT (DNS-over-TLS) state          — encrypted DNS engaged / fallback
  15. Pending reboot for kernel update  — `linux-image-*` upgraded but
                                          still running the old kernel
+
+Data-layer split (2026-09): each check_* now returns a structured row via
+_row() instead of a rendered conky string, and main() is
+print(render_conky(collect())).  collect() runs all checks in CHECKS order
+and returns rows of {key, label, sev, text, detail, _status, _cont}; the
+Plasma security-panel aggregator (securitypanel_data.py) imports collect()
+with its own state_dir so the widget carries a self-contained state tree
+(drift baselines / mullvad toggle / fwupd cache under the panel's dir)
+instead of the i3 panel's ~/.config/conky/.  `python3 health.py` is
+byte-identical to the pre-split script — line() is unchanged and the same
+(label, status, detail) tuples are fed back through it.  Side effects
+(seclog.note) still run inside the checks, so the security log behaves
+exactly as before.
 """
 from __future__ import annotations
 import os, re, subprocess, time
@@ -58,6 +71,12 @@ RESET = "${color}"
 # Map a seclog level string to the conky colour constant above, so the
 # integrity row colours consistently with every other health row.
 _SEV_COLOR = {"ok": OK, "warn": WARN, "bad": BAD, "dim": DIM, "info": OK}
+
+# Reverse map: colour constant → severity TOKEN for the JSON.  Every
+# check row's `_status` is one of OK/WARN/BAD/DIM (or a _SEV_COLOR value,
+# which is always one of those four), so this covers all cases.  Used by
+# collect() to emit the contract's sev vocabulary.
+_SEV_TOKEN = {OK: "ok", WARN: "warn", BAD: "bad", DIM: "dim"}
 
 
 def _seclog_note(check: str, sev: str, summary: str, detail: object = None,
@@ -86,7 +105,7 @@ HARDENED_MARKER = Path("/etc/dotfiles-hardened")
 
 
 # ── 0a. Hardening posture (the at-a-glance "am I secure?" headline) ──
-def check_hardening_status() -> str:
+def check_hardening_status() -> dict:
     """Green when the system is in HARDENED mode, yellow in INSTALL mode.
 
     This is the affirmative signal the panel otherwise lacks: all-green
@@ -94,7 +113,7 @@ def check_hardening_status() -> str:
     'protections are actively engaged'.
     """
     if not HARDENED_MARKER.exists():
-        return line("hardening", WARN, "install mode (run: harden)")
+        return _row("hardening", WARN, "install mode (run: harden)")
     measures = ""
     try:
         for ln in HARDENED_MARKER.read_text().splitlines():
@@ -105,11 +124,11 @@ def check_hardening_status() -> str:
         pass
     # Keep it short for the panel; the full list is in `status`.
     n = len([m for m in measures.split(",") if m]) if measures else 0
-    return line("hardening", OK, f"hardened ({n} measures)" if n else "hardened")
+    return _row("hardening", OK, f"hardened ({n} measures)" if n else "hardened")
 
 
 # ── 0b. Disk encryption (LUKS) ──────────────────────────────
-def check_disk_encryption() -> str:
+def check_disk_encryption() -> dict:
     """WARN when / is not backed by a dm-crypt (LUKS) device.
 
     `lsblk -nso TYPE <src>` walks the device and its parents; a `crypt`
@@ -118,13 +137,13 @@ def check_disk_encryption() -> str:
     """
     src = _run(["findmnt", "-no", "SOURCE", "/"]).strip()
     if not src:
-        return line("disk crypto", DIM, "unknown")
+        return _row("disk crypto", DIM, "unknown")
     types = _run(["lsblk", "-nso", "TYPE", src])
     if not types:
-        return line("disk crypto", DIM, "lsblk failed")
+        return _row("disk crypto", DIM, "lsblk failed")
     if "crypt" in types.split():
-        return line("disk crypto", OK, "LUKS active on /")
-    return line("disk crypto", WARN, "/ unencrypted (see security.md)")
+        return _row("disk crypto", OK, "LUKS active on /")
+    return _row("disk crypto", WARN, "/ unencrypted (see security.md)")
 
 LINE_WIDTH = 36   # fits within conky panel maximum_width=460
 
@@ -137,6 +156,20 @@ def line(label: str, status: str, detail: str = "") -> str:
     return f"{marker} {label_pad}{detail_str}"
 
 
+def _row(label: str, status: str, text: str = "",
+         cont: list[str] | None = None) -> dict:
+    """Structured row returned by every check (replaces the old
+    `return line(...)`).  `status` is a conky colour constant (OK/WARN/
+    BAD/DIM) — the SAME value the check used to pass to line(), so
+    render_conky() can reconstruct the exact markup.  `cont` carries the
+    DIM continuation lines of the multi-hit checks (suspicious exe /
+    parent anomaly / file integrity) as pre-capped detail strings;
+    single-line checks leave it empty.  `_status` / `_cont` are
+    renderer-internal and stripped from the JSON by the aggregator."""
+    return {"label": label, "_status": status, "text": text,
+            "_cont": cont if cont is not None else []}
+
+
 def _run(cmd: list[str], timeout: int = 3) -> str:
     """Best-effort subprocess wrapper — never raises, always returns str."""
     try:
@@ -147,20 +180,46 @@ def _run(cmd: list[str], timeout: int = 3) -> str:
         return ""
 
 
+# ── Per-panel state locations ────────────────────────────────
+def _state_dir_path(state_dir: str | None = None) -> Path:
+    """Base DIRECTORY holding health's persistent state files (the drift
+    baselines + the mullvad opt-in toggle).  i3/conky (state_dir=None)
+    keeps today's ~/.config/conky/; the Plasma aggregator passes its own
+    state dir so the panel carries a self-contained state tree.  Each
+    caller still does its own mkdir with its intended mode (755 for the
+    plain baselines, 700 for the critfile baseline) exactly as before the
+    split."""
+    if state_dir is not None:
+        return Path(state_dir)
+    return Path.home() / ".config" / "conky"
+
+
+def _fwupd_cache(state_dir: str | None = None) -> Path:
+    """Ephemeral 1-hour fwupd answer cache.  i3/conky keeps today's
+    /run/user/<uid>/conky/fwupd; the aggregator uses <state_dir>/fwupd.
+    The parent is created 0700 (it's under the runtime dir)."""
+    if state_dir is not None:
+        cache = Path(state_dir) / "fwupd"
+    else:
+        cache = Path("/run/user") / str(os.getuid()) / "conky" / "fwupd"
+    cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return cache
+
+
 # ── 1. systemd failed units ──────────────────────────────────
-def check_failed_services() -> str:
+def check_failed_services() -> dict:
     out = _run(["systemctl", "--failed", "--no-legend", "--plain"])
     n = sum(1 for ln in out.splitlines() if ln.strip())
     if n == 0:
-        return line("services", OK, "all running")
+        return _row("services", OK, "all running")
     # Show the first failed unit name; full list is one `systemctl --failed` away.
     first = out.splitlines()[0].split()[0] if out.splitlines() else "?"
-    return line("services", BAD, f"{n} failed ({first[:18]}…)" if n > 1
+    return _row("services", BAD, f"{n} failed ({first[:18]}…)" if n > 1
                                   else f"failed: {first[:22]}")
 
 
 # ── 3. Filesystem usage ──────────────────────────────────────
-def check_fs() -> str:
+def check_fs() -> dict:
     """Any local filesystem >85% triggers a warning."""
     out = _run(["df", "--output=pcent,target,fstype", "-x", "tmpfs",
                 "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay",
@@ -180,14 +239,14 @@ def check_fs() -> str:
         if int(pct) >= 85:
             full.append(f"{mount}={pct}%")
     if not full:
-        return line("disk space", OK, "all <85%")
-    return line("disk space", BAD if any(int(f.split('=')[1][:-1]) >= 95
+        return _row("disk space", OK, "all <85%")
+    return _row("disk space", BAD if any(int(f.split('=')[1][:-1]) >= 95
                                          for f in full) else WARN,
                 ", ".join(full[:2]))
 
 
 # ── 4. Memory pressure (PSI) ─────────────────────────────────
-def check_psi_memory() -> str:
+def check_psi_memory() -> dict:
     """Linux pressure-stall info: /proc/pressure/memory has lines like
        some avg10=0.00 avg60=0.00 avg300=0.00 total=0
        full avg10=0.00 ...
@@ -196,36 +255,36 @@ def check_psi_memory() -> str:
     """
     p = Path("/proc/pressure/memory")
     if not p.exists():
-        return line("mem pressure", DIM, "no PSI")
+        return _row("mem pressure", DIM, "no PSI")
     try:
         text = p.read_text()
     except OSError:
-        return line("mem pressure", DIM, "unreadable")
+        return _row("mem pressure", DIM, "unreadable")
     m = re.search(r"some\s+avg10=([\d.]+)", text)
     if not m:
-        return line("mem pressure", DIM, "no avg10")
+        return _row("mem pressure", DIM, "no avg10")
     avg10 = float(m.group(1))
     if avg10 >= 10:
-        return line("mem pressure", BAD, f"avg10={avg10:.1f}%")
+        return _row("mem pressure", BAD, f"avg10={avg10:.1f}%")
     if avg10 >= 5:
-        return line("mem pressure", WARN, f"avg10={avg10:.1f}%")
-    return line("mem pressure", OK, f"avg10={avg10:.1f}%")
+        return _row("mem pressure", WARN, f"avg10={avg10:.1f}%")
+    return _row("mem pressure", OK, f"avg10={avg10:.1f}%")
 
 
 # ── 5. OOM kills (recent) ────────────────────────────────────
-def check_oom() -> str:
+def check_oom() -> dict:
     """`journalctl -b` since boot for OOM-killer events."""
     out = _run(["journalctl", "-b", "-k", "--no-pager", "-q",
                 "--grep=Out of memory|Killed process"])
     n = sum(1 for ln in out.splitlines() if "out of memory" in ln.lower()
                                           or "killed process" in ln.lower())
     if n == 0:
-        return line("OOM kills", OK, "none this boot")
-    return line("OOM kills", BAD, f"{n} this boot")
+        return _row("OOM kills", OK, "none this boot")
+    return _row("OOM kills", BAD, f"{n} this boot")
 
 
 # ── 6. Kernel taint ──────────────────────────────────────────
-def check_kernel_taint() -> str:
+def check_kernel_taint() -> dict:
     """/proc/sys/kernel/tainted is 0 on a clean kernel.  Non-zero is a
     bitmask: P=proprietary module, M=hw error, S=SMP unsafe, etc.
     See `man kernel.taint` (or the kernel source documentation).
@@ -236,49 +295,48 @@ def check_kernel_taint() -> str:
     """
     p = Path("/proc/sys/kernel/tainted")
     if not p.exists():
-        return line("kernel taint", DIM, "n/a")
+        return _row("kernel taint", DIM, "n/a")
     try:
         v = int(p.read_text().strip())
     except (OSError, ValueError):
-        return line("kernel taint", DIM, "unreadable")
+        return _row("kernel taint", DIM, "unreadable")
     if v == 0:
-        return line("kernel taint", OK, "clean")
+        return _row("kernel taint", OK, "clean")
     PROPRIETARY = 1 << 0      # P
     OOT_MODULE  = 1 << 12     # O
     UNSIGNED    = 1 << 13     # E
     benign_mask = PROPRIETARY | OOT_MODULE | UNSIGNED
     if v & ~benign_mask == 0:
-        return line("kernel taint", WARN, f"={v} (driver-only)")
-    return line("kernel taint", BAD, f"={v} hw/oops/etc")
+        return _row("kernel taint", WARN, f"={v} (driver-only)")
+    return _row("kernel taint", BAD, f"={v} hw/oops/etc")
 
 
 # ── 7. Failed sudo attempts (24h) ────────────────────────────
-def check_failed_sudo() -> str:
+def check_failed_sudo() -> dict:
     out = _run(["journalctl", "--since=24 hours ago", "-q", "--no-pager",
                 "_COMM=sudo", "--grep=authentication failure|incorrect password"],
                timeout=4)
     n = sum(1 for _ in out.splitlines())
     if n == 0:
         _seclog_note("failed_sudo", OK, "0 in 24h")
-        return line("failed sudo 24h", OK, "0")
+        return _row("failed sudo 24h", OK, "0")
     sev = BAD if n >= 5 else WARN
     # Counter — dedup on severity bucket so the rolling count doesn't
     # re-log every cycle (only a OK→WARN→BAD transition writes an event).
     _seclog_note("failed_sudo", sev, f"{n} failed sudo attempts in 24h",
                  {"count": n}, dedup="failed_sudo")
-    return line("failed sudo 24h", sev, str(n))
+    return _row("failed sudo 24h", sev, str(n))
 
 
 # ── 8. Pending firmware updates (LVFS) ───────────────────────
-def check_fwupd() -> str:
+def check_fwupd(state_dir: str | None = None) -> dict:
     """Slow-ish (~1-2s) — only run every Nth invocation via cache.
 
     Conky's update_interval is 5s but health.py's execpi runs at the
     cycle conky chooses for it.  fwupdmgr makes a network call; we
     cache the answer for 1 hour to keep conky responsive.
     """
-    cache = Path("/run/user") / str(os.getuid()) / "conky" / "fwupd"
-    cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    cache = _fwupd_cache(state_dir)
     if cache.exists() and time.time() - cache.stat().st_mtime < 3600:
         try:
             n = int(cache.read_text().strip())
@@ -295,14 +353,14 @@ def check_fwupd() -> str:
         except OSError:
             pass
     if n < 0:
-        return line("firmware (LVFS)", DIM, "unknown")
+        return _row("firmware (LVFS)", DIM, "unknown")
     if n == 0:
-        return line("firmware (LVFS)", OK, "up to date")
-    return line("firmware (LVFS)", WARN, f"{n} pending")
+        return _row("firmware (LVFS)", OK, "up to date")
+    return _row("firmware (LVFS)", WARN, f"{n} pending")
 
 
 # ── 9. NTP drift ────────────────────────────────────────────
-def check_ntp() -> str:
+def check_ntp() -> dict:
     """timedatectl shows 'System clock synchronized: yes' and the
     active service.  We surface the sync state + drift if available.
     """
@@ -310,18 +368,18 @@ def check_ntp() -> str:
                 "-p", "NTP", "--value"])
     parts = out.split()
     if len(parts) < 2:
-        return line("NTP sync", DIM, "n/a")
+        return _row("NTP sync", DIM, "n/a")
     ntp_enabled = parts[0] == "yes"
     ntp_synced  = parts[1] == "yes"
     if not ntp_enabled:
-        return line("NTP sync", WARN, "service off")
+        return _row("NTP sync", WARN, "service off")
     if not ntp_synced:
-        return line("NTP sync", BAD, "not synced")
-    return line("NTP sync", OK, "synced")
+        return _row("NTP sync", BAD, "not synced")
+    return _row("NTP sync", OK, "synced")
 
 
 # ── 9b. DNS-over-TLS (DoT) state ────────────────────────────
-def check_dot() -> str:
+def check_dot() -> dict:
     """Report whether systemd-resolved has DoT engaged on the link
     carrying the default route.
 
@@ -346,7 +404,7 @@ def check_dot() -> str:
     # everything else; _run() returns "" on non-zero exit which is fine.
     state = _run(["systemctl", "is-active", "systemd-resolved"]).strip()
     if state != "active":
-        return line("DoT", DIM, "not configured")
+        return _row("DoT", DIM, "not configured")
 
     # Find the link carrying the default route -- that's the one whose
     # DoT state actually matters for the user's outbound traffic.
@@ -360,59 +418,81 @@ def check_dot() -> str:
         if i + 1 < len(toks):
             iface = toks[i + 1]
     if not iface:
-        return line("DoT", DIM, "no default route")
+        return _row("DoT", DIM, "no default route")
 
     out = _run(["resolvectl", "status", iface])
     if not out:
         # iface not known to resolved -- e.g. a VPN tun NM hasn't
         # registered yet.  Surface as WARN so the user notices.
-        return line("DoT", WARN, f"no resolved data for {iface[:10]}")
+        return _row("DoT", WARN, f"no resolved data for {iface[:10]}")
 
-    # Look for the Protocols: line.  Match `+DNSOverTLS` (active) vs
-    # `-DNSOverTLS` (inactive / fallback).  Some resolved versions
-    # emit "DNSOverTLS=opportunistic" on the global block too -- we
-    # specifically want the per-link `+`/`-` token.
+    # Isolate the per-LINK block.  `resolvectl status <iface>` prints a
+    # Global (config-level) block BEFORE the link block, and breaking on
+    # the FIRST Protocols line (the old behaviour) read Global's.  The
+    # DoT state we want is the link's.  If no link header is present
+    # (shouldn't happen — we already got data for this iface) fall back
+    # to the whole output.
+    lines = out.splitlines()
+    section = lines
+    for i, ln in enumerate(lines):
+        if ln.strip().startswith("Link ") and "(" in ln:
+            section = lines[i:]
+            break
     proto_line = ""
-    for ln in out.splitlines():
+    for j, ln in enumerate(section):
         s = ln.strip()
         if s.startswith("Protocols:"):
             proto_line = s
+            # The field can wrap to the next line on narrow terminals
+            # (a bare `key=value` continuation, no colon).
+            if j + 1 < len(section):
+                nxt = section[j + 1].strip()
+                if nxt and "=" in nxt and ":" not in nxt:
+                    proto_line += " " + nxt
             break
     if not proto_line:
-        return line("DoT", DIM, "no Protocols line")
+        return _row("DoT", DIM, "no Protocols line")
 
+    # Two output generations: classic `+DNSOverTLS` / `-DNSOverTLS`
+    # tokens (older systemd) and the `DNSOverTLS=<mode>` field that
+    # modern systemd (trixie: 257) emits instead.
     if "+DNSOverTLS" in proto_line:
-        return line("DoT", OK, f"active on {iface[:10]}")
+        return _row("DoT", OK, f"active on {iface[:10]}")
     if "-DNSOverTLS" in proto_line:
         # Configured but upstream-disabled (plain-DNS fallback).  This
         # is the threat-model-relevant warning state.
-        return line("DoT", WARN, "fallback (plain)")
+        return _row("DoT", WARN, "fallback (plain)")
+    m = re.search(r"DNSOverTLS=(\S+)", proto_line)
+    if m:
+        if m.group(1) in ("yes", "strict", "opportunistic"):
+            return _row("DoT", OK, f"active on {iface[:10]}")
+        return _row("DoT", WARN, "fallback (plain)")
     # Protocols line exists but no DNSOverTLS token at all -- very old
     # resolved, or build without DoT support.
-    return line("DoT", DIM, "n/a (old resolved)")
+    return _row("DoT", DIM, "n/a (old resolved)")
 
 
 # ── 10. Pending reboot for kernel update ─────────────────────
-def check_reboot_required() -> str:
+def check_reboot_required() -> dict:
     """Compare the running kernel to the latest installed.  If there's
     a newer linux-image-* package than what `uname -r` says, a reboot
     is pending."""
     running = _run(["uname", "-r"]).strip()
     if not running:
-        return line("kernel reboot", DIM, "n/a")
+        return _row("kernel reboot", DIM, "n/a")
     out = _run(["bash", "-c",
                 "ls -1 /boot/vmlinuz-* 2>/dev/null | "
                 "sed 's|.*/vmlinuz-||' | sort -V | tail -1"])
     latest = out.strip()
     if not latest:
-        return line("kernel reboot", DIM, "no /boot")
+        return _row("kernel reboot", DIM, "no /boot")
     if latest == running:
-        return line("kernel reboot", OK, f"running latest ({running[:14]})")
-    return line("kernel reboot", WARN, f"reboot for {latest[:14]}")
+        return _row("kernel reboot", OK, f"running latest ({running[:14]})")
+    return _row("kernel reboot", WARN, f"reboot for {latest[:14]}")
 
 
 # ── 11. Listening-port drift ─────────────────────────────────
-def check_port_drift() -> str:
+def check_port_drift(state_dir: str | None = None) -> dict:
     """Compare current TCP listeners against a baseline file.
 
     On first run, capture the current set as the baseline and report
@@ -426,7 +506,7 @@ def check_port_drift() -> str:
     legitimate change, just delete it.  The next run rebuilds it
     silently.
     """
-    base = Path.home() / ".config" / "conky" / "baseline-ports.txt"
+    base = _state_dir_path(state_dir) / "baseline-ports.txt"
     base.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
 
     # Fast path: collect TCP listening ports + binding address.
@@ -451,19 +531,19 @@ def check_port_drift() -> str:
         try:
             base.write_text("\n".join(sorted(current)) + "\n")
         except OSError:
-            return line("port drift", DIM, "baseline write fail")
-        return line("port drift", DIM, f"baseline set ({len(current)})")
+            return _row("port drift", DIM, "baseline write fail")
+        return _row("port drift", DIM, f"baseline set ({len(current)})")
 
     try:
         baseline = set(base.read_text().splitlines()) - {""}
     except OSError:
-        return line("port drift", DIM, "baseline unreadable")
+        return _row("port drift", DIM, "baseline unreadable")
 
     added   = current - baseline
     removed = baseline - current
     if not added and not removed:
         _seclog_note("port_drift", OK, f"matches baseline ({len(current)})")
-        return line("port drift", OK, f"matches baseline ({len(current)})")
+        return _row("port drift", OK, f"matches baseline ({len(current)})")
 
     bits = []
     if added:
@@ -473,11 +553,11 @@ def check_port_drift() -> str:
     sev = BAD if added else WARN     # adds are scarier than removes
     detail = {"added": sorted(added), "removed": sorted(removed)}
     _seclog_note("port_drift", sev, " ".join(bits), detail)
-    return line("port drift", sev, " ".join(bits))
+    return _row("port drift", sev, " ".join(bits))
 
 
 # ── 12. Mullvad VPN expected-but-down ────────────────────────
-def check_mullvad() -> str:
+def check_mullvad(state_dir: str | None = None) -> dict:
     """Only checked when ~/.config/conky/mullvad-expected exists.
 
     Make this an opt-in check rather than always-on, because not every
@@ -486,11 +566,11 @@ def check_mullvad() -> str:
         touch ~/.config/conky/mullvad-expected     # enable
         rm    ~/.config/conky/mullvad-expected     # disable
     """
-    flag = Path.home() / ".config" / "conky" / "mullvad-expected"
+    flag = _state_dir_path(state_dir) / "mullvad-expected"
     if not flag.exists():
-        return line("mullvad VPN", DIM, "not monitored")
+        return _row("mullvad VPN", DIM, "not monitored")
     if not _run(["which", "mullvad"]).strip():
-        return line("mullvad VPN", DIM, "not installed")
+        return _row("mullvad VPN", DIM, "not installed")
 
     # `mullvad status` first line:
     #   "Connected to <relay>"           → good
@@ -499,7 +579,7 @@ def check_mullvad() -> str:
     #   "Blocked"                        → kill-switch active, treat as warn
     out = _run(["mullvad", "status"], timeout=4).strip().lower()
     if not out:
-        return line("mullvad VPN", BAD, "no response")
+        return _row("mullvad VPN", BAD, "no response")
     first = out.splitlines()[0]
     if first.startswith("connected"):
         # Surface the relay short-name so the user can tell which exit
@@ -508,14 +588,14 @@ def check_mullvad() -> str:
         m = re.search(r"connected to ([^\s,]+)", first)
         if m:
             relay = m.group(1)[:18]
-        return line("mullvad VPN", OK, f"connected {relay}")
+        return _row("mullvad VPN", OK, f"connected {relay}")
     if first.startswith("disconnected"):
-        return line("mullvad VPN", BAD, "disconnected")
-    return line("mullvad VPN", WARN, first[:24])
+        return _row("mullvad VPN", BAD, "disconnected")
+    return _row("mullvad VPN", WARN, first[:24])
 
 
 # ── 13. High-CPU process spike ───────────────────────────────
-def check_high_cpu() -> str:
+def check_high_cpu() -> dict:
     """Snapshot of current top CPU consumer; flags processes >90%.
 
     Note: this is a single `ps` snapshot (instantaneous), not a
@@ -533,7 +613,7 @@ def check_high_cpu() -> str:
     out = _run(["ps", "-eo", "%cpu,comm,pid", "--sort=-%cpu",
                 "--no-headers"])
     if not out:
-        return line("CPU hog", DIM, "ps failed")
+        return _row("CPU hog", DIM, "ps failed")
     top: list[tuple[float, str, str]] = []
     for ln in out.splitlines()[:5]:
         parts = ln.split(None, 2)
@@ -547,17 +627,17 @@ def check_high_cpu() -> str:
         pid  = parts[2].strip()
         top.append((pct, comm, pid))
     if not top:
-        return line("CPU hog", DIM, "no procs")
+        return _row("CPU hog", DIM, "no procs")
     pct, comm, pid = top[0]
     if pct >= 90:
-        return line("CPU hog", BAD, f"{comm} {pct:.0f}% pid={pid}")
+        return _row("CPU hog", BAD, f"{comm} {pct:.0f}% pid={pid}")
     if pct >= 50:
-        return line("CPU hog", WARN, f"{comm} {pct:.0f}%")
-    return line("CPU hog", OK, f"top {comm} {pct:.0f}%")
+        return _row("CPU hog", WARN, f"{comm} {pct:.0f}%")
+    return _row("CPU hog", OK, f"top {comm} {pct:.0f}%")
 
 
 # ── 14. Suspicious-path processes ────────────────────────────
-def check_suspicious_paths() -> str:
+def check_suspicious_paths() -> dict:
     """Flag processes whose executable lives somewhere malware likes.
 
     Common post-exploit / dropper indicators:
@@ -661,10 +741,10 @@ def check_suspicious_paths() -> str:
                 if len(hits) >= 8:
                     break
     except OSError:
-        return line("suspicious exe", DIM, "/proc unreadable")
+        return _row("suspicious exe", DIM, "/proc unreadable")
     if not hits:
         _seclog_note("suspicious_exe", OK, "none")
-        return line("suspicious exe", OK, "none")
+        return _row("suspicious exe", OK, "none")
     # Surface the worst hit first; ties broken by iteration order (stable).
     hits.sort(key=lambda h: 0 if h[0] is BAD else 1)
     worst_sev = hits[0][0]
@@ -677,7 +757,7 @@ def check_suspicious_paths() -> str:
     DETAIL_CAP = 42
 
     if n == 1:
-        return line("suspicious exe", worst_sev, hits[0][1][:DETAIL_CAP])
+        return _row("suspicious exe", worst_sev, hits[0][1][:DETAIL_CAP])
 
     # Multiple findings — emit one HEADER line that carries the marker
     # + label + total count, followed by one CONTINUATION line per
@@ -685,25 +765,23 @@ def check_suspicious_paths() -> str:
     # indent: 1 marker + 1 space + 18-char label pad) and carry their
     # own severity colour so the BAD ones visibly stand out from
     # WARN ones in a mixed list.
-    out: list[str] = [
-        line("suspicious exe", worst_sev, f"{n} found:")
-    ]
     # Hard cap continuation rows at 5 so a runaway "everything is
     # deleted-exe" scenario can't swallow the rest of the panel.
     MAX_ROWS = 5
-    indent = " " * 20
+    cont: list[str] = []
     # Continuation rows render DIM (not per-hit severity) so the coloured
     # HEADER above carries the alarm and the eye lands on the summary
-    # instead of a wall of red.
+    # instead of a wall of red.  render_conky() wraps each in the 20-col
+    # DIM indent.
     for sev, detail in hits[:MAX_ROWS]:
-        out.append(f"{indent}{DIM}{detail[:DETAIL_CAP]}{RESET}")
+        cont.append(detail[:DETAIL_CAP])
     if n > MAX_ROWS:
-        out.append(f"{indent}{DIM}…and {n - MAX_ROWS} more{RESET}")
-    return "\n".join(out)
+        cont.append(f"…and {n - MAX_ROWS} more")
+    return _row("suspicious exe", worst_sev, f"{n} found:", cont=cont)
 
 
 # ── 15. Hidden PIDs (rootkit indicator) ──────────────────────
-def check_hidden_pids() -> str:
+def check_hidden_pids() -> dict:
     """PIDs present in /proc but NOT in `ps -e` output.
 
     Classic userspace process-hider rootkits (libprocesshider, Reptile's
@@ -732,7 +810,7 @@ def check_hidden_pids() -> str:
 
     proc_before = read_proc_pids()
     if not proc_before:
-        return line("hidden PIDs", DIM, "/proc unreadable")
+        return _row("hidden PIDs", DIM, "/proc unreadable")
     # Tiny gap so a short-lived helper that spawns RIGHT before ps
     # also has a chance to be observed in proc_before — without this
     # sleep, a Python subprocess that fork+execs and exits in <1ms
@@ -741,7 +819,7 @@ def check_hidden_pids() -> str:
 
     out = _run(["ps", "-eo", "pid="])
     if not out:
-        return line("hidden PIDs", DIM, "ps failed")
+        return _row("hidden PIDs", DIM, "ps failed")
     ps_pids = {ln.strip() for ln in out.splitlines() if ln.strip()}
 
     # Re-read /proc AFTER ps — any PID that died between proc_before and
@@ -754,16 +832,16 @@ def check_hidden_pids() -> str:
     n = len(hidden)
     if n == 0:
         _seclog_note("hidden_pids", OK, "none")
-        return line("hidden PIDs", OK, "none")
+        return _row("hidden PIDs", OK, "none")
     # Sample one hidden PID; the user can `ls /proc/<pid>/{exe,comm,cmdline}`
     sample = sorted(hidden, key=int)[0]
     _seclog_note("hidden_pids", BAD, f"{n} hidden PID(s)",
                  {"pids": sorted(hidden, key=int)[:20]})
-    return line("hidden PIDs", BAD, f"{n} (e.g. {sample})")
+    return _row("hidden PIDs", BAD, f"{n} (e.g. {sample})")
 
 
 # ── 16. Critical-file drift ──────────────────────────────────
-def check_critical_file_drift() -> str:
+def check_critical_file_drift(state_dir: str | None = None) -> dict:
     """SHA-256 inventory of files that should almost never change.
 
     Auth/authz crown jewels: /etc/passwd, /etc/group, /etc/shadow,
@@ -779,7 +857,7 @@ def check_critical_file_drift() -> str:
     (the line just gets dropped from the snapshot, so its presence
     in the diff stays consistent across runs).
     """
-    base = Path.home() / ".config" / "conky" / "baseline-critical-files.txt"
+    base = _state_dir_path(state_dir) / "baseline-critical-files.txt"
     # 0700: this file contains the SHA-256 of /etc/shadow — keep it
     # private even though the hash doesn't reveal password content.
     base.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -824,7 +902,7 @@ def check_critical_file_drift() -> str:
         current[path] = sha
 
     if not current:
-        return line("critfile drift", DIM, "no files hashed")
+        return _row("critfile drift", DIM, "no files hashed")
 
     if not base.exists():
         try:
@@ -832,8 +910,8 @@ def check_critical_file_drift() -> str:
             with os.fdopen(fd, "w") as f:
                 f.write("\n".join(f"{sha}  {p}" for p, sha in sorted(current.items())) + "\n")
         except OSError:
-            return line("critfile drift", DIM, "baseline write fail")
-        return line("critfile drift", DIM, f"baseline set ({len(current)})")
+            return _row("critfile drift", DIM, "baseline write fail")
+        return _row("critfile drift", DIM, f"baseline set ({len(current)})")
 
     try:
         baseline: dict[str, str] = {}
@@ -842,7 +920,7 @@ def check_critical_file_drift() -> str:
             if len(parts) == 2:
                 baseline[parts[1].strip()] = parts[0].strip()
     except OSError:
-        return line("critfile drift", DIM, "baseline unreadable")
+        return _row("critfile drift", DIM, "baseline unreadable")
 
     added   = set(current) - set(baseline)
     removed = set(baseline) - set(current)
@@ -851,7 +929,7 @@ def check_critical_file_drift() -> str:
 
     if not added and not removed and not changed:
         _seclog_note("critfile_drift", OK, f"matches baseline ({len(current)})")
-        return line("critfile drift", OK, f"matches baseline ({len(current)})")
+        return _row("critfile drift", OK, f"matches baseline ({len(current)})")
 
     # Any change in these files is BAD — they almost never change
     # without explicit user action (apt-postinst on /etc/passwd is rare
@@ -896,11 +974,11 @@ def check_critical_file_drift() -> str:
         + [_entry(p, "removed") for p in sorted(removed)]
     )[:20]}
     _seclog_note("critfile_drift", BAD, " ".join(bits), detail)
-    return line("critfile drift", BAD, " ".join(bits))
+    return _row("critfile drift", BAD, " ".join(bits))
 
 
 # ── 17. Recent successful sudo invocations ───────────────────
-def check_recent_sudo_invocations() -> str:
+def check_recent_sudo_invocations() -> dict:
     """Count successful sudo runs in last 24h + show most recent.
 
     Complements check_failed_sudo: spike in SUCCESSFUL sudo (especially
@@ -913,7 +991,7 @@ def check_recent_sudo_invocations() -> str:
                 "-q", "--no-pager", "--grep=COMMAND="],
                timeout=4)
     if not out:
-        return line("sudo ok 24h", OK, "0 in 24h")
+        return _row("sudo ok 24h", OK, "0 in 24h")
 
     # journalctl default line: "May 18 09:00:01 host sudo[1234]: user : TTY=... ; PWD=... ; USER=root ; COMMAND=/usr/bin/apt update"
     # Exclude the dotfiles' OWN automated NOPASSWD commands: conky's
@@ -940,7 +1018,7 @@ def check_recent_sudo_invocations() -> str:
              if "COMMAND=" in ln and not _is_automated(ln)]
     n = len(lines)
     if n == 0:
-        return line("sudo ok 24h", OK, "0 in 24h")
+        return _row("sudo ok 24h", OK, "0 in 24h")
 
     last = lines[-1]
     # Pull COMMAND= tail.  Bound at 28 chars so the row doesn't wrap.
@@ -982,11 +1060,11 @@ def check_recent_sudo_invocations() -> str:
     _seclog_note("sudo_invocations", sev, f"{n} successful sudo in 24h",
                  {"count": n, "last_cmd": cmd, "last_rel": rel} if sev is not OK else None,
                  dedup="sudo_invocations")
-    return line("sudo ok 24h", sev, f"{n}, last {rel}: {cmd_short}")
+    return _row("sudo ok 24h", sev, f"{n}, last {rel}: {cmd_short}")
 
 
 # ── 18. SUID / SGID binary drift ─────────────────────────────
-def check_suid_drift() -> str:
+def check_suid_drift(state_dir: str | None = None) -> dict:
     """Inventory of every SUID/SGID binary, hashed and compared daily.
 
     Find scan of the whole rootfs is slow (~30-60s) — way too expensive
@@ -1002,7 +1080,7 @@ def check_suid_drift() -> str:
     privilege-escalation persistence trick).  Remove = WARN (likely
     apt removing setcap'd helpers).
     """
-    base = Path.home() / ".config" / "conky" / "baseline-suid.txt"
+    base = _state_dir_path(state_dir) / "baseline-suid.txt"
     base.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
 
     now = time.time()
@@ -1011,7 +1089,7 @@ def check_suid_drift() -> str:
         STALE_RESET = 30 * 86400
         if age < 23 * 3600:
             hours = int(age // 3600)
-            return line("suid drift", OK, f"baseline ({hours}h old)")
+            return _row("suid drift", OK, f"baseline ({hours}h old)")
         if age > STALE_RESET:
             # Silent reset: re-baseline next pass below by removing the
             # file so the "no baseline" branch fires.
@@ -1037,7 +1115,7 @@ def check_suid_drift() -> str:
     except Exception:
         find_out = ""
     if not find_out:
-        return line("suid drift", DIM, "find failed")
+        return _row("suid drift", DIM, "find failed")
 
     current: dict[str, str] = {}
     for path in find_out.splitlines():
@@ -1050,7 +1128,7 @@ def check_suid_drift() -> str:
         current[path] = sha_out.split()[0]
 
     if not current:
-        return line("suid drift", DIM, "no suid found")
+        return _row("suid drift", DIM, "no suid found")
 
     if not base.exists():
         try:
@@ -1058,8 +1136,8 @@ def check_suid_drift() -> str:
                 "\n".join(f"{sha}  {p}" for p, sha in sorted(current.items())) + "\n"
             )
         except OSError:
-            return line("suid drift", DIM, "baseline write fail")
-        return line("suid drift", DIM, f"baseline set ({len(current)})")
+            return _row("suid drift", DIM, "baseline write fail")
+        return _row("suid drift", DIM, f"baseline set ({len(current)})")
 
     try:
         baseline: dict[str, str] = {}
@@ -1068,7 +1146,7 @@ def check_suid_drift() -> str:
             if len(parts) == 2:
                 baseline[parts[1].strip()] = parts[0].strip()
     except OSError:
-        return line("suid drift", DIM, "baseline unreadable")
+        return _row("suid drift", DIM, "baseline unreadable")
 
     added   = set(current) - set(baseline)
     removed = set(baseline) - set(current)
@@ -1077,7 +1155,7 @@ def check_suid_drift() -> str:
 
     if not added and not removed and not changed:
         _seclog_note("suid_drift", OK, f"matches baseline ({len(current)})")
-        return line("suid drift", OK, f"matches baseline ({len(current)})")
+        return _row("suid drift", OK, f"matches baseline ({len(current)})")
 
     bits = []
     if added:
@@ -1094,11 +1172,11 @@ def check_suid_drift() -> str:
         "removed": [{"path": p} for p in sorted(removed)][:20],
     }
     _seclog_note("suid_drift", sev, " ".join(bits), detail)
-    return line("suid drift", sev, " ".join(bits))
+    return _row("suid drift", sev, " ".join(bits))
 
 
 # ── 19. Anomalous daemon→shell parent chains ─────────────────
-def check_parent_anomaly() -> str:
+def check_parent_anomaly() -> dict:
     """Daemons spawning interactive-shell-ish children = exploitation.
 
     Legit sshd login chains have an intermediate `sshd: user@pts/N`
@@ -1146,7 +1224,7 @@ def check_parent_anomaly() -> str:
             pid_to_comm[pid_dir.name] = comm
             pid_to_ppid[pid_dir.name] = ppid
     except OSError:
-        return line("parent anomaly", DIM, "/proc unreadable")
+        return _row("parent anomaly", DIM, "/proc unreadable")
 
     hits: list[str] = []
     for pid, comm in pid_to_comm.items():
@@ -1161,34 +1239,32 @@ def check_parent_anomaly() -> str:
 
     if not hits:
         _seclog_note("parent_anomaly", OK, "none")
-        return line("parent anomaly", OK, "none")
+        return _row("parent anomaly", OK, "none")
 
     n = len(hits)
     _seclog_note("parent_anomaly", BAD, f"{n} daemon→shell pair(s)",
                  {"pairs": hits[:8]})
     DETAIL_CAP = 42
     if n == 1:
-        return line("parent anomaly", BAD, hits[0][:DETAIL_CAP])
+        return _row("parent anomaly", BAD, hits[0][:DETAIL_CAP])
 
     # Multi-hit: header + indented continuation rows, mirroring the
     # check_suspicious_paths pattern.  Every hit here is severity BAD,
     # so the rows all get BAD colouring uniformly.
-    out: list[str] = [
-        line("parent anomaly", BAD, f"{n} pairs:")
-    ]
     MAX_ROWS = 5
-    indent = " " * 20
+    cont: list[str] = []
     # Continuation rows DIM — the red header carries the alarm (see the
-    # matching treatment in check_suspicious_paths).
+    # matching treatment in check_suspicious_paths).  render_conky()
+    # wraps each in the 20-col DIM indent.
     for h in hits[:MAX_ROWS]:
-        out.append(f"{indent}{DIM}{h[:DETAIL_CAP]}{RESET}")
+        cont.append(h[:DETAIL_CAP])
     if n > MAX_ROWS:
-        out.append(f"{indent}{DIM}…and {n - MAX_ROWS} more{RESET}")
-    return "\n".join(out)
+        cont.append(f"…and {n - MAX_ROWS} more")
+    return _row("parent anomaly", BAD, f"{n} pairs:", cont=cont)
 
 
 # ── 20. Kernel-module drift ──────────────────────────────────
-def check_module_drift() -> str:
+def check_module_drift(state_dir: str | None = None) -> dict:
     """SHA-256 of `lsmod` output vs a persisted baseline.
 
     First run captures the baseline.  Subsequent runs alert on any
@@ -1203,12 +1279,12 @@ def check_module_drift() -> str:
     legitimate change (e.g., after `nvidia-driver` reinstall), delete
     the file; the next run rebuilds it silently.
     """
-    base = Path.home() / ".config" / "conky" / "baseline-modules.txt"
+    base = _state_dir_path(state_dir) / "baseline-modules.txt"
     base.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
 
     out = _run(["lsmod"])
     if not out:
-        return line("module drift", DIM, "lsmod failed")
+        return _row("module drift", DIM, "lsmod failed")
     # Drop the "Module Size Used by" header so a kernel-version bump
     # that changes column widths doesn't false-positive.  Keep only
     # the module names + the "Used by" count, NOT the size (which can
@@ -1225,13 +1301,13 @@ def check_module_drift() -> str:
         try:
             base.write_text(current_text)
         except OSError:
-            return line("module drift", DIM, "baseline write fail")
-        return line("module drift", DIM, f"baseline set ({len(current)})")
+            return _row("module drift", DIM, "baseline write fail")
+        return _row("module drift", DIM, f"baseline set ({len(current)})")
 
     try:
         baseline = base.read_text().splitlines()
     except OSError:
-        return line("module drift", DIM, "baseline unreadable")
+        return _row("module drift", DIM, "baseline unreadable")
 
     base_names    = {ln.split()[0] for ln in baseline if ln.strip()}
     current_names = {ln.split()[0] for ln in current  if ln.strip()}
@@ -1239,7 +1315,7 @@ def check_module_drift() -> str:
     removed = base_names - current_names
     if not added and not removed:
         _seclog_note("module_drift", OK, f"matches baseline ({len(current_names)})")
-        return line("module drift", OK, f"matches baseline ({len(current_names)})")
+        return _row("module drift", OK, f"matches baseline ({len(current_names)})")
     bits = []
     if added:
         bits.append(f"+{len(added)} {sorted(added)[0][:10]}")
@@ -1248,11 +1324,11 @@ def check_module_drift() -> str:
     sev = BAD if added else WARN     # adds are scarier than removes
     detail = {"added": sorted(added), "removed": sorted(removed)}
     _seclog_note("module_drift", sev, " ".join(bits), detail)
-    return line("module drift", sev, " ".join(bits))
+    return _row("module drift", sev, " ".join(bits))
 
 
 # ── 21. Supply-chain pin freshness ──────────────────────────
-def check_pins() -> str:
+def check_pins() -> dict:
     """Phase 0 supply-chain row.
 
     Shells out to scripts/verify-pins.sh and classifies by exit code:
@@ -1270,27 +1346,41 @@ def check_pins() -> str:
     panel works whether health.py is invoked from ~/.config/conky/
     (the deployed location) OR straight out of the dotfiles repo.
     """
-    # Candidate paths, in order.  We resolve relative to:
-    #   1. an explicit ~/Share/dotfiles checkout (this user's layout)
-    #   2. a sibling-of-this-script layout (deployed conky dir + repo)
-    #   3. PATH (last-ditch — verify-pins.sh isn't usually on PATH but
-    #      a future install step might add it).
-    home = Path.home()
+    # Candidate paths, in order:
+    #   1. DOTFILES_REPO env — the poller's user unit carries it
+    #      (deploy_templated_file substitutes @DOTFILES_REPO@ from the
+    #      installer's $SCRIPT_DIR).  Wins whenever set.
+    #   2. ~/.local/state/dotfiles/dotfiles-repo — a one-line pointer
+    #      the installer writes at deploy time.  This is what saves
+    #      conky/i3 mode: conky's execpi children inherit no such env
+    #      var, and no static guess can know the checkout path.
+    #   3. sibling-of-this-script — correct when run from the repo
+    #      tree itself (config/conky/health.py → repo root); a wrong
+    #      (nonexistent) guess when run from the deployed ~/.config/
+    #      conky location, where candidate 2 must have hit instead.
+    #   4. /opt/dotfiles — generic-OS installs bake the repo snapshot
+    #      there; without it every ISO install shows "missing" forever.
+    env_repo = os.environ.get("DOTFILES_REPO")
+    pointer = Path.home() / ".local" / "state" / "dotfiles" / "dotfiles-repo"
+    pointer_repo = None
+    if pointer.is_file():
+        try:
+            pointer_repo = (pointer.read_text().splitlines() or [""])[0].strip() or None
+        except OSError:
+            pointer_repo = None
     candidates = [
-        home / "Share" / "dotfiles" / "scripts" / "verify-pins.sh",
+        (Path(env_repo) / "scripts" / "verify-pins.sh") if env_repo else None,
+        (Path(pointer_repo) / "scripts" / "verify-pins.sh") if pointer_repo else None,
         Path(__file__).resolve().parent.parent.parent / "scripts" / "verify-pins.sh",
-        # Generic-OS installs bake the repo snapshot at /opt/dotfiles —
-        # without this entry every ISO install shows "verify-pins.sh
-        # missing" in the panel forever.
         Path("/opt/dotfiles/scripts/verify-pins.sh"),
     ]
     script: Path | None = None
     for c in candidates:
-        if c.is_file() and os.access(c, os.X_OK):
+        if c is not None and c.is_file() and os.access(c, os.X_OK):
             script = c
             break
     if script is None:
-        return line("supply chain", DIM, "verify-pins.sh missing")
+        return _row("supply chain", DIM, "verify-pins.sh missing")
 
     # Run the script and capture rc + stdout.  Short timeout — pin
     # verification is a local sha-256 + age check, not a network
@@ -1302,9 +1392,9 @@ def check_pins() -> str:
             timeout=5, text=True,
         )
     except subprocess.TimeoutExpired:
-        return line("supply chain", DIM, "verify-pins timeout")
+        return _row("supply chain", DIM, "verify-pins timeout")
     except Exception:
-        return line("supply chain", DIM, "verify-pins err")
+        return _row("supply chain", DIM, "verify-pins err")
 
     rc = proc.returncode
     out = proc.stdout or ""
@@ -1322,13 +1412,13 @@ def check_pins() -> str:
         # we can parse it for context; fall back to a generic label.
         _seclog_note("supply_chain", OK, "all pins fresh")
         if n_ok > 0:
-            return line("supply chain", OK, f"{n_ok} fresh")
-        return line("supply chain", OK, "all fresh")
+            return _row("supply chain", OK, f"{n_ok} fresh")
+        return _row("supply chain", OK, "all fresh")
     if rc == 1:
         n = n_stale or "?"
         _seclog_note("supply_chain", WARN, f"{n} pin(s) stale",
                      {"stale": n_stale})
-        return line("supply chain", WARN, f"{n} stale")
+        return _row("supply chain", WARN, f"{n} stale")
     if rc == 2:
         n = n_bad or "?"
         # A pin verification failure (sha/gpg/keyring mismatch) is a
@@ -1336,13 +1426,13 @@ def check_pins() -> str:
         bad_lines = [l for l in out.splitlines() if l.startswith("[bad]")][:10]
         _seclog_note("supply_chain", BAD, f"{n} pin(s) FAILED verification",
                      {"failed": n_bad, "lines": bad_lines})
-        return line("supply chain", BAD, f"{n} failed")
+        return _row("supply chain", BAD, f"{n} failed")
     # rc >= 3 (or anything unrecognised) → tool fault, don't pretend.
-    return line("supply chain", DIM, f"verify-pins rc={rc}")
+    return _row("supply chain", DIM, f"verify-pins rc={rc}")
 
 
 # ── 21b. File-integrity sentinels ───────────────────────────
-def check_fs_integrity() -> str:
+def check_fs_integrity() -> dict:
     """Monitored files that nothing legitimate should ever read or modify;
     any access is a high-signal compromise indicator.  Delegates to
     integrity.py (creates the sentinels on first run, then polls).  Each
@@ -1353,16 +1443,16 @@ def check_fs_integrity() -> str:
     try:
         import integrity
     except Exception:
-        return line("file integrity", DIM, "module missing")
+        return _row("file integrity", DIM, "module missing")
     try:
         integrity.ensure()
         events = integrity.scan()
         n = integrity.count()
     except Exception as e:
-        return line("file integrity", DIM, f"err: {type(e).__name__}")
+        return _row("file integrity", DIM, f"err: {type(e).__name__}")
 
     if not events:
-        return line("file integrity", OK, f"{n} files OK")
+        return _row("file integrity", OK, f"{n} files OK")
 
     # Tripped — log each event (per-file check name for independent dedup).
     for ev in events:
@@ -1376,16 +1466,13 @@ def check_fs_integrity() -> str:
         return f"{ev['kind'].upper()} {b}" + (f" ← {who}" if who else "")
 
     if len(events) == 1:
-        return line("file integrity", BAD, _trip_str(events[0])[:42])
-    out = [line("file integrity", BAD, f"{len(events)} alerts:")]
-    indent = " " * 20
-    for ev in events[:5]:
-        out.append(f"{indent}{DIM}{_trip_str(ev)[:42]}{RESET}")
-    return "\n".join(out)
+        return _row("file integrity", BAD, _trip_str(events[0])[:42])
+    cont = [_trip_str(ev)[:42] for ev in events[:5]]
+    return _row("file integrity", BAD, f"{len(events)} alerts:", cont=cont)
 
 
 # ── 22. Security-log integrity (the tamper watcher) ─────────
-def check_seclog_integrity() -> str:
+def check_seclog_integrity() -> dict:
     """Verify the security event log hasn't been modified by anyone other
     than the legitimate writer.
 
@@ -1401,12 +1488,12 @@ def check_seclog_integrity() -> str:
     events.
     """
     if seclog is None:
-        return line("seclog", DIM, "module missing")
+        return _row("seclog", DIM, "module missing")
     try:
         level, detail = seclog.verify()
     except Exception as e:
-        return line("seclog", DIM, f"err: {type(e).__name__}")
-    return line("seclog", _SEV_COLOR.get(level, DIM), detail)
+        return _row("seclog", DIM, f"err: {type(e).__name__}")
+    return _row("seclog", _SEV_COLOR.get(level, DIM), detail)
 
 
 # ── Driver ──────────────────────────────────────────────────
@@ -1461,15 +1548,72 @@ CHECKS = [
 ]
 
 
-def main() -> int:
+# Checks that touch on-disk per-panel state (drift baselines / mullvad
+# toggle / fwupd cache) and therefore accept a `state_dir`.  The other 19
+# are pure (read /proc, shell out, no persistent state) and are called
+# with no argument.  collect() passes state_dir only to these so the
+# signature change doesn't ripple through the whole list.
+_STATE_CHECKS = {
+    check_port_drift, check_module_drift, check_critical_file_drift,
+    check_suid_drift, check_mullvad, check_fwupd,
+}
+
+
+def collect(state_dir: str | None = None) -> list[dict]:
+    """Run every health check and return structured rows, in CHECKS order.
+
+    Each row: `key` (snake_case check name), `label` (the conky label —
+    a short human word, e.g. "services"), `sev` (contract token
+    ok/warn/bad/dim), `text` (the value conky shows after the label),
+    `detail` (always None — health rows carry a single value, not a
+    second line).  Renderer-internal `_status` (the colour constant) and
+    `_cont` (the DIM continuation lines of the multi-hit checks) are kept
+    for render_conky() and stripped from the JSON by the aggregator.
+
+    A check that throws yields a dim "err: <ExcName>" row, exactly as the
+    pre-split main() did.  Side effects (seclog.note) run INSIDE the
+    checks, so collect() has the same logging behaviour as the old
+    script.  `state_dir` redirects the persistent-state files (see
+    _state_dir_path/_fwupd_cache); None keeps today's i3 locations.
+    """
+    rows: list[dict] = []
     for fn in CHECKS:
+        key = fn.__name__.replace("check_", "")
         try:
-            print(fn())
+            d = fn(state_dir) if fn in _STATE_CHECKS else fn()
         except Exception as e:
-            # Never break the panel because one check threw.  Print a
-            # dim line so the user sees the failure in-place.
-            print(line(fn.__name__.replace("check_", "")[:18],
-                       DIM, f"err: {type(e).__name__}"))
+            d = _row(key[:18], DIM, f"err: {type(e).__name__}")
+        rows.append({
+            "key": key,
+            "label": d["label"],
+            "sev": _SEV_TOKEN.get(d["_status"], "dim"),
+            "text": d["text"],
+            "detail": None,
+            "_status": d["_status"],
+            "_cont": d["_cont"],
+        })
+    return rows
+
+
+def render_conky(rows: list[dict]) -> str:
+    """Rebuild the exact conky markup the original main() printed: one
+    line() per row, followed by its DIM continuation lines.  Flattening
+    every row's lines and joining with a single newline (then main()
+    printing the result) reproduces the old per-check print() loop
+    byte-for-byte — a multi-line check's internal newlines and the
+    inter-check newlines are both single "\n"."""
+    out: list[str] = []
+    for r in rows:
+        out.append(line(r["label"], r["_status"], r["text"]))
+        if r["_cont"]:
+            indent = " " * 20
+            for c in r["_cont"]:
+                out.append(f"{indent}{DIM}{c}{RESET}")
+    return "\n".join(out)
+
+
+def main() -> int:
+    print(render_conky(collect()))
     return 0
 
 
