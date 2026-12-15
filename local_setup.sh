@@ -47,9 +47,11 @@
 #   • GPU vendor    : nvidia | amd | intel | none
 # and installs the matching driver/agent stack:
 #   • nvidia   → kernel module classified by PCI device ID:
-#                 ≥ 0x1E00 (Turing+/RTX 20+) → nvidia-open-kernel-dkms;
-#                 older silicon → proprietary `nvidia-driver`.  Falls
-#                 back to proprietary if the open package isn't in apt.
+#                 ≥ 0x1E00 (Turing+/RTX 20+) → `nvidia-open` from
+#                 NVIDIA's signed Debian 13 repository (latest 620.x+
+#                 with Wayland explicit sync; falls back to Debian's
+#                 `nvidia-open-kernel-dkms` with `--debian-nvidia`);
+#                 older silicon → proprietary `nvidia-driver`.
 #                 Always also: nvidia-driver-libs(:i386), libvulkan1
 #                 (+:i386), mesa-vulkan-drivers (+:i386),
 #                 libgl1-mesa-dri:i386, vulkan-tools, mesa-utils,
@@ -58,7 +60,8 @@
 #                 automatically.  GRUB gets nvidia-drm.modeset=1
 #                 (with timestamped backup + update-grub +
 #                 update-initramfs).  Optional: `--cuda`
-#                 (nvidia-cuda-toolkit) and `--steam` (steam-installer).
+#                 (`cuda-toolkit` / `nvidia-cuda-toolkit`) and
+#                 `--steam` (`steam-installer`).
 #   • amd      → firmware-amd-graphics, libdrm-amdgpu1, mesa-va-drivers,
 #                xserver-xorg-video-amdgpu, firmware-misc-nonfree,
 #                amd64-microcode
@@ -241,6 +244,10 @@
 #                                     a system where you've already
 #                                     done it manually, or where wifi
 #                                     creds live somewhere else).
+#   --debian-nvidia                   Opt out of NVIDIA's official signed
+#                                     Debian 13 repository (latest open
+#                                     drivers with Wayland explicit sync)
+#                                     and stay on Debian's frozen 550 stack.
 #
 # Environment variables:
 #   DOTFILES_NO_LOCAL=1                Disable the ~/.config/dotfiles-local/
@@ -846,6 +853,18 @@ DESKTOP_PLASMA_PACKAGES=(
 #
 # In addition, on physical NVIDIA boxes we install a gaming + workstation
 # userland (NVIDIA_PACKAGES_GAMING) — see comments on that array.
+# Latest official NVIDIA Debian 13 repository (Turing+ open kernel module,
+# 590+/620+ with Wayland Explicit Sync & native Linux 6.12+ DKMS support):
+# `nvidia-open` pulls `nvidia-kernel-open-dkms`, `nvidia-driver` (which
+# Provides/Conflicts `nvidia-suspend-common`), `nvidia-driver-cuda` (which
+# Provides/Conflicts `nvidia-smi` and pulls `nvidia-persistenced`), and
+# `nvidia-settings`.  Passing standalone `nvidia-smi` or `nvidia-suspend-common`
+# alongside `nvidia-open` conflicts in APT 3.0, so keep this list minimal.
+NVIDIA_PACKAGES_UPSTREAM_OPEN=(
+  nvidia-open libnvidia-egl-wayland1
+)
+# Fallback Debian 13 stock 550 open-kernel stack (`--debian-nvidia`,
+# non-trixie releases, or offline installs without the NVIDIA repo index).
 NVIDIA_PACKAGES_OPEN=(
   nvidia-open-kernel-dkms nvidia-driver-libs nvidia-settings
   nvidia-smi nvidia-suspend-common libnvidia-egl-wayland1
@@ -891,6 +910,7 @@ NVIDIA_PACKAGES_GAMING=(
   nvidia-vaapi-driver
   firmware-misc-nonfree
 )
+NVIDIA_PACKAGES_UPSTREAM_CUDA=(cuda-toolkit)
 NVIDIA_PACKAGES_CUDA=(nvidia-cuda-toolkit)
 # steam-installer pulls in 32-bit deps automatically.  gamemode is the
 # Feral Interactive daemon that auto-tunes CPU governor + I/O priority
@@ -1062,6 +1082,152 @@ enable_nonfree() {
   reconcile_apt_sources ensure-nonfree
 }
 
+# Official NVIDIA Debian 13 (Trixie) repository signing-key fingerprint pin.
+# Extracted from:
+#   https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb
+# Tracked ASCII-armored keyring lives at:
+#   config/system/etc/apt/keyrings/nvidia-cuda-keyring.asc
+# Override at runtime if NVIDIA rotates the Debian 13 signing key:
+#   NVIDIA_CUDA_KEY_FINGERPRINT=<new-fp> ./local_setup.sh install --plasma --nvidia
+NVIDIA_CUDA_KEY_FINGERPRINT="${NVIDIA_CUDA_KEY_FINGERPRINT:-02182E60104FCDC26EAE1B8597A5D4CB8793F200}"
+DOTFILES_NVIDIA_SOURCE="${DOTFILES_NVIDIA_SOURCE:-official}"
+
+ensure_nvidia_official_repo() {
+  # Configure NVIDIA's official signed Debian 13 repository on physical
+  # Turing+ (RTX 20/30/40/50) amd64 hosts so `nvidia-open` delivers the
+  # latest official Wayland Explicit Sync (555+/620+) drivers instead of
+  # Debian 13's frozen 550.163.01 stack.
+  #
+  # Pre-Turing GPUs (Maxwell/Pascal/Volta) stay on Debian's 550 proprietary
+  # stack because NVIDIA 590+/620+ dropped closed-kernel support for them.
+  [[ "$VIRT_TYPE" == "physical" && "$GPU_VENDOR" == "nvidia" && "$NO_DRIVERS" != 1 ]] || return 0
+
+  local src_file=/etc/apt/sources.list.d/nvidia-cuda.sources
+  local pin_file=/etc/apt/preferences.d/50-dotfiles-nvidia-cuda
+
+  if [[ "${DOTFILES_NVIDIA_SOURCE:-official}" == "debian" ]]; then
+    sudo rm -f "$src_file" "$pin_file" 2>/dev/null || true
+    log "DOTFILES_NVIDIA_SOURCE=debian (--debian-nvidia) — using Debian archive NVIDIA packages"
+    return 0
+  fi
+
+  local gen arch codename
+  gen="$(classify_nvidia_gen)"
+  if [[ "$gen" != "open" ]]; then
+    log "Pre-Turing NVIDIA GPU (${gen}) — keeping Debian archive proprietary driver"
+    return 0
+  fi
+  arch="$(dpkg --print-architecture 2>/dev/null || true)"
+  codename="${VERSION_CODENAME:-}"
+  [[ -z "$codename" ]] && codename="$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-}")"
+  if [[ "$arch" != "amd64" || "$codename" != "trixie" ]]; then
+    log "NVIDIA official debian13/x86_64 repo skipped (arch=${arch:-?}, suite=${codename:-?})"
+    return 0
+  fi
+
+  # Verify the tracked NVIDIA keyring inside a root-only 0700 /run directory
+  # (exact 1 primary key matching $NVIDIA_CUDA_KEY_FINGERPRINT) before installing.
+  local keyring_src="${DOTFILES_DIR}/system/etc/apt/keyrings/nvidia-cuda-keyring.asc"
+  if [[ ! -f "$keyring_src" ]]; then
+    warn "tracked NVIDIA keyring missing at ${keyring_src} — falling back to Debian archive"
+    return 1
+  fi
+  if ! sudo bash -c '
+set -euo pipefail
+src="$1"; want="$2"
+d="$(mktemp -d /run/dotfiles-keyring.XXXXXX)"
+trap "rm -rf \"\$d\"" EXIT
+chmod 0700 "$d"
+cp -- "$src" "$d/keyring.asc"
+fps="$(gpg --show-keys --with-colons "$d/keyring.asc" 2>/dev/null | awk -F: "/^pub:/ {p=1; next} /^sub:/ {p=0} /^fpr:/ && p {print \$10; p=0}")"
+nkeys="$(printf "%s\n" "$fps" | grep -c .)"
+[[ "$nkeys" -eq 1 && "$fps" == "$want" ]]
+install -D -m 0644 -o root -g root "$d/keyring.asc" /etc/apt/keyrings/nvidia-cuda-keyring.asc
+' _ "$keyring_src" "$NVIDIA_CUDA_KEY_FINGERPRINT"; then
+    err "NVIDIA keyring fingerprint check failed (expected ${NVIDIA_CUDA_KEY_FINGERPRINT}) — refusing to add repo"
+    return 1
+  fi
+
+  # Detect whether NVIDIA's official Debian 13 repo is ALREADY configured as an
+  # enabled, valid-keyring deb source in another apt file (e.g.
+  # cuda-debian13-x86_64.list from cuda-keyring) so we never create duplicates
+  # and are never fooled by a disabled (`Enabled: no`) stanza or debian12 list.
+  local existing_other=0
+  if /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc - "${SCRIPTS_DIR}/lib/apt-sources-reconcile.py" "$src_file" <<'PYEOF'
+import importlib.util, sys
+from pathlib import Path
+
+reconciler_path, skip_file = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
+spec = importlib.util.spec_from_file_location("asr", str(reconciler_path))
+asr = importlib.util.module_from_spec(spec)
+sys.modules["asr"] = asr
+spec.loader.exec_module(asr)
+
+want_norm = "developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64"
+candidates = [Path("/etc/apt/sources.list")]
+parts_dir = Path("/etc/apt/sources.list.d")
+if parts_dir.is_dir():
+    candidates.extend(sorted(parts_dir.iterdir()))
+
+for fp in candidates:
+    if not fp.is_file() or fp.name.startswith("."):
+        continue
+    try:
+        if fp.resolve() == skip_file:
+            continue
+    except OSError:
+        continue
+    if fp.suffix == ".sources":
+        entries = asr._parse_sources_file(fp)
+    elif fp.suffix == ".list" or fp.name == "sources.list":
+        entries = asr._parse_list_file(fp)
+    else:
+        continue
+    for e in entries:
+        if e.pkg_type == "deb" and e.keyring_ok and e.norm_uri == want_norm:
+            raise SystemExit(0)
+raise SystemExit(1)
+PYEOF
+  then
+    existing_other=1
+  fi
+
+  if (( existing_other )); then
+    sudo rm -f "$src_file" 2>/dev/null || true
+    ok "NVIDIA official apt repository already configured (preserving existing source)"
+  else
+    cat <<'EOF' | sudo install -D -m 0644 -o root -g root /dev/stdin "$src_file"
+# Managed by local_setup.sh (ensure_nvidia_official_repo).
+# Official NVIDIA Debian 13 repository (latest Wayland explicit-sync open drivers).
+Types: deb
+URIs: https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/
+Suites: /
+Signed-By: /etc/apt/keyrings/nvidia-cuda-keyring.asc
+EOF
+    ok "configured NVIDIA official Debian 13 apt repository (${src_file})"
+    reconcile_apt_sources dedupe-only || true
+  fi
+
+  # Pin NVIDIA's official repository at 995 so it overrides Debian's frozen
+  # 550 stack even on hosts with APT::Default-Release "trixie" (990) alongside
+  # backports/testing, while keeping `dkms` on Debian's security-maintained
+  # archive (100) and deferring to explicit `nvidia-driver-pinning-*` (1000).
+  cat <<'EOF' | sudo install -D -m 0644 -o root -g root /dev/stdin "$pin_file"
+# Managed by local_setup.sh (ensure_nvidia_official_repo).
+# Keep DKMS tooling on Debian's security-maintained archive while preferring
+# NVIDIA's signed Debian 13 driver packages even when APT::Default-Release (990)
+# is active, without overriding explicit nvidia-driver-pinning-* pins (1000).
+Package: dkms dh-dkms dkms-*
+Pin: origin developer.download.nvidia.com
+Pin-Priority: 100
+
+Package: *
+Pin: origin developer.download.nvidia.com
+Pin-Priority: 995
+EOF
+  ok "configured ${pin_file} (NVIDIA repo priority 995; dkms kept on Debian archive)"
+}
+
 driver_packages_for() {
   # Echo the package list for the detected GPU + virt + CPU combo.
   local pkgs=()
@@ -1084,18 +1250,32 @@ driver_packages_for() {
         pkgs+=("$run_hdr")
       fi
 
+      # Guard against clobbering a standalone NVIDIA `.run` installer that
+      # operates outside dpkg/apt (would trigger nvidia-installer-cleanup).
+      if [[ -x /usr/bin/nvidia-uninstall ]] \
+         && ! dpkg -l 'nvidia-open' 'nvidia-driver' 'nvidia-kernel-open-dkms' 'nvidia-open-kernel-dkms' 2>/dev/null | grep -q '^ii'; then
+        warn "Standalone NVIDIA .run installation detected (/usr/bin/nvidia-uninstall) — skipping apt NVIDIA driver packages"
+        break
+      fi
+
       local gen; gen="$(classify_nvidia_gen)"
-      # On Turing+ we want the open-kernel module, but the package name
-      # has churned across Debian releases.  If the apt index doesn't
-      # know `nvidia-open-kernel-dkms` (e.g. older release, alternate
-      # package naming, non-free not yet refreshed), silently fall back
-      # to the proprietary stack rather than crash the install.
-      if [[ "$gen" == "open" ]] \
-         && apt-cache show nvidia-open-kernel-dkms >/dev/null 2>&1; then
+      # On Turing+ we prefer NVIDIA's official Debian 13 `nvidia-open` stack
+      # (590+/620+ with Wayland Explicit Sync and native Linux 6.12+ DKMS)
+      # whenever available in the apt index, falling back to Debian's stock
+      # `nvidia-open-kernel-dkms` (550.x) when `--debian-nvidia` is set or
+      # the official repo isn't indexed, and finally to proprietary `nvidia-driver`.
+      local nv_open_cand="" using_upstream_nvidia=0
+      nv_open_cand="$(apt-cache policy nvidia-open 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+      if [[ "$gen" == "open" && "${DOTFILES_NVIDIA_SOURCE:-official}" != "debian" \
+            && -n "$nv_open_cand" && "$nv_open_cand" != "(none)" ]]; then
+        pkgs+=("${NVIDIA_PACKAGES_UPSTREAM_OPEN[@]}")
+        using_upstream_nvidia=1
+      elif [[ "$gen" == "open" ]] \
+           && apt-cache show nvidia-open-kernel-dkms >/dev/null 2>&1; then
         pkgs+=("${NVIDIA_PACKAGES_OPEN[@]}")
       else
         if [[ "$gen" == "open" ]]; then
-          warn "nvidia-open-kernel-dkms not in apt index — falling back to proprietary"
+          warn "neither nvidia-open nor nvidia-open-kernel-dkms in apt index — falling back to proprietary"
         fi
         pkgs+=("${NVIDIA_PACKAGES_PROP[@]}")
       fi
@@ -1107,9 +1287,14 @@ driver_packages_for() {
          && dpkg --print-foreign-architectures 2>/dev/null \
               | grep -qx 'i386'; then
         pkgs+=("${NVIDIA_PACKAGES_GAMING[@]}")
-        if [[ "${WANT_CUDA:-0}" == "1" ]] \
-           && apt-cache show nvidia-cuda-toolkit >/dev/null 2>&1; then
-          pkgs+=("${NVIDIA_PACKAGES_CUDA[@]}")
+        if [[ "${WANT_CUDA:-0}" == "1" ]]; then
+          local cuda_cand=""
+          cuda_cand="$(apt-cache policy cuda-toolkit 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+          if (( using_upstream_nvidia )) && [[ -n "$cuda_cand" && "$cuda_cand" != "(none)" ]]; then
+            pkgs+=("${NVIDIA_PACKAGES_UPSTREAM_CUDA[@]}")
+          elif apt-cache show nvidia-cuda-toolkit >/dev/null 2>&1; then
+            pkgs+=("${NVIDIA_PACKAGES_CUDA[@]}")
+          fi
         fi
         if [[ "${WANT_STEAM:-0}" == "1" ]] \
            && apt-cache show steam-installer >/dev/null 2>&1; then
@@ -1581,11 +1766,15 @@ add_nvidia_early_kms() {
     return 0
   fi
   # Debian 13's initramfs-tools delegates module copying to dracut-install -o -m,
-  # which matches real `.ko` filenames.  Match the active module flavor in
-  # /etc/modprobe.d/nvidia.conf when present so we never probe both conflicting
-  # flavors (`nvidia-current` + `nvidia-current-open`) during early KMS.
-  local want=()
-  if [[ -r /etc/modprobe.d/nvidia.conf ]] \
+  # which matches real `.ko` filenames.  Prefer NVIDIA's official upstream
+  # `nvidia-kernel-open-dkms` (`nvidia`, `nvidia_modeset`, `nvidia_uvm`,
+  # `nvidia_drm`) when installed — pruning stale `nvidia-current*` lines left
+  # over from Debian's 550 stack — otherwise match /etc/modprobe.d/nvidia.conf.
+  local want=() prune_re=""
+  if dpkg -s nvidia-kernel-open-dkms 2>/dev/null | grep -q '^Status: install ok installed'; then
+    want=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)
+    prune_re='^[[:space:]]*nvidia-current(-open)?(-modeset|-uvm|-drm)?([[:space:]]|$)'
+  elif [[ -r /etc/modprobe.d/nvidia.conf ]] \
      && grep -q 'nvidia-current-open' /etc/modprobe.d/nvidia.conf 2>/dev/null; then
     want=(nvidia-current-open nvidia-current-open-modeset nvidia-current-open-uvm nvidia-current-open-drm)
   elif [[ -r /etc/modprobe.d/nvidia.conf ]] \
@@ -1598,28 +1787,38 @@ add_nvidia_early_kms() {
       nvidia nvidia_modeset nvidia_uvm nvidia_drm
     )
   fi
+  local need_prune=0
+  if [[ -n "$prune_re" ]] && sudo grep -qE "$prune_re" "$mods" 2>/dev/null; then
+    need_prune=1
+  fi
   local missing=() m
   for m in "${want[@]}"; do
     if ! sudo grep -qE "^[[:space:]]*${m}([[:space:]]|$)" "$mods"; then
       missing+=("$m")
     fi
   done
-  if [[ ${#missing[@]} -eq 0 ]]; then
+  if [[ ${#missing[@]} -eq 0 && "$need_prune" -eq 0 ]]; then
     ok "nvidia early-KMS modules already in $mods"
     return 0
   fi
   local ts; ts="$(date +%Y%m%d-%H%M%S)"
   sudo install -m 0644 "$mods" "${mods}.bak.${ts}"
-  log "Adding ${missing[*]} to $mods (backup: ${mods}.bak.${ts})"
-  # Single trailing block so it's easy to identify and remove.  Each
-  # module on its own line is the documented format.
-  {
-    printf '\n# cyberpunk dotfiles — nvidia Wayland early KMS\n'
-    printf '%s\n' "${missing[@]}"
-  } | sudo tee -a "$mods" >/dev/null
+  if (( need_prune )); then
+    log "Pruning stale Debian 550 nvidia-current* entries from $mods (backup: ${mods}.bak.${ts})"
+    sudo sed -i -E "/${prune_re}/d" "$mods"
+  fi
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    log "Adding ${missing[*]} to $mods (backup: ${mods}.bak.${ts})"
+    # Single trailing block so it's easy to identify and remove.  Each
+    # module on its own line is the documented format.
+    {
+      printf '\n# cyberpunk dotfiles — nvidia Wayland early KMS\n'
+      printf '%s\n' "${missing[@]}"
+    } | sudo tee -a "$mods" >/dev/null
+  fi
   sudo update-initramfs -u >"${LOG_DIR}/update-initramfs-kms.log" 2>&1 \
     || warn "update-initramfs failed — see ${LOG_DIR}/update-initramfs-kms.log"
-  ok "nvidia early-KMS modules added; reboot required"
+  ok "nvidia early-KMS modules updated; reboot required"
 }
 
 add_nvidia_pm_options() {
@@ -1849,6 +2048,11 @@ install_phase() {
     # only — Intel/AMD don't need 32-bit driver libs unless the user
     # also wants Steam, which isn't on by default.
     enable_i386_arch
+    # Configure NVIDIA's official signed Debian 13 repository BEFORE
+    # apt_update so Turing+ GPUs install the latest Wayland explicit-sync
+    # `nvidia-open` (620.x+) driver instead of Debian 13's frozen 550 stack.
+    ensure_nvidia_official_repo \
+      || warn "could not configure official NVIDIA repo — falling back to Debian archive"
   fi
   apt_update
   if [[ "$DESKTOP" == "headless" ]]; then
@@ -7836,9 +8040,10 @@ This stage will:
       - Enable i386 multiarch (Steam, Proton, 32-bit games)
       - Install 32-bit GL/Vulkan + native Vulkan + nvidia-vaapi-driver
         (browser/mpv hardware video decode) + mesa-utils (glxinfo)
-      - Pick nvidia-open-kernel-dkms for Turing+, proprietary otherwise
+      - Pick latest official nvidia-open (Debian 13 repo) for Turing+,
+        falling back to Debian nvidia-open-kernel-dkms / proprietary
       - Append nvidia-drm.modeset=1 to the GRUB cmdline (reboot required)
-      - --cuda also installs nvidia-cuda-toolkit (~3 GB, opt-in)
+      - --cuda also installs cuda-toolkit / nvidia-cuda-toolkit (opt-in)
       - --steam also installs steam-installer (Debian's Steam bootstrap)
     For NVIDIA on physical hardware + --desktop=plasma, also:
       - Append nvidia-drm.fbdev=1 to the GRUB cmdline
@@ -8160,6 +8365,7 @@ while [[ $# -gt 0 ]]; do
     --no-gpu)   FORCE_GPU="none" ;;
     --profile=*) PROFILE="${1#--profile=}" ;;
     --no-drivers) NO_DRIVERS=1 ;;
+    --debian-nvidia) DOTFILES_NVIDIA_SOURCE="debian" ;;
     --cuda)       WANT_CUDA=1 ;;
     --steam)      WANT_STEAM=1 ;;
     --no-nix)     WANT_NIX=0 ;;

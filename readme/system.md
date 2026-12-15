@@ -658,11 +658,13 @@ with `local_setup.sh deploy` and reboot.)
 For a desktop with a discrete NVIDIA card, `local_setup.sh install` (when
 GPU is detected as `nvidia` and virt is `physical`) installs:
 
-- **Kernel module** — `nvidia-open-kernel-dkms` for Turing+ (RTX 20-series
-  / GTX 16-series and newer), or the legacy proprietary `nvidia-driver`
-  kernel module for Maxwell / Pascal / Volta. Selected automatically by
-  PCI device ID; fall-through to proprietary if the open package is
-  missing in apt's index.
+- **Kernel module** — `nvidia-open` from NVIDIA's signed Debian 13
+  repository (latest 620.x+ with native Wayland Explicit Sync and Linux
+  6.12+ DKMS support, pinned GPG fingerprint verified before install) for
+  Turing+ (RTX 20-series / GTX 16-series and newer), falling back to
+  Debian's `nvidia-open-kernel-dkms` with `--debian-nvidia`, or legacy
+  proprietary `nvidia-driver` for Maxwell / Pascal / Volta. Selected
+  automatically by PCI device ID.
 - **Native userland** — `nvidia-driver-libs`, `nvidia-settings`,
   `firmware-misc-nonfree`, the Vulkan loader (`libvulkan1`), Vulkan
   software-fallback drivers (`mesa-vulkan-drivers`), and diagnostics
@@ -741,7 +743,8 @@ rendering at the GLX layer.
   ```bash
   ./local_setup.sh install --cuda
   ```
-  Pulls `nvidia-cuda-toolkit` from non-free.
+  Pulls `cuda-toolkit` from NVIDIA's official Debian 13 repository (or
+  `nvidia-cuda-toolkit` when using `--debian-nvidia` / Debian's 550 stack).
 
 - **Steam (Debian package)**: a thin bootstrap that downloads the real
   Steam from Valve on first launch. Pulls in 32-bit deps automatically:

@@ -261,12 +261,13 @@ Rule of thumb: conky only launches on boot on the X11 / no-GPU / i3
 profile; plasma profiles deploy the securitypanel widget and retire
 conky's desktop integration.
 
-Optional NVIDIA add-ons (physical only):
+Optional NVIDIA flags (physical only):
 
 ```bash
-./local_setup.sh setup --cuda             # adds nvidia-cuda-toolkit (~3 GB)
+./local_setup.sh setup --cuda             # adds cuda-toolkit (or nvidia-cuda-toolkit on --debian-nvidia)
 ./local_setup.sh setup --steam            # adds steam-installer (Debian's Steam bootstrap)
 ./local_setup.sh setup --cuda --steam     # both
+./local_setup.sh setup --debian-nvidia    # opt out of NVIDIA's official Debian 13 repo (use stock 550)
 ```
 
 After all four stages finish, `setup` runs an automatic `auto_wifi_takeover`

@@ -666,6 +666,32 @@ def gate_privilege_boundaries() -> None:
         if 'glob.glob("/etc/apt/sources.list.d/*.sources")' in vm_t4 or 'glob.glob("/etc/apt/sources.list.d/*.list")' in vm_t4:
             findings.append("vm_automation.py enable_nonfree_repos must not mutate wildcard /etc/apt/sources.list.d/* files")
 
+    # 2ae. Official NVIDIA Debian 13 keyring pin & upstream nvidia-open wiring
+    nv_kr = repo / "config/system/etc/apt/keyrings/nvidia-cuda-keyring.asc"
+    want_nv_fp = "02182E60104FCDC26EAE1B8597A5D4CB8793F200"
+    if not nv_kr.is_file():
+        findings.append("config/system/etc/apt/keyrings/nvidia-cuda-keyring.asc missing")
+    else:
+        r_nv = subprocess.run(
+            ["gpg", "--show-keys", "--with-colons", str(nv_kr)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        nv_fps = []
+        in_pub = False
+        for ln in r_nv.stdout.splitlines():
+            if ln.startswith("pub:"):
+                in_pub = True
+            elif ln.startswith("sub:"):
+                in_pub = False
+            elif ln.startswith("fpr:") and in_pub:
+                nv_fps.append(ln.split(":")[9])
+                in_pub = False
+        if nv_fps != [want_nv_fp]:
+            findings.append(f"nvidia-cuda-keyring.asc fingerprint mismatch: got {nv_fps}, expected [{want_nv_fp}]")
+    for tok in ("NVIDIA_CUDA_KEY_FINGERPRINT", "ensure_nvidia_official_repo", "NVIDIA_PACKAGES_UPSTREAM_OPEN"):
+        if tok not in ls_txt:
+            findings.append(f"local_setup.sh missing official NVIDIA repo symbol: {tok}")
+
     record("2. Privilege-Boundary Static Invariants", len(findings) == 0,
            "all 6 boundary invariants verified" if not findings else f"{len(findings)} violation(s)",
            findings[:25])
