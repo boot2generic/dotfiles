@@ -5,47 +5,22 @@
 # extraction + signature-verification logic against manifest pins.
 # Sourced (not executed).
 #
-# Sourcing contract:
-#   No callbacks required.  All output goes to stdout (the extracted
-#   fingerprint, uppercase hex, one per line) on success; stderr is
-#   silenced inside the helpers so callers can compare clean strings.
-#
 # Functions:
-#   fingerprint_of      — primary-key fpr from a binary or armored keyring.
-#   gpg_verify_pinned   — detached-sig fpr assertion against a 40-hex pin.
-#
-# Usage:
-#     source "${SCRIPT_DIR}/lib/gpg-helpers.sh"
-#     got_fpr="$(fingerprint_of /path/to/keyring.gpg)"
-#     [[ "${got_fpr^^}" == "${want_fpr^^}" ]] || { echo "mismatch"; exit 1; }
-#
-#     status="$(gpg_verify_pinned sig.sig data.bin "$FPR_40HEX")" || { echo "bad: $status"; exit 1; }
+#   fingerprint_of      — primary-key fpr from a single-key binary/armored keyring.
+#   gpg_verify_pinned   — detached-sig verification against a 40-hex pin.
 
 if [[ -n "${_DOTFILES_GPG_HELPERS_SH:-}" ]]; then
     return 0
 fi
 _DOTFILES_GPG_HELPERS_SH=1
 
-# Extract a single fingerprint from a keyring file via gpg --with-colons.
-# Two file shapes are supported:
-#   • binary keyring   (.gpg / .kbx) — fed via --keyring directly.
-#   • ASCII-armored    (.asc / armored .gpg) — must be dearmored first;
-#                      gpg --keyring rejects armored input silently.
-# We detect armor by the first line ("-----BEGIN PGP …") and route
-# accordingly.  The first fpr: line is the primary key (any subkeys
-# follow); for vendor repo keys we pin against the primary.
-#
-# Returns 0 on success (stdout: hex fingerprint, no newline-stripping
-# guarantees beyond what awk prints); non-zero on read/dearmor failure.
+# Extract the single primary-key fingerprint from a keyring file via
+# gpg --with-colons.  Enforces pub: count == 1 so an extra rogue key
+# appended to a keyring file is rejected instead of silently ignored.
 fingerprint_of() {
     local kf="$1"
     local tmp=""
     local first
-    # Binary keyrings (.gpg / .kbx) contain NUL bytes that bash's $()
-    # substitution strips with a warning; route through `tr -d '\0'`
-    # before assignment so the armor check below stays clean.  We only
-    # need the first 8 bytes to detect the "-----BEGIN PGP" armor
-    # header anyway.
     first=$(head -c 64 "$kf" 2>/dev/null | tr -d '\0' || true)
     if [[ "$first" == "-----BEGIN PGP"* ]]; then
         tmp=$(mktemp -t fp.XXXXXX)
@@ -54,65 +29,78 @@ fingerprint_of() {
         fi
         kf="$tmp"
     fi
-    gpg --batch --no-default-keyring --keyring "$kf" --with-colons --fingerprint 2>/dev/null \
-        | awk -F: '$1=="fpr" {print $10; exit}'
+    local out pub_count fpr
+    out="$(gpg --batch --no-default-keyring --keyring "$kf" --with-colons --fingerprint 2>/dev/null || true)"
     [[ -n "$tmp" ]] && rm -f "$tmp"
+    pub_count="$(awk -F: '$1=="pub"{c++} END{print c+0}' <<<"$out")"
+    if [[ "$pub_count" -ne 1 ]]; then
+        return 1
+    fi
+    fpr="$(awk -F: '$1=="fpr" {print toupper($10); exit}' <<<"$out")"
+    [[ -n "$fpr" ]] || return 1
+    printf '%s\n' "$fpr"
     return 0
 }
 
 # Verify a detached signature against an artifact, asserting that the
-# SIGNING key matches a manifest-pinned 40-hex fingerprint.
+# signing key matches a manifest-pinned 40-hex fingerprint.
 #
-# Factored here so verify-pins.sh (read-only audit) and the
-# github-release install adapter (actual install path) share one trust
-# model.  See verify-pins.sh's "Trust limitation" notes for why the
-# keyring is /dev/null and why we gate on the [GNUPG:] status line
-# rather than gpg's exit code.
+# Args: <sig-file> <data-file> <pinned-fingerprint-40hex> <keyring-file>
 #
-# Trust limitation (intentional):
-#   Until per-app pinned keyrings ship on disk, this check confirms
-#   only "the signature was made by the right fingerprint" — NOT "and
-#   we trust that key".  We refuse to consult the user's default gnupg
-#   keyring (an attacker who can drop a key into ~/.gnupg/ could
-#   otherwise bypass the manifest pin) and force gpg's keyring to
-#   /dev/null.  Sha-256 verification MUST run first in the caller;
-#   this is defence-in-depth on top of that, not a primary anchor.
-#
-# Args: <sig-file> <data-file> <pinned-fingerprint-40hex>
-# Stdout: single short status string for caller to surface as reason:
-#   "fpr-match-untrusted"  — sig made by the pinned fpr (no per-app keyring on disk)
-#   "no-sig" / "no-data" / "bad-pin" / "no-sig-info"
-#   "fpr-mismatch:expected=… got=…"
-# Exit: 0 on fpr-match, non-zero otherwise.
+# Cryptographic signature verification against a pinned 40-hex primary
+# fingerprint using an explicit, committed public keyring file.
+# Requires exit code 0 and a VALIDSIG whose primary/signing fingerprint matches
+# the pinned 40-hex fingerprint. Never accepts unverified signatures.
 gpg_verify_pinned() {
-    local sig="$1" data="$2" want_fpr="$3"
+    local sig="$1" data="$2" want_fpr="$3" keyring="${4:-}"
     [[ -f "$sig" ]]  || { echo "no-sig";  return 1; }
     [[ -f "$data" ]] || { echo "no-data"; return 1; }
     [[ "$want_fpr" =~ ^[0-9A-Fa-f]{40}$ ]] || { echo "bad-pin"; return 1; }
+    [[ -n "$keyring" && "$keyring" != "/dev/null" && -f "$keyring" ]] || { echo "no-keyring"; return 1; }
+    want_fpr="${want_fpr^^}"
 
-    local status
-    status="$(gpg --status-fd 1 --no-default-keyring \
-        --keyring /dev/null \
-        --verify "$sig" "$data" 2>/dev/null)" || true
-    # Even with a /dev/null keyring gpg emits a [GNUPG:] line containing
-    # the fingerprint of the SIGNING key (which it cannot trust because
-    # the keyring is empty).  Use that to determine WHAT key signed, not
-    # WHETHER it's trusted — see the function-level comment for why this
-    # is the strongest assertion we can make pre per-app-keyring delivery.
-    local seen_fpr
-    seen_fpr="$(awk '/^\[GNUPG:\] (VALIDSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|BADSIG|ERRSIG) / {print toupper($3); exit}' <<<"$status")"
-    if [[ -z "$seen_fpr" ]]; then
-        echo "no-sig-info"
+    local tmp_kr="" kr_arg="$keyring"
+    local first
+    first=$(head -c 64 "$keyring" 2>/dev/null | tr -d '\0' || true)
+    if [[ "$first" == "-----BEGIN PGP"* ]]; then
+        tmp_kr=$(mktemp -t kr.XXXXXX)
+        if ! gpg --dearmor --output "$tmp_kr" --yes "$keyring" 2>/dev/null; then
+            rm -f "$tmp_kr"; echo "bad-keyring"; return 1
+        fi
+        kr_arg="$tmp_kr"
+    fi
+
+    local status rc=0
+    status="$(gpg --batch --status-fd 1 --no-default-keyring \
+        --keyring "$kr_arg" \
+        --verify "$sig" "$data" 2>/dev/null)" || rc=$?
+    [[ -n "$tmp_kr" ]] && rm -f "$tmp_kr"
+
+    # Never accept cryptographically bad, revoked, or expired signatures.
+    if grep -qE '^\[GNUPG:\] (BADSIG|REVKEYSIG|EXPSIG|EXPKEYSIG) ' <<<"$status"; then
+        local bad_tag
+        bad_tag="$(awk '/^\[GNUPG:\] (BADSIG|REVKEYSIG|EXPSIG|EXPKEYSIG) /{print $2; exit}' <<<"$status")"
+        echo "sig-rejected:${bad_tag}"
         return 1
     fi
-    if [[ "${seen_fpr^^}" != "${want_fpr^^}" ]]; then
-        echo "fpr-mismatch:expected=${want_fpr^^} got=${seen_fpr^^}"
+
+    if (( rc != 0 )); then
+        echo "gpg-verify-rc:${rc}"
         return 1
     fi
-    # gpg's exit code is non-zero when the keyring lacks the public key
-    # (always, with /dev/null keyring) so we can't gate on rc alone.  The
-    # fingerprint-match-with-correct-pin is the strongest assertion we
-    # can make without per-app keyring delivery.
-    echo "fpr-match-untrusted"
-    return 0
+
+    # Require full cryptographic VALIDSIG: $3 is signing key/subkey fpr, $12 is primary key fpr.
+    local vs_fpr1 vs_fpr2
+    read -r vs_fpr1 vs_fpr2 < <(awk '/^\[GNUPG:\] VALIDSIG /{print toupper($3), toupper($12); exit}' <<<"$status")
+    if [[ -n "${vs_fpr1:-}" ]]; then
+        if [[ "$vs_fpr1" == "$want_fpr" || "${vs_fpr2:-}" == "$want_fpr" ]]; then
+            echo "valid-sig"
+            return 0
+        fi
+        echo "fpr-mismatch:expected=${want_fpr} got=${vs_fpr2:-$vs_fpr1}"
+        return 1
+    fi
+
+    echo "no-valid-sig"
+    return 1
 }

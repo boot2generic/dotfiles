@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Layouts
 import org.kde.plasma.plasmoid
 import org.kde.plasma.core as PlasmaCore
 
@@ -59,8 +60,19 @@ import org.kde.plasma.core as PlasmaCore
 // padding; text starts at the window origin.
 PlasmoidItem {
     id: root
-    width: plasmoid.availableWidth
-    height: plasmoid.availableHeight
+    implicitWidth: 500
+    implicitHeight: Math.min(1040, Math.max(240, contentCol.implicitHeight))
+    Layout.minimumWidth: 260
+    Layout.minimumHeight: 180
+    Layout.preferredWidth: 500
+    Layout.preferredHeight: 1040
+    Layout.fillWidth: true
+    Layout.fillHeight: true
+    // Always stay in full panel representation when resized in Plasma Edit Mode
+    // (never collapse into a desktop icon when narrowed or shortened).
+    preferredRepresentation: fullRepresentation
+    switchWidth: -1
+    switchHeight: -1
 
     // ── data bridge (CONTRACT §3) ────────────────────────────────────
     DataProvider {
@@ -102,6 +114,7 @@ PlasmoidItem {
 
             // First-paint / fallback states (CONTRACT: dim text, no crash).
             Text {
+                textFormat: Text.PlainText
                 id: waitingNote
                 width: parent.width
                 visible: !dp.mockMode && dp.waitingForData
@@ -112,6 +125,7 @@ PlasmoidItem {
             }
 
             Text {
+                textFormat: Text.PlainText
                 id: staleNote
                 width: parent.width
                 visible: !dp.mockMode && dp.stale
@@ -125,13 +139,37 @@ PlasmoidItem {
             // exists and carries its own visibility gate (GPU:
             // doc.gpu !== null).
             SystemSection { doc: dp.panelDoc }
+            RecentSection { doc: dp.panelDoc }
             HealthSection { doc: dp.panelDoc }
             ClipboardSection { doc: dp.panelDoc }
+            CaptureSection { doc: dp.panelDoc }
             GpuSection { doc: dp.panelDoc }
             DiskSection { doc: dp.panelDoc }
             NetworkSection { doc: dp.panelDoc }
+            AllowlistsSection { doc: dp.panelDoc }
+            InboundSection { doc: dp.panelDoc }
             ListeningSection { doc: dp.panelDoc }
             ConnectionsSection { doc: dp.panelDoc }
+        }
+
+        // Minimal scroll-position thumb shown only when content exceeds widget height.
+        Rectangle {
+            id: scrollThumb
+            visible: contentCol.height > scroller.height && scroller.height > 0
+            anchors.right: parent.right
+            anchors.rightMargin: 1
+            width: 3
+            radius: 1.5
+            y: Math.max(0, Math.min(
+                scroller.height - height,
+                scroller.visibleArea.yPosition * scroller.height
+            ))
+            height: Math.max(24, Math.min(
+                scroller.height,
+                scroller.visibleArea.heightRatio * scroller.height
+            ))
+            color: PlasmaCore.Theme.linkColor
+            opacity: scroller.moving ? 0.85 : 0.35
         }
     }
 }

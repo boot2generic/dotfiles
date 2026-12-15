@@ -69,6 +69,9 @@ die()  { echo "${C_ERR}[!!]${C_RST} $*" >&2; exit 1; }
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUNDLE_DIR="${REPO_DIR}/bundle"
+# Source canonical commit-SHA & Starship pins from scripts/lib/install-common.sh
+# shellcheck source=lib/install-common.sh
+source "${REPO_DIR}/scripts/lib/install-common.sh"
 
 REFRESH_ALL=1
 REFRESH_DEBS=0
@@ -112,7 +115,8 @@ PKGS=(
     zsh tmux neovim fzf ripgrep fd-find bat
     git curl wget rsync htop unzip
     build-essential nodejs npm python3
-    grc fastfetch direnv
+    grc fastfetch direnv btop
+    iproute2 jq debsums
 )
 
 if (( REFRESH_DEBS )); then
@@ -137,61 +141,55 @@ if (( REFRESH_DEBS )); then
     ok "downloaded $n .deb files (size: $(du -sh "$BUNDLE_DIR/debs" | cut -f1))"
 fi
 
-# ── Git clones ─────────────────────────────────────────────────────
+# ── Git clones (pinned 40-hex commit SHAs from install-common.sh) ──
 if (( REFRESH_GIT )); then
-    log "Mirroring github repos for offline use …"
-    # Tuples of "github-org/repo:local-name".  --depth=1 is fine for
-    # offline use — none of these are time-machine'd at install time.
+    log "Mirroring pinned github repos for offline use …"
     repos=(
-        "ohmyzsh/ohmyzsh:oh-my-zsh"
-        "zsh-users/zsh-autosuggestions:zsh-autosuggestions"
-        "zsh-users/zsh-syntax-highlighting:zsh-syntax-highlighting"
-        "tmux-plugins/tpm:tpm"
+        "https://github.com/ohmyzsh/ohmyzsh.git|${_PIN_OMZ_SHA}|oh-my-zsh"
+        "https://github.com/zsh-users/zsh-autosuggestions.git|${_PIN_ZSH_AUTOSUGGEST_SHA}|zsh-autosuggestions"
+        "https://github.com/zsh-users/zsh-syntax-highlighting.git|${_PIN_ZSH_SYNTAX_SHA}|zsh-syntax-highlighting"
+        "https://github.com/tmux-plugins/tpm.git|${_PIN_TPM_SHA}|tpm"
+        "https://github.com/tmux-plugins/tmux-sensible.git|${_PIN_TMUX_SENSIBLE_SHA}|tmux-sensible"
+        "https://github.com/tmux-plugins/tmux-yank.git|${_PIN_TMUX_YANK_SHA}|tmux-yank"
+        "https://github.com/tmux-plugins/tmux-resurrect.git|${_PIN_TMUX_RESURRECT_SHA}|tmux-resurrect"
+        "https://github.com/tmux-plugins/tmux-continuum.git|${_PIN_TMUX_CONTINUUM_SHA}|tmux-continuum"
+        "https://github.com/sainnhe/tmux-fzf.git|${_PIN_TMUX_FZF_SHA}|tmux-fzf"
     )
     for entry in "${repos[@]}"; do
-        org_repo="${entry%:*}"
-        local_name="${entry##*:}"
+        IFS='|' read -r url sha local_name <<< "$entry"
         dest="$BUNDLE_DIR/git/$local_name"
-        if [[ -d "$dest/.git" ]]; then
-            log "  refreshing $local_name …"
-            git -C "$dest" pull --ff-only --depth=1 >/dev/null 2>&1 \
-                || warn "  pull failed; clone may be stale"
+        if [[ -d "$dest/.git" && "$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)" == "$sha" ]]; then
+            ok "  $local_name already at pinned ${sha:0:10}"
         else
-            log "  cloning $local_name …"
-            rm -rf "$dest"
-            git clone --depth=1 "https://github.com/${org_repo}.git" "$dest" \
-                >/dev/null 2>&1 \
-                || die "git clone $org_repo failed"
+            log "  cloning $local_name (pinned ${sha:0:10}) …"
+            git_clone_pinned "$url" "$sha" "$dest" \
+                || die "pinned git clone $local_name ($sha) failed"
         fi
         # Strip git's .git/hooks dir so re-running the offline install
-        # doesn't accidentally fire any prepush hook etc.
+        # doesn't accidentally fire any hook.
         rm -rf "$dest/.git/hooks" 2>/dev/null || true
     done
     ok "git repos mirrored to bundle/git/ ($(du -sh "$BUNDLE_DIR/git" | cut -f1))"
 fi
 
-# ── Starship binary ────────────────────────────────────────────────
+# ── Starship binary (pinned version + SHA-256 from install-common.sh) ──
 if (( REFRESH_STARSHIP )); then
-    log "Downloading starship release binary …"
-    case "$(uname -m)" in
-        x86_64)  tarball=starship-x86_64-unknown-linux-gnu.tar.gz ;;
-        aarch64) tarball=starship-aarch64-unknown-linux-gnu.tar.gz ;;
-        armv7l)  tarball=starship-arm-unknown-linux-musleabihf.tar.gz ;;
-        *) die "Unsupported arch for starship bundle: $(uname -m)" ;;
-    esac
-    url="https://github.com/starship/starship/releases/latest/download/${tarball}"
+    log "Downloading pinned starship ${_STARSHIP_VERSION} release binary …"
+    arch="$(uname -m)"
+    if [[ "$arch" != "x86_64" ]]; then
+        die "Unsupported arch for pinned starship bundle: $arch (x86_64 pinned)"
+    fi
+    tarball="starship-x86_64-unknown-linux-gnu.tar.gz"
+    url="https://github.com/starship/starship/releases/download/${_STARSHIP_VERSION}/${tarball}"
     curl --proto '=https' --tlsv1.2 -fsSL "$url" \
         -o "$BUNDLE_DIR/starship/starship.tar.gz" \
         || die "starship download failed"
-    curl --proto '=https' --tlsv1.2 -fsSL "${url}.sha256" \
-        -o "$BUNDLE_DIR/starship/starship.tar.gz.sha256" \
-        || die "starship sha256 download failed"
-    # Verify in place so the bundle ships only known-good content.
-    ( cd "$BUNDLE_DIR/starship" \
-      && echo "$(awk '{print $1}' starship.tar.gz.sha256)  starship.tar.gz" \
-         | sha256sum -c - >/dev/null ) \
-      || die "starship SHA256 mismatch — refusing to bundle"
-    ok "starship $(du -h "$BUNDLE_DIR/starship/starship.tar.gz" | cut -f1) verified"
+    printf '%s  starship.tar.gz\n' "$_STARSHIP_SHA256_X86_64" \
+        > "$BUNDLE_DIR/starship/starship.tar.gz.sha256"
+    # Verify against our locally pinned SHA-256 (never trust an upstream-only .sha256).
+    ( cd "$BUNDLE_DIR/starship" && sha256sum -c starship.tar.gz.sha256 >/dev/null ) \
+      || die "starship SHA256 mismatch against pinned ${_STARSHIP_VERSION} — refusing to bundle"
+    ok "starship ${_STARSHIP_VERSION} $(du -h "$BUNDLE_DIR/starship/starship.tar.gz" | cut -f1) verified"
 fi
 
 # ── Manifest ───────────────────────────────────────────────────────
@@ -241,7 +239,6 @@ _manifest_tmp="$(mktemp -t bundle-manifest.XXXXXX)" \
     find . -type f \
         ! -name manifest.sha256 \
         ! -name manifest.sha256.asc \
-        ! -path './*/.git/objects/pack/*' \
         -print0 \
       | LC_ALL=C sort -z \
       | xargs -0 sha256sum

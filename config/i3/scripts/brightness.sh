@@ -88,22 +88,15 @@ pick_device() {
 }
 DEVICE="$(pick_device)"
 
-# Step 3: make sure we can actually write to the device.  EACCES from
-# the kernel turns into a silent no-op as far as i3's binding is
-# concerned, which is exactly the "no error, nothing changes" symptom
-# everyone reports.  Diagnose it explicitly.
-BRIGHT_FILE="/sys/class/backlight/${DEVICE}/brightness"
-if [[ ! -w "$BRIGHT_FILE" ]]; then
+# Step 3: invoke brightnessctl directly first — modern brightnessctl uses
+# systemd-logind's SetBrightness D-Bus API even when sysfs isn't directly
+# writable by the user.  Only emit a permissions toast if brightnessctl fails.
+if ! brightnessctl -d "$DEVICE" set "$ARG" >/dev/null 2>&1; then
+    BRIGHT_FILE="/sys/class/backlight/${DEVICE}/brightness"
     if ! id -Gn 2>/dev/null | tr ' ' '\n' | grep -qx 'video'; then
-        toast 4000 "user '$USER' not in 'video' group — run: sudo usermod -aG video $USER && reboot"
+        toast 4000 "brightnessctl failed — add user to 'video' group: sudo usermod -aG video $USER && reboot"
     else
-        # In `video` but file still not writable — udev rule didn't
-        # fire (rare; happens if brightnessctl was reinstalled or the
-        # rule was clobbered).  Surface the one-line fix so the user
-        # doesn't have to dig through docs.
-        toast 6000 "no g+w on $BRIGHT_FILE — fix: sudo chgrp video $BRIGHT_FILE && sudo chmod g+w $BRIGHT_FILE"
+        toast 6000 "brightnessctl failed on $BRIGHT_FILE"
     fi
     exit 1
 fi
-
-brightnessctl -d "$DEVICE" set "$ARG"

@@ -1,0 +1,129 @@
+#!/usr/bin/python3 -I
+"""
+critfile-hashes — narrow, zero-arg root helper for critical-file drift checks.
+
+Installed by `local_setup.sh harden` to /usr/local/lib/dotfiles/critfile-hashes
+(root-owned, mode 0755) and allowlisted via a single NOPASSWD sudoers rule
+(DOTFILES_CRITFILES).
+
+Hardening:
+  • Rejects ANY command-line arguments — the file list is strictly hardcoded
+    so the NOPASSWD grant can never be used as an arbitrary file-read/oracle.
+  • Hashes files in-process via hashlib.sha256 (never spawns external commands)
+    and outputs ONLY `<sha256>  <path>` lines, never file contents.
+  • Uses O_NOFOLLOW so a symlink planted in /etc/sudoers.d/ cannot redirect
+    reads to another file.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+os.environ["LC_ALL"] = "C"
+
+STATIC_FILES = (
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/group",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/ssh/sshd_config",
+    "/etc/pam.d/common-auth",
+    "/etc/pam.d/polkit-1",
+    "/etc/pam.d/sudo",
+    "/etc/audit/rules.d/dotfiles.rules",
+    "/etc/dotfiles-hardened",
+    "/etc/dotfiles/allowlist-anchor.state",
+    "/etc/dotfiles/collector-hashes.sha256",
+    "/etc/dotfiles/u2f_keys",
+    "/etc/dotfiles/trusted-lan.conf",
+    "/etc/dotfiles/usb-allowlist.conf",
+    "/etc/dotfiles/policy.pub",
+    "/etc/dotfiles/policy.sig",
+    "/etc/nftables.d/dotfiles-egress.nft",
+    "/etc/sysctl.d/90-dotfiles-hardening.conf",
+    "/etc/usbguard/rules.conf",
+    "/etc/usbguard/usbguard-daemon.conf",
+    "/etc/apparmor.d/dotfiles-sandboxed-viewers",
+    "/etc/default/grub.d/90-dotfiles-lockdown.cfg",
+)
+
+SUDOERS_D = Path("/etc/sudoers.d")
+
+
+def _hash_nofollow(path: str) -> str | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    h = hashlib.sha256()
+    try:
+        st = os.fstat(fd)
+        if not os.path.isfile(path) or (st.st_mode & 0o170000) != 0o100000:
+            return None
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) > 1:
+        sys.stderr.write("critfile-hashes: arguments are not accepted\n")
+        return 1
+
+    paths: list[str] = list(STATIC_FILES)
+    sudoers_symlinks: dict[str, str] = {}
+    try:
+        if SUDOERS_D.is_dir():
+            for p in sorted(SUDOERS_D.iterdir()):
+                if p.name == "README":
+                    continue
+                if p.is_symlink():
+                    try:
+                        link_tgt = os.readlink(p)
+                    except OSError:
+                        link_tgt = "?"
+                    try:
+                        real = os.path.realpath(p)
+                        tgt_dig = _hash_nofollow(real) if os.path.isfile(real) else None
+                    except OSError:
+                        tgt_dig = None
+                    desc = f"SYMLINK:{link_tgt}:{tgt_dig or 'BROKEN'}"
+                    sudoers_symlinks[str(p)] = hashlib.sha256(desc.encode("utf-8")).hexdigest()
+                    paths.append(str(p))
+                elif p.is_file():
+                    paths.append(str(p))
+    except OSError:
+        pass
+
+    sudoers_d_entries: list[str] = []
+    seen: set[str] = set()
+    for p in sorted(paths):
+        if p in seen:
+            continue
+        seen.add(p)
+        digest = sudoers_symlinks.get(p) if p in sudoers_symlinks else _hash_nofollow(p)
+        if digest:
+            sys.stdout.write(f"{digest}  {p}\n")
+            if p.startswith("/etc/sudoers.d/") and os.path.basename(p) != "README":
+                sudoers_d_entries.append(f"{digest}  {p}\n")
+    # Deterministic aggregate digest of /etc/sudoers.d/* so Ed25519 Policy Seal
+    # detects any newly dropped sudoers drop-in file.
+    agg_sha = hashlib.sha256("".join(sudoers_d_entries).encode("utf-8")).hexdigest()
+    sys.stdout.write(f"{agg_sha}  SUDOERS_D:/etc/sudoers.d\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -127,52 +127,64 @@ do_connect() {
   nmcli device wifi rescan 2>/dev/null || true
   sleep 1.5
 
-  # Build a "<SSID> | bars | sig% | sec" picker line.  We strip empty
-  # SSIDs and "--" placeholders that nmcli emits for hidden networks.
-  list="$(nmcli -t -f IN-USE,SSID,SECURITY,SIGNAL,BARS device wifi list 2>/dev/null \
+  # Build a numeric-signal-sorted picker.  Emit `signal<TAB>line`, sort
+  # numerically descending by field 1, then strip the sort key so SSIDs
+  # containing `%` or spaces never corrupt sort order.
+  list="$(nmcli -t -f SIGNAL,IN-USE,SECURITY,BARS,SSID device wifi list 2>/dev/null \
     | awk -F: '
-        $2 != "" && $2 != "--" {
-          mark = ($1 == "*") ? " " : "  "
-          sec  = ($3 == "" ? "open" : $3)
-          # signal -> bars glyph if blank
-          bars = ($5 == "" ? "____" : $5)
-          # printf with field widths so columns line up in rofi
-          printf "%s%-30s  %-4s  %3d%%  %s\n", mark, $2, bars, $4, sec
+        {
+          sig = $1 + 0; inuse = $2; sec = ($3 == "" ? "open" : $3); bars = ($4 == "" ? "____" : $4);
+          # Reconstruct SSID from fields 5..NF (handles escaped colons cleanly)
+          ssid = $5
+          for (i = 6; i <= NF; i++) ssid = ssid ":" $i
+          gsub(/\\:/, ":", ssid)
+          if (ssid == "" || ssid == "--") next
+          mark = (inuse == "*") ? "* " : "  "
+          printf "%03d\t%s%-30s  %-4s  %3d%%  %s\n", sig, mark, ssid, bars, sig, sec
         }' \
-    | sort -k4 -r -n -t '%')"
+    | sort -t $'\t' -k1,1nr \
+    | cut -f2-)"
 
   if [[ -z "$list" ]]; then
     notify-send "Wifi" "No networks found"
     exit 0
   fi
 
-  pick="$(printf '%s\n' "$list" | rofi -dmenu -p "Network" -i)"
+  pick="$(printf '%s\n' "$list" | rofi -dmenu -no-custom -p "Network" -i)"
   [[ -z "$pick" ]] && exit 0
 
   # Strip the "* " or "  " marker; the SSID is everything up to the
   # first run of >=2 spaces (which separates it from the bars column).
-  ssid="$(echo "$pick" | sed -E 's/^.{2}//; s/  +.*$//')"
-  sec="$(echo "$pick"  | awk '{print $NF}')"
+  ssid="$(printf '%s' "$pick" | sed -E 's/^.{2}//; s/  +.*$//')"
+  sec="$(printf '%s' "$pick"  | awk '{print $NF}')"
+
+  # Escape Pango/HTML metacharacters for Dunst (`markup = full`) notifications.
+  _esc() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+  }
 
   # Already-saved profile? Bring it up directly.
   if nmcli -t -f NAME connection show 2>/dev/null \
      | grep -Fxq -- "$ssid"; then
-    out="$(nmcli connection up id "$ssid" 2>&1)"
+    out="$(nmcli connection up id -- "$ssid" 2>&1)"
     rc=$?
   elif [[ "$sec" == "open" ]]; then
-    out="$(nmcli device wifi connect "$ssid" 2>&1)"
+    out="$(nmcli device wifi connect -- "$ssid" 2>&1)"
     rc=$?
   else
     pw="$(rofi -dmenu -password -lines 0 -p "Password for $ssid" </dev/null)"
     [[ -z "$pw" ]] && exit 0
-    out="$(nmcli device wifi connect "$ssid" password "$pw" 2>&1)"
+    # Feed password over stdin via `nmcli --ask` so the cleartext PSK never
+    # appears in `/proc/<pid>/cmdline` or auditd `execve` logs.
+    out="$(printf '%s\n' "$pw" | nmcli --ask device wifi connect -- "$ssid" 2>&1)"
     rc=$?
+    unset pw
   fi
 
   if [[ $rc -eq 0 ]]; then
-    notify-send "Wifi" "Connected → $ssid"
+    notify-send "Wifi" "Connected → $(_esc "$ssid")"
   else
-    notify-send -u critical "Wifi" "Connect failed: $(echo "$out" | tail -n1)"
+    notify-send -u critical "Wifi" "Connect failed: $(_esc "$(printf '%s' "$out" | tail -n1)")"
   fi
 }
 
@@ -191,13 +203,16 @@ do_show() {
         | sed 's/^[ \t]*/  /'
     fi
     nmcli -t -f IP4.ADDRESS,IP4.GATEWAY,IP4.DNS \
-      connection show id "$ACTIVE_SSID" 2>/dev/null \
+      connection show id -- "$ACTIVE_SSID" 2>/dev/null \
       | sed 's/^/  /'
   } | rofi -dmenu -p "Wifi: $ACTIVE_SSID" -i -lines 12
 }
 
 # ── Forget ───────────────────────────────────────────────────
 do_forget() {
+  _esc_f() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+  }
   saved="$(nmcli -t -f NAME,TYPE connection show \
            | awk -F: '$2 ~ /wireless/ {print $1}')"
   if [[ -z "$saved" ]]; then
@@ -206,10 +221,10 @@ do_forget() {
   fi
   pick="$(printf '%s\n' "$saved" | rofi -dmenu -p "Forget" -i)"
   [[ -z "$pick" ]] && exit 0
-  if nmcli connection delete id "$pick" >/dev/null 2>&1; then
-    notify-send "Wifi" "Forgot: $pick"
+  if nmcli connection delete id -- "$pick" >/dev/null 2>&1; then
+    notify-send "Wifi" "Forgot: $(_esc_f "$pick")"
   else
-    notify-send -u critical "Wifi" "Forget failed for: $pick"
+    notify-send -u critical "Wifi" "Forget failed for: $(_esc_f "$pick")"
   fi
 }
 

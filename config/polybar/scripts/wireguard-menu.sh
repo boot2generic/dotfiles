@@ -50,8 +50,10 @@ items+=("  Show status")
 items+=("  Bring all down")
 
 # ── Show menu ──────────────────────────────────────────────
-choice="$(printf '%s\n' "${items[@]}" | rofi -dmenu -p "WireGuard" -i)"
+choice="$(printf '%s\n' "${items[@]}" | rofi -dmenu -no-custom -p "WireGuard" -i)"
 [[ -z "$choice" ]] && exit 0
+
+_valid_wg_unit() { [[ "$1" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; }
 
 case "$choice" in
   "(no configs"*)
@@ -60,8 +62,8 @@ case "$choice" in
     ;;
 
   *"(up — click to bring down)")
-    name="$(echo "$choice" | awk '{print $2}')"
-    if sudo wg-quick down "$name" 2>&1 | tail -1; then
+    name="$(echo "$choice" | awk '{print $1}')"
+    if _valid_wg_unit "$name" && sudo -n /usr/bin/systemctl stop "wg-quick@${name}" >/dev/null 2>&1; then
       notify-send -u low "WireGuard" "$name down"
     else
       notify-send -u critical "WireGuard" "Failed to bring $name down"
@@ -69,25 +71,25 @@ case "$choice" in
     ;;
 
   *"Show status")
-    info="$(sudo -n wg show 2>/dev/null || echo "(no tunnels active)")"
+    info="$(sudo -n /usr/bin/wg show 2>/dev/null || echo "(no tunnels active)")"
     [[ -z "$info" ]] && info="(no tunnels active)"
     notify-send -u low "WireGuard" "$info"
     ;;
 
   *"Bring all down")
     for u in "${up_ifaces[@]}"; do
-      sudo wg-quick down "$u" >/dev/null 2>&1
+      _valid_wg_unit "$u" && sudo -n /usr/bin/systemctl stop "wg-quick@${u}" >/dev/null 2>&1 || true
     done
     notify-send -u low "WireGuard" "All tunnels stopped"
     ;;
 
   *)
-    # User picked a config that wasn't up — bring it up.
-    name="$(echo "$choice" | awk '{print $2}')"
-    if sudo wg-quick up "$name" >/dev/null 2>&1; then
+    # User picked a config that wasn't up — bring it up via systemd wg-quick@.
+    name="$(echo "$choice" | awk '{print $1}')"
+    if _valid_wg_unit "$name" && sudo -n /usr/bin/systemctl start "wg-quick@${name}" >/dev/null 2>&1; then
       notify-send -u low "WireGuard" "$name up"
     else
-      err="$(sudo wg-quick up "$name" 2>&1 | tail -3)"
+      err="$(sudo -n /usr/bin/systemctl status "wg-quick@${name}" 2>&1 | tail -3)"
       notify-send -u critical "WireGuard" "Failed to bring $name up: $err"
     fi
     ;;

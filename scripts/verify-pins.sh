@@ -87,6 +87,7 @@ MODE_JSON=0
 STRICT_FRESH=0
 ONLY_APP=""
 NO_VALIDATE=0
+PRE_INSTALL=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --all)          ;;
@@ -94,6 +95,7 @@ while [[ $# -gt 0 ]]; do
         --json)         MODE_JSON=1 ;;
         --strict-fresh) STRICT_FRESH=1 ;;
         --no-validate)  NO_VALIDATE=1 ;;
+        --pre-install)  PRE_INSTALL=1 ;;
         -h|--help)      sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *)              die "Unknown flag: $1 (try --help)" ;;
     esac
@@ -306,7 +308,8 @@ verify_entry() {
         'install.direct_deb.sha256' \
         'install.direct_deb.version' \
         'install.github_release.asset_pattern' \
-        'install.github_release.extract_path')
+        'install.github_release.extract_path' \
+        'install.package')
 
     local name="${_f[0]}" method="${_f[1]}"
     local pin_mode="${_f[2]}" pin_last="${_f[3]}" pin_refresh_days="${_f[4]}"
@@ -314,7 +317,7 @@ verify_entry() {
     local gh_repo="${_f[9]}" gh_version="${_f[10]}" gh_install_to="${_f[11]}"
     local gh_sha_x="${_f[12]}" gh_sha_a="${_f[13]}" gh_gpg_fp="${_f[14]}"
     local dd_url="${_f[15]}" dd_sha="${_f[16]}" dd_version="${_f[17]}"
-    local gh_asset="${_f[18]}" gh_extract="${_f[19]}"
+    local gh_asset="${_f[18]}" gh_extract="${_f[19]}" inst_pkg="${_f[20]}"
 
     RESULT_NAME="$name"
     RESULT_METHOD="$method"
@@ -406,6 +409,12 @@ verify_entry() {
                     # Cannot reverify a tarball sha against the extracted
                     # binary; trust the install-time verification.
                     RESULT_REASON="archive: sha verified at download"
+                elif (( PRE_INSTALL )); then
+                    # Pre-install gate called by install-apps.sh before downloading
+                    # a new pinned release: manifest + arch SHA are verified here;
+                    # the adapter will hash the downloaded artifact before replacing
+                    # any older on-disk binary at install_to.
+                    RESULT_REASON="pre-install: manifest sha verified"
                 elif [[ -n "$gh_install_to" && -f "$gh_install_to" ]]; then
                     local got
                     got=$(sha256sum "$gh_install_to" 2>/dev/null | awk '{print $1}')
@@ -428,15 +437,15 @@ verify_entry() {
                         fi
                     done
                     if [[ -n "$sig" ]]; then
-                        # gpg_verify_pinned isolates the keyring to
-                        # /dev/null so the user's default keyring can't
-                        # smuggle in a trusted-but-wrong-fpr key.  It
-                        # returns a short status string on stdout AND
-                        # an exit code; we surface the status as the
-                        # reason on failure.  See the helper's
-                        # function-level comment for the trust model.
+                        local app_kr=""
+                        for _kc in "${REPO_DIR}/config/apps/${name}/signing-key.asc" \
+                                   "${REPO_DIR}/config/apps/${name}/signing-key.gpg"; do
+                            if [[ -f "$_kc" ]]; then
+                                app_kr="$_kc"; break
+                            fi
+                        done
                         local sig_status sig_rc=0
-                        sig_status="$(gpg_verify_pinned "$sig" "$gh_install_to" "$gh_gpg_fp")" || sig_rc=$?
+                        sig_status="$(gpg_verify_pinned "$sig" "$gh_install_to" "$gh_gpg_fp" "$app_kr")" || sig_rc=$?
                         if (( sig_rc != 0 )); then
                             RESULT_STATUS="bad"
                             RESULT_REASON="signature verification failed: ${sig_status}"
@@ -462,9 +471,9 @@ verify_entry() {
                 RESULT_STATUS="bad"; RESULT_REASON="direct_deb.sha256 is not 64 hex chars"
             elif [[ -z "$dd_version" ]]; then
                 RESULT_STATUS="bad"; RESULT_REASON="direct_deb.version unset"
-            elif [[ -n "$name" ]]; then
-                local inst_ver
-                inst_ver=$(dpkg-query -W -f='${Version}' "$name" 2>/dev/null || true)
+            elif [[ -n "${inst_pkg:-$name}" ]]; then
+                local inst_ver probe_pkg="${inst_pkg:-$name}"
+                inst_ver=$(dpkg-query -W -f='${Version}' "$probe_pkg" 2>/dev/null || true)
                 if [[ -z "$inst_ver" ]]; then
                     RESULT_REASON="not-installed"
                 elif [[ "$inst_ver" == "$dd_version" ]]; then

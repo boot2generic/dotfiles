@@ -474,7 +474,7 @@ esac
 # ── Pre-flight: are we about to drop the network we're using? ──────
 ETH_UP=0
 # `ip -br link` emits "NAME<spaces>STATE<spaces>..." with NO colon, e.g.
-#   enp0s31f6    UP    90:2e:16:47:03:a7 <...>
+#   enp0s31f6    UP    00:00:5e:00:53:01 <...>
 # Match the operational state in field 2 against any ethernet-named iface
 # (predictable names start with `en`; legacy with `eth`).  wlan names
 # start with `wl` so they can't false-match.
@@ -512,15 +512,10 @@ INTERFACES_PSK=""
 # precisely in the case this block exists to handle.  With the plain
 # `[[ -r ]]` gate, the pre-import silently never ran and every takeover
 # fell through to the interactive SSID/password prompt.
-if sudo test -r /etc/network/interfaces; then
-    # Parse the matching `iface <WIFI_IFACE>` block for SSID + PSK.
-    #
-    # The original implementation `eval`d shell-quoted awk output, which
-    # only escaped literal apostrophes — a credential containing `$(...)`
-    # or backticks would have executed as shell.  We now emit NUL-
-    # delimited `key\tvalue\0` records and consume them via bash `read`,
-    # which treats every byte (including $, `, ", \) as a literal — no
-    # shell expansion ever sees the secret.
+mapfile -t _if_files < <(iface_files)
+if (( ${#_if_files[@]} > 0 )); then
+    # Scan /etc/network/interfaces AND /etc/network/interfaces.d/* so
+    # drop-in wifi stanzas are imported too.
     while IFS=$'\t' read -r -d '' _key _val; do
         case "$_key" in
             ssid) INTERFACES_SSID="$_val" ;;
@@ -544,15 +539,16 @@ if sudo test -r /etc/network/interfaces; then
             sub(/^"/, "", v); sub(/"$/, "", v)
             printf "psk\t%s\0", v
         }
-    ' /etc/network/interfaces 2>/dev/null)
+    ' "${_if_files[@]}" 2>/dev/null)
     unset _key _val
 fi
+unset _if_files
 
 if [[ -n "$INTERFACES_SSID" && -n "$INTERFACES_PSK" ]]; then
-    log "Found existing wifi creds in /etc/network/interfaces (SSID: ${INTERFACES_SSID})"
+    log "Found existing wifi creds in /etc/network/interfaces* (SSID: ${INTERFACES_SSID})"
     log "Pre-importing into NetworkManager so reconnect is automatic …"
-    # Use a profile name distinct from any existing NM connection.
-    PROFILE_NAME="ifupdown-import-${INTERFACES_SSID}"
+    # Sanitize '/' in SSID so profile filename cannot traverse directories.
+    PROFILE_NAME="ifupdown-import-${INTERFACES_SSID//\//_}"
     if nmcli -t -f NAME connection show 2>/dev/null \
          | grep -Fxq "$PROFILE_NAME"; then
         log "  profile $PROFILE_NAME already exists — leaving it"
@@ -658,7 +654,7 @@ if [[ -n "${PROFILE_NAME:-}" ]]; then
         fi
         sleep 1
     done
-    warn "Auto-connect didn't complete in 15s — trying explicit `nmcli connection up`"
+    warn "Auto-connect didn't complete in 15s — trying explicit \`nmcli connection up\`"
     if sudo nmcli connection up "$PROFILE_NAME" >/dev/null 2>&1; then
         ok "Brought up: $PROFILE_NAME"
         exit 0
@@ -702,38 +698,32 @@ read -rsp "Password for '${SSID}': " PW
 echo
 if [[ -z "$PW" ]]; then
     log "Empty password — assuming open network."
-    sudo nmcli device wifi connect "$SSID"
+    sudo nmcli device wifi connect -- "$SSID"
 else
     # Write the .nmconnection file directly so the PSK never appears on
-    # argv (`nmcli device wifi connect … password "$PW"` would leak it
-    # via `ps` / `/proc/<pid>/cmdline` for the lifetime of the call).
-    # Caveat: the file we write hardcodes `key-mgmt=wpa-psk`, which does
-    # NOT cover WPA3-Personal (which needs `key-mgmt=sae`).  If
-    # `nmcli connection up` fails — likely on a pure WPA3 AP, or on a
-    # PSK typo — we delete the partial profile and fall back to
-    # `nmcli device wifi connect` (which auto-detects key-mgmt from
-    # the scan results).  That fallback briefly puts the PSK on argv,
-    # but trading a few-ms ps-visible secret for "can't connect at all"
-    # is the right call on a user-driven interactive prompt.
-    INTERACTIVE_PROFILE="${SSID}"
-    _used_argv_fallback=0
+    # argv.  If `nmcli connection up` fails (e.g. WPA3-Personal / SAE AP or
+    # PSK typo), delete the partial profile and fall back to `nmcli --ask`
+    # reading the PSK over stdin so it is NEVER passed on sudo argv or logged
+    # to auth.log / journald / auditd.
+    INTERACTIVE_PROFILE="${SSID//\//_}"
+    _used_stdin_fallback=0
     if nm_write_psk_profile "$INTERACTIVE_PROFILE" "$WIFI_IFACE" "$SSID" "$PW"; then
         ok "profile written to /etc/NetworkManager/system-connections/${INTERACTIVE_PROFILE}.nmconnection"
         if sudo nmcli connection up "$INTERACTIVE_PROFILE" >/dev/null; then
             ok "connected to '$SSID'"
         else
-            warn 'profile up failed — likely WPA3 AP (SAE) or PSK typo; falling back to nmcli auto-detect'
+            warn 'profile up failed — likely WPA3 AP (SAE) or PSK typo; falling back to nmcli --ask auto-detect'
             sudo nmcli connection delete "$INTERACTIVE_PROFILE" >/dev/null 2>&1 || true
-            _used_argv_fallback=1
+            _used_stdin_fallback=1
         fi
     else
-        warn 'couldn'"'"'t write nmconnection file — falling back to plain nmcli (PSK briefly on argv)'
-        _used_argv_fallback=1
+        warn 'couldn'"'"'t write nmconnection file — falling back to nmcli --ask (PSK via stdin)'
+        _used_stdin_fallback=1
     fi
-    if (( _used_argv_fallback )); then
-        sudo nmcli device wifi connect "$SSID" password "$PW"
+    if (( _used_stdin_fallback )); then
+        printf '%s\n' "$PW" | sudo nmcli --ask device wifi connect -- "$SSID"
     fi
-    unset PW _used_argv_fallback
+    unset PW _used_stdin_fallback
 fi
 
 ok "Done.  Polybar wlan pill should render in the next few seconds."

@@ -156,6 +156,7 @@ TMPROOT=""
 cleanup() { [[ -n "$TMPROOT" && -d "$TMPROOT" ]] && rm -rf "$TMPROOT"; }
 trap cleanup EXIT
 TMPROOT=$(mktemp -d -t refresh-pins.XXXXXX)
+chmod 0755 "$TMPROOT"
 
 # ── Schema-v2 manifest discovery
 #
@@ -312,8 +313,25 @@ PY
 # manifest by hand (or flips pin.mode to track-latest).
 
 refresh_apt() {
-    REFRESH_OUTCOME="skipped"
-    REFRESH_NOTE="no pin to refresh (apt method)"
+    local name="$1" path="$2" idx="$3" pkg="${4:-$1}"
+    if [[ -z "$PIN_LAST_REFRESHED" ]]; then
+        REFRESH_OUTCOME="skipped"
+        REFRESH_NOTE="no pin.last_refreshed field (apt method)"
+        return
+    fi
+    if apt-cache show "$pkg" >/dev/null 2>&1; then
+        if [[ $DRY_RUN -eq 1 ]]; then
+            REFRESH_OUTCOME="skipped"
+            REFRESH_NOTE="dry-run: Debian apt index contains ${pkg}; would bump date"
+        else
+            toml_set "$path" "$idx" "pin.last_refreshed" "$TODAY"
+            REFRESH_OUTCOME="bumped"
+            REFRESH_NOTE="Debian apt index verified (${pkg})"
+        fi
+    else
+        REFRESH_OUTCOME="failed"
+        REFRESH_NOTE="package '${pkg}' not found in Debian apt index"
+    fi
 }
 
 refresh_apt_pinned_repo() {
@@ -365,9 +383,18 @@ refresh_apt_pinned_repo() {
     # default but we set it explicitly so a future apt version that
     # weakens that default still rejects an unsigned Release.
     local tmpd; tmpd="$(mktemp -d -p "$TMPROOT" apt.XXXX)"
+    chmod 0755 "$tmpd"
     mkdir -p "$tmpd/lists/partial" "$tmpd/cache" "$tmpd/sources.list.d" "$tmpd/keyrings"
     cp -- "$sf" "$tmpd/sources.list.d/"
     cp -- "$kf" "$tmpd/keyrings/"
+    # Substitute $(distro_codename) and point Signed-By at the staged repo
+    # keyring so isolated apt-get update validates our repo keyring, not /etc.
+    local staged_sf="$tmpd/sources.list.d/${APR_SOURCES_FILE}"
+    local staged_kf="$tmpd/keyrings/${APR_KEYRING_FILE}"
+    local codename
+    codename="$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-trixie}")"
+    sed -i "s|\$(distro_codename)|${codename}|g" "$staged_sf"
+    sed -i -E "s|(Signed-By:[[:space:]]*)/etc/apt/keyrings/[^[:space:]]+|\1${staged_kf}|g; s|(signed-by=)/etc/apt/keyrings/[^[:space:]\]]+|\1${staged_kf}|g" "$staged_sf"
 
     if [[ $DRY_RUN -eq 1 ]]; then
         REFRESH_OUTCOME="skipped"
@@ -407,7 +434,7 @@ refresh_github_release() {
         return
     fi
     local api="https://api.github.com/repos/${GH_REPO}/releases/latest"
-    local body; body="$(curl -fsSL --max-time 30 -H "Accept: application/vnd.github+json" "$api" 2>/dev/null || true)"
+    local body; body="$(curl --proto '=https' --tlsv1.2 -fsSL --max-time 30 -H "Accept: application/vnd.github+json" "$api" 2>/dev/null || true)"
     if [[ -z "$body" ]]; then
         REFRESH_OUTCOME="failed"
         REFRESH_NOTE="github API unreachable for ${GH_REPO} (rate-limit or network)"
@@ -462,7 +489,7 @@ refresh_direct_deb() {
     fi
     # HEAD instead of GET — we're only checking liveness here, not
     # rehashing.  --fail makes curl return non-zero on 4xx/5xx.
-    if curl -fsSL --max-time 20 -I "$DD_URL" >/dev/null 2>&1; then
+    if curl --proto '=https' --tlsv1.2 -fsSL --max-time 20 -I "$DD_URL" >/dev/null 2>&1; then
         if [[ $DRY_RUN -eq 1 ]]; then
             REFRESH_OUTCOME="skipped"
             REFRESH_NOTE="dry-run: ${DD_URL} reachable; would bump date only"
@@ -526,6 +553,8 @@ while IFS=$'\t' read -r src_file entry_idx entry_json; do
     PIN_MODE="$(json_get "$entry_json" 'pin.mode')"
     PIN_LAST_REFRESHED="$(json_get "$entry_json" 'pin.last_refreshed')"
 
+    APT_PACKAGE="$(json_get "$entry_json" 'install.package')"
+
     APR_KEYRING_FILE="$(json_get "$entry_json" 'install.apt_pinned_repo.keyring_file')"
     APR_SOURCES_FILE="$(json_get "$entry_json" 'install.apt_pinned_repo.sources_file')"
     APR_KEY_FINGERPRINT="$(json_get "$entry_json" 'install.apt_pinned_repo.key_fingerprint')"
@@ -544,7 +573,7 @@ while IFS=$'\t' read -r src_file entry_idx entry_json; do
     REFRESH_NOTE=""
 
     case "$INSTALL_METHOD" in
-        apt)              refresh_apt ;;
+        apt)              refresh_apt             "$name" "$src_file" "$entry_idx" "${APT_PACKAGE:-$name}" ;;
         apt-pinned-repo)  refresh_apt_pinned_repo "$name" "$src_file" "$entry_idx" ;;
         github-release)   refresh_github_release  "$name" "$src_file" "$entry_idx" ;;
         direct-deb)       refresh_direct_deb      "$name" "$src_file" "$entry_idx" ;;

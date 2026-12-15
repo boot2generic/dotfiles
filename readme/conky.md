@@ -43,6 +43,12 @@ Re-run `~/.config/conky/launch.sh` (or `Mod+Shift+c` under i3) after
 changing it.
 
 **Helper scripts (`~/.config/conky/`):**
+- `health.py` — 37-check real-time security & system posture engine shared across
+  i3 Conky, Plasma's `org.dotfiles.securitypanel` widget, and the `btop`-style
+  `sectop` (`~/.local/bin/sectop`) TUI console for SSH / `tmux` / headless servers
+  (tracks hardening mode, Ed25519 Policy Seal, LAN egress guard, USBGuard,
+  Bubblewrap/AppArmor sandbox, kernel lockdown, critical-file/SUID/pkg/boot drift,
+  reverse shells/pivots, and `auditd` alerts)
 - `listenports.py` — runs `sudo -n ss -nlp` (falls back to plain `ss`
   if sudo is denied) to list TCP/UDP listening ports + the process
   holding each one

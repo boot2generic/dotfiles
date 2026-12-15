@@ -21,11 +21,11 @@ padding      = { x = 14, y = 12 }
 #                                   window
 # Under i3/X11 this is a no-op (i3 ignores app decoration requests and
 # manages borders itself per the i3 config).
-decorations  = "full"
-# 0.90 (was 0.92): a touch more translucency so KWin's blur shows the
-# desktop through the terminal as frosted glass.  Pairs with the
-# stronger [Effect-blur] BlurStrength in config/plasma/kwinrc.
+decorations  = "Full"
+decorations_theme_variant = "Dark"
+# 0.90 opacity + blur = true pairs with KWin's frosted-glass blur effect.
 opacity      = 0.90
+blur         = true
 startup_mode = "Windowed"
 dynamic_title = true
 
@@ -124,8 +124,9 @@ hide_when_typing = true
 bindings = [
     { key = "C", mods = "Control|Shift", action = "Copy" },
     { key = "V", mods = "Control|Shift", action = "Paste" },
-    { key = "Plus",  mods = "Control", action = "IncreaseFontSize" },
-    { key = "Minus", mods = "Control", action = "DecreaseFontSize" },
-    { key = "Key0",  mods = "Control", action = "ResetFontSize" },
+    { key = "=", mods = "Control", action = "IncreaseFontSize" },
+    { key = "+", mods = "Control", action = "IncreaseFontSize" },
+    { key = "-", mods = "Control", action = "DecreaseFontSize" },
+    { key = "0", mods = "Control", action = "ResetFontSize" },
     { key = "F11", action = "ToggleFullscreen" },
 ]

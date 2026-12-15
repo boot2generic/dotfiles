@@ -58,7 +58,7 @@ Item {
     // main.qml passes plasmoid.configuration.mockMode === true
     property bool mockMode: false
 
-    readonly property int intervalMs: 5000
+    readonly property int intervalMs: 2500
     readonly property int staleAfterMs: 15000
 
     property var lastGood: undefined
@@ -82,16 +82,26 @@ Item {
     // so this binding stays live.
     property var panelDoc: mockMode ? MockData.data : lastGood
 
-    // ── candidate state machine (one Loader, two candidates per tick) ─
+    // ── transport state: per-cell QML Loader (zero QML_XHR_ALLOW_FILE_READ) ─
     property var _candUrls: []
     property int _candIdx: -1
 
+    function _acceptDoc(d) {
+        if (d && typeof d.ts === "number" && d.ts > lastGoodTs) {
+            lastGood = d
+            lastGoodTs = d.ts
+            lastSuccessMs = Date.now()
+            stale = false
+            return true
+        }
+        return false
+    }
+
     function request() {
+        // Load newest per-cell QML wrapper directly from 0700 $XDG_RUNTIME_DIR/dotfiles/.
+        // Does NOT require QML_XHR_ALLOW_FILE_READ=1 on plasmashell (keeps Qt's
+        // global file:// XHR restriction intact for all desktop plasmoids & apps).
         var c = Math.floor(Date.now() / 1000 / 5)
-        // Newest-first: c{c} (this cell's doc, if the poller already
-        // wrote it), then c{c-1} (present throughout cell c under
-        // grid-aligned publication), then c{c-2} (safety net for a
-        // skipped cell).
         _candUrls = [DataConstants.docUrl(c), DataConstants.docUrl(c - 1),
                      DataConstants.docUrl(c - 2)]
         loadCandidate(0)
@@ -136,11 +146,7 @@ Item {
                 return
             if (status === Loader.Ready) {
                 var d = item && item.data ? item.data : undefined
-                if (d && typeof d.ts === "number" && d.ts > lastGoodTs) {
-                    lastGood = d
-                    lastGoodTs = d.ts
-                    lastSuccessMs = Date.now()
-                    stale = false
+                if (_acceptDoc(d)) {
                     _candIdx = -1
                 } else {
                     // Ready but not newer (stale cached unit, or the

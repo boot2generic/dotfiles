@@ -13,7 +13,7 @@ metrics, and the clock. i3 launches polybar at session start via the
 ## What's on the bar (left → right)
 
 ```
-workspaces | window-title    date           cpu mem eth wlan | mullvad wireguard | vol bat tray
+workspaces | window-title    date           security | cpu mem eth wlan | mullvad wireguard | vol bat tray
 ```
 
 | Module          | What it shows                                                |
@@ -21,6 +21,7 @@ workspaces | window-title    date           cpu mem eth wlan | mullvad wireguard
 | `i3`            | Workspace tabs (click to switch)                             |
 | `xwindow`       | Title of the focused window                                  |
 | `date`          | Date and 24-h clock (centred)                                |
+| `security`      | Live 37-check security posture pill (green OK / amber WARN / red ALERT; click to toggle `sectop` scratchpad) |
 | `cpu`           | CPU usage                                                    |
 | `memory`        | RAM usage                                                    |
 | `eth`           | Wired link throughput; **hides when no cable**               |

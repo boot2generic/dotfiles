@@ -40,13 +40,21 @@ DOCK_HASH="${2:-}"   # optional — computed below if absent
 # ─── Locate the active graphical user ────────────────────────────────
 # udev runs as root.  KScreen / kscreen-doctor need to run AS THE USER
 # on their DBUS session bus, otherwise no output config is loaded.  Use
-# loginctl to find the active seat0 session; bail gracefully if there
-# isn't one (e.g. handler fires during boot before SDDM autologin, or
-# at the SDDM greeter where there's no user session yet).
-active_uid="$(loginctl list-sessions --no-legend 2>/dev/null \
-              | awk '$4 ~ /^seat/ && $2 >= 1000 {print $2; exit}')"
-active_user="$(loginctl list-sessions --no-legend 2>/dev/null \
-              | awk '$4 ~ /^seat/ && $2 >= 1000 {print $3; exit}')"
+# loginctl to find an Active=yes graphical (wayland/x11) session with
+# uid >= 1000 so stale/closing or non-graphical sessions are never picked.
+active_uid=""
+active_user=""
+while read -r sid uid user seat _rest; do
+  [[ -n "$sid" && "$uid" =~ ^[0-9]+$ && "$uid" -ge 1000 ]] || continue
+  [[ "$seat" == seat* ]] || continue
+  s_active="$(loginctl show-session "$sid" -p Active --value 2>/dev/null || true)"
+  s_type="$(loginctl show-session "$sid" -p Type --value 2>/dev/null || true)"
+  if [[ "$s_active" == "yes" && ( "$s_type" == "wayland" || "$s_type" == "x11" ) ]]; then
+    active_uid="$uid"
+    active_user="$user"
+    break
+  fi
+done < <(loginctl list-sessions --no-legend 2>/dev/null)
 
 if [[ -z "${active_uid}" || -z "${active_user}" ]]; then
   LOG "no active graphical session — skipping (action=${ACTION})"
@@ -89,6 +97,13 @@ if [[ -z "${DOCK_HASH}" ]]; then
   fi
 fi
 
+# Validate DOCK_HASH BEFORE any root filesystem lookup (prevents untrusted USB
+# udev serial strings from traversing paths outside LAYOUT_DIR).
+if [[ ! "$DOCK_HASH" =~ ^[A-Za-z0-9._-]{1,128}$ || "$DOCK_HASH" == *".."* ]]; then
+  WARN "DOCK_HASH failed sanity check — aborting before filesystem access"
+  exit 0
+fi
+
 LOG "action=${ACTION} dock=${DOCK_HASH} user=${active_user}(uid=${active_uid})"
 
 # Detect which output is the internal panel.  KScreen JSON does not
@@ -97,7 +112,7 @@ LOG "action=${ACTION} dock=${DOCK_HASH} user=${active_user}(uid=${active_uid})"
 # KScreen itself uses internally.
 internal_output_name() {
   run_as_user kscreen-doctor -j 2>/dev/null \
-    | python3 -c '
+    | run_as_user /usr/bin/python3 -I -c '
 import json, sys, re
 INTERNAL = re.compile(r"^(eDP|LVDS|DSI)", re.I)
 try:
@@ -149,7 +164,28 @@ do_add() {
       return 0
     fi
     local _save_path="${LAYOUT_DIR}/${DOCK_HASH}.json"
-    if run_as_user kscreen-doctor -j > "$_save_path" 2>/dev/null; then
+    # SECURITY: write the file INSIDE run_as_user (never redirect as root
+    # into a user-writable directory, which is a root symlink-clobber bug
+    # AND leaves root-owned files in ~/.config).  O_NOFOLLOW refuses symlinks.
+    if run_as_user bash -c '
+      set -o pipefail
+      out="$(kscreen-doctor -j 2>/dev/null)" || exit 1
+      [[ -n "$out" ]] || exit 1
+      /usr/bin/python3 -I -c "
+import os, sys
+p = sys.argv[1]
+data = sys.stdin.buffer.read()
+if os.path.islink(p):
+    sys.exit(2)
+tmp = p + \".tmp.\" + str(os.getpid())
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+try:
+    os.write(fd, data)
+finally:
+    os.close(fd)
+os.replace(tmp, p)
+" "$1" <<< "$out"
+    ' _ "$_save_path" 2>/dev/null; then
       LOG "saved ${_save_path}"
     else
       WARN "save failed — check ${LAYOUT_DIR} perms"
@@ -174,94 +210,88 @@ do_remove() {
   # disables EVERY OTHER connected output.  We don't preserve modes/
   # positions on the externals — they're gone; KScreen will rediscover
   # them on the next plug-in.
-  local args
-  args="$(run_as_user kscreen-doctor -j 2>/dev/null \
-    | python3 -c '
+  local -a kargs=()
+  mapfile -t kargs < <(run_as_user kscreen-doctor -j 2>/dev/null \
+    | run_as_user /usr/bin/python3 -I -c '
 import json, sys, re
 INTERNAL = re.compile(r"^(eDP|LVDS|DSI)", re.I)
+SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 try:
     d = json.load(sys.stdin)
 except Exception:
     sys.exit(0)
-parts = []
 for o in d.get("outputs", []):
     name = o.get("name") or o.get("connectorName") or ""
-    if not name: continue
+    if not name or not SAFE_NAME.match(name):
+        continue
     if INTERNAL.match(name):
-        parts.append(f"output.{name}.enable")
-    else:
-        if o.get("connected"):
-            parts.append(f"output.{name}.disable")
-print(" ".join(parts))
-' 2>/dev/null)"
-  if [[ -z "$args" ]]; then
+        print(f"output.{name}.enable")
+    elif o.get("connected"):
+        print(f"output.{name}.disable")
+' 2>/dev/null)
+  if [[ "${#kargs[@]}" -eq 0 ]]; then
     WARN "empty argv from kscreen-doctor JSON — skipping apply"
     return 0
   fi
-  # shellcheck disable=SC2086  # word-splitting is the point here
-  run_as_user kscreen-doctor $args 2>/dev/null \
-    && LOG "applied laptop-only (args: ${args})" \
-    || WARN "kscreen-doctor failed for laptop-only fallback (args: ${args})"
+  run_as_user kscreen-doctor "${kargs[@]}" 2>/dev/null \
+    && LOG "applied laptop-only (args: ${kargs[*]})" \
+    || WARN "kscreen-doctor failed for laptop-only fallback (args: ${kargs[*]})"
 }
 
 # Translate a saved kscreen-doctor JSON snapshot into kscreen-doctor
-# argv and apply it.  We keep this in pure Python (no jq dep) because
-# python3 is already a hard install dep elsewhere in these dotfiles.
+# argv and apply it.  JSON is read and parsed INSIDE run_as_user (never
+# as root) and every connector name / coordinate / scale is validated.
 _apply_layout() {
   local layout="$1"
-  local args
-  # $layout is `${LAYOUT_DIR}/${DOCK_HASH}.json` where DOCK_HASH is
-  # built from udev env vars on a malicious USB device's claimed
-  # descriptors.  Interpolating it directly into Python source via
-  # shell-string substitution is a code-injection primitive — we'd be
-  # parsing attacker-chosen bytes as Python while running as root from
-  # the udev handler context.  Pass the path via env var instead so
-  # Python receives it as a string at runtime, never as source text.
-  args="$(LAYOUT_PATH="$layout" python3 -c '
-import json, os, sys
+  local -a kargs=()
+  mapfile -t kargs < <(run_as_user env LAYOUT_PATH="$layout" /usr/bin/python3 -I -c '
+import json, os, re, sys
+SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+p = os.environ["LAYOUT_PATH"]
+if os.path.islink(p):
+    sys.exit(0)
 try:
-    d = json.load(open(os.environ["LAYOUT_PATH"]))
+    with open(p, "r", encoding="utf-8") as fh:
+        d = json.load(fh)
 except Exception as e:
     sys.stderr.write(f"layout parse failed: {e}\n"); sys.exit(0)
-parts = []
 for o in d.get("outputs", []):
     name = o.get("name") or o.get("connectorName") or ""
-    if not name: continue
+    if not name or not SAFE_NAME.match(name):
+        continue
     if not o.get("enabled"):
-        parts.append(f"output.{name}.disable"); continue
-    parts.append(f"output.{name}.enable")
+        print(f"output.{name}.disable"); continue
+    print(f"output.{name}.enable")
     pos = o.get("pos") or {}
-    if isinstance(pos, dict) and "x" in pos and "y" in pos:
-        parts.append(f"output.{name}.position.{pos[\"x\"]},{pos[\"y\"]}")
+    if isinstance(pos, dict) and isinstance(pos.get("x"), int) and isinstance(pos.get("y"), int):
+        px, py = pos["x"], pos["y"]
+        print(f"output.{name}.position.{px},{py}")
     sz = o.get("size") or {}
     rr = None
     for m in o.get("modes", []):
         if m.get("id") == o.get("currentModeId"):
             rr = m.get("refreshRate"); sz = m.get("size", sz); break
-    if sz and sz.get("width") and sz.get("height") and rr:
-        parts.append(f"output.{name}.mode.{sz[\"width\"]}x{sz[\"height\"]}@{int(round(rr))}")
-    elif sz and sz.get("width") and sz.get("height"):
-        parts.append(f"output.{name}.mode.{sz[\"width\"]}x{sz[\"height\"]}")
+    w, h = (sz.get("width") if isinstance(sz, dict) else None), (sz.get("height") if isinstance(sz, dict) else None)
+    if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+        if isinstance(rr, (int, float)) and rr > 0:
+            print(f"output.{name}.mode.{w}x{h}@{int(round(rr))}")
+        else:
+            print(f"output.{name}.mode.{w}x{h}")
     scale = o.get("scale")
-    if scale and scale != 1:
-        parts.append(f"output.{name}.scale.{scale}")
+    if isinstance(scale, (int, float)) and 0.25 <= scale <= 4.0 and scale != 1:
+        print(f"output.{name}.scale.{scale}")
     rot = o.get("rotation")
-    # KScreen rotation enum: 1=none 2=left 4=right 8=inverted.  Map to
-    # kscreen-doctor literals.  Skip on 1/none — it is the default and
-    # emitting it does no harm but clutters the argv.
     rot_map = {2: "left", 4: "right", 8: "inverted"}
     if rot in rot_map:
-        parts.append(f"output.{name}.rotation.{rot_map[rot]}")
-print(" ".join(parts))
-' 2>/dev/null)"
-  if [[ -z "$args" ]]; then
+        print(f"output.{name}.rotation.{rot_map[rot]}")
+' 2>/dev/null)
+  if [[ "${#kargs[@]}" -eq 0 ]]; then
     WARN "empty argv from layout ${layout} — skipping apply"
     return 0
   fi
-  # shellcheck disable=SC2086
-  run_as_user kscreen-doctor $args 2>/dev/null \
-    && LOG "applied layout (args: ${args})" \
-    || WARN "kscreen-doctor failed applying ${layout} (args: ${args})"
+  run_as_user kscreen-doctor "${kargs[@]}" 2>/dev/null \
+    && LOG "applied layout (args: ${kargs[*]})" \
+    || WARN "kscreen-doctor failed applying ${layout} (args: ${kargs[*]})"
 }
 
 case "$ACTION" in

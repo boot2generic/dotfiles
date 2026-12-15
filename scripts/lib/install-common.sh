@@ -54,11 +54,13 @@ PKGS_SHELL_APT=(
     git curl wget rsync htop unzip
     build-essential nodejs npm python3
     grc fastfetch direnv btop
+    iproute2 jq debsums
 )
 PKGS_SHELL_DNF=(
     zsh tmux neovim fzf ripgrep fd-find bat
     git curl wget rsync htop unzip
     nodejs python3 grc direnv btop
+    iproute jq
 )
 
 # ── Distro / package-manager detection ─────────────────────────────
@@ -128,8 +130,8 @@ common_link_debian_aliases() {
 # Manifest-pin source-of-truth: config/apps/apps.toml::starship lists
 # the same version + sha256.  When that pin bumps, bump _STARSHIP_*
 # below in the same commit.
-_STARSHIP_VERSION="v1.25.1"
-_STARSHIP_SHA256_X86_64="4488c11ca632327d1f1f16fb2f102c0646094c35479cd5435991385da43c61ac"
+_STARSHIP_VERSION="v1.28.0"
+_STARSHIP_SHA256_X86_64="354eb37cf2e7ccbaead900d07e7b2f20e3e981ad0b2e6ea1390572fc5cb1d136"
 
 common_install_starship() {
     if command -v starship >/dev/null 2>&1 \
@@ -200,6 +202,33 @@ common_install_starship() {
 # $1 (optional): a path to an existing oh-my-zsh checkout to copy
 # from instead of git-cloning.  Used by install-shell.sh's --offline
 # mode (passes bundle/git/oh-my-zsh).
+# Pinned 40-hex commit SHAs for shell & tmux repos (zero mutable-HEAD clones or
+# remote `tpm/bin/install_plugins` script execution).
+_PIN_OMZ_SHA="2dee1cb94f5221de0bc13f4f3fa3680d58207f9e"
+_PIN_ZSH_AUTOSUGGEST_SHA="85919cd1ffa7d2d5412f6d3fe437ebdbeeec4fc5"
+_PIN_ZSH_SYNTAX_SHA="c4d95591843d49838b7ad30081e7aba3135a6703"
+_PIN_TPM_SHA="e261deb1b47614eed3400089ce7197dc68acc4eb"
+_PIN_TMUX_SENSIBLE_SHA="25cb91f42d020f675bb0a2ce3fbd3a5d96119efa"
+_PIN_TMUX_YANK_SHA="acfd36e4fcba99f8310a7dfb432111c242fe7392"
+_PIN_TMUX_RESURRECT_SHA="cff343cf9e81983d3da0c8562b01616f12e8d548"
+_PIN_TMUX_CONTINUUM_SHA="0698e8f4b17d6454c71bf5212895ec055c578da0"
+_PIN_TMUX_FZF_SHA="e5f427e9dcf180ca92e2f8af47ba07f644fd4585"
+
+git_clone_pinned() {
+    local url="$1" sha="$2" dest="$3"
+    rm -rf "$dest"
+    mkdir -p "$dest"
+    if git -C "$dest" init -q >/dev/null 2>&1 \
+       && git -C "$dest" remote add origin "$url" >/dev/null 2>&1 \
+       && git -C "$dest" fetch --depth=1 -q origin "$sha" >/dev/null 2>&1 \
+       && git -C "$dest" -c advice.detachedHead=false checkout -q FETCH_HEAD >/dev/null 2>&1 \
+       && [[ "$(git -C "$dest" rev-parse HEAD 2>/dev/null)" == "$sha" ]]; then
+        return 0
+    fi
+    rm -rf "$dest"
+    return 1
+}
+
 common_install_omz() {
     local source_dir="${1:-}"
     if [[ -f "$HOME/.oh-my-zsh/oh-my-zsh.sh" ]]; then
@@ -211,9 +240,9 @@ common_install_omz() {
         cp -a "$source_dir" "$HOME/.oh-my-zsh"
         ok "oh-my-zsh copied from $source_dir"
     else
-        if git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git \
-            "$HOME/.oh-my-zsh" >/dev/null 2>&1; then
-            ok "oh-my-zsh cloned"
+        if git_clone_pinned https://github.com/ohmyzsh/ohmyzsh.git \
+            "$_PIN_OMZ_SHA" "$HOME/.oh-my-zsh"; then
+            ok "oh-my-zsh cloned (pinned)"
         else
             warn "oh-my-zsh clone failed"
             return 1
@@ -224,12 +253,12 @@ common_install_omz() {
 # ── zsh-autosuggestions + zsh-syntax-highlighting plugins ─────────
 # $1 (optional): path to a directory containing both plugins as
 # subdirectories (offline-bundle layout).  When unset, git-clones
-# from upstream.
+# from upstream at pinned 40-hex commit SHAs.
 common_install_zsh_plugins() {
     local source_dir="${1:-}"
     local custom="$HOME/.oh-my-zsh/custom"
     [[ -d "$custom" ]] || return 0   # OMZ not installed; nothing to plug into
-    local plugin repo dest
+    local plugin repo sha dest
     for plugin in zsh-autosuggestions zsh-syntax-highlighting; do
         dest="$custom/plugins/$plugin"
         if [[ -d "$dest" ]]; then
@@ -243,45 +272,56 @@ common_install_zsh_plugins() {
         fi
         case "$plugin" in
             zsh-autosuggestions)
-                repo=https://github.com/zsh-users/zsh-autosuggestions ;;
+                repo=https://github.com/zsh-users/zsh-autosuggestions.git
+                sha="$_PIN_ZSH_AUTOSUGGEST_SHA" ;;
             zsh-syntax-highlighting)
-                repo=https://github.com/zsh-users/zsh-syntax-highlighting ;;
+                repo=https://github.com/zsh-users/zsh-syntax-highlighting.git
+                sha="$_PIN_ZSH_SYNTAX_SHA" ;;
         esac
-        if git clone --depth=1 "$repo" "$dest" >/dev/null 2>&1; then
-            ok "$plugin cloned"
+        if git_clone_pinned "$repo" "$sha" "$dest"; then
+            ok "$plugin cloned (pinned)"
         else
             warn "$plugin clone failed"
         fi
     done
 }
 
-# ── tmux plugin manager (tpm) ─────────────────────────────────────
-# $1 (optional): existing tpm checkout to copy from.
-# Always runs `tpm/bin/install_plugins` afterwards so users don't sit
-# at first attach watching plugins install.
+# ── tmux plugin manager (tpm) + pinned tmux plugins ──────────────
+# $1 (optional): existing tpm checkout (or plugins parent dir) to copy from.
+# Clones tpm + all 5 plugins at pinned 40-hex SHAs directly instead of
+# executing remote `tpm/bin/install_plugins`.
 common_install_tpm() {
     local source_dir="${1:-}"
-    if [[ ! -d "$HOME/.tmux/plugins/tpm" ]]; then
-        mkdir -p "$HOME/.tmux/plugins"
-        if [[ -n "$source_dir" && -d "$source_dir" ]]; then
-            cp -a "$source_dir" "$HOME/.tmux/plugins/tpm"
-            ok "tpm copied from $source_dir"
-        else
-            if git clone --depth=1 https://github.com/tmux-plugins/tpm \
-                "$HOME/.tmux/plugins/tpm" >/dev/null 2>&1; then
-                ok "tpm cloned"
-            else
-                warn "tpm clone failed — tmux plugins won't auto-install"
-                return 1
-            fi
+    local pdir="$HOME/.tmux/plugins"
+    mkdir -p "$pdir"
+    local spec name url sha dest
+    for spec in \
+        "tpm|https://github.com/tmux-plugins/tpm.git|${_PIN_TPM_SHA}" \
+        "tmux-sensible|https://github.com/tmux-plugins/tmux-sensible.git|${_PIN_TMUX_SENSIBLE_SHA}" \
+        "tmux-yank|https://github.com/tmux-plugins/tmux-yank.git|${_PIN_TMUX_YANK_SHA}" \
+        "tmux-resurrect|https://github.com/tmux-plugins/tmux-resurrect.git|${_PIN_TMUX_RESURRECT_SHA}" \
+        "tmux-continuum|https://github.com/tmux-plugins/tmux-continuum.git|${_PIN_TMUX_CONTINUUM_SHA}" \
+        "tmux-fzf|https://github.com/sainnhe/tmux-fzf.git|${_PIN_TMUX_FZF_SHA}"; do
+        IFS='|' read -r name url sha <<< "$spec"
+        dest="$pdir/$name"
+        if [[ -d "$dest" ]]; then
+            ok "tmux plugin $name already present"
+            continue
         fi
-    else
-        ok "tpm already present"
-    fi
-    TMUX_PLUGIN_MANAGER_PATH="$HOME/.tmux/plugins" \
-        "$HOME/.tmux/plugins/tpm/bin/install_plugins" >/dev/null 2>&1 \
-        && ok "tmux plugins synced" \
-        || warn "tmux plugin install warnings (non-fatal)"
+        if [[ "$name" == "tpm" && -n "$source_dir" && -d "$source_dir" && -f "$source_dir/tpm" ]]; then
+            cp -a "$source_dir" "$dest"
+            ok "tpm copied from $source_dir"
+        elif [[ -n "$source_dir" && -d "$source_dir/$name" ]]; then
+            cp -a "$source_dir/$name" "$dest"
+            ok "tmux plugin $name copied from bundle"
+        elif (( ${OFFLINE:-0} )); then
+            warn "tmux plugin $name missing from offline bundle ($source_dir) — skipping network fetch"
+        elif git_clone_pinned "$url" "$sha" "$dest"; then
+            ok "tmux plugin $name cloned (pinned)"
+        else
+            warn "tmux plugin $name clone failed"
+        fi
+    done
 }
 
 # ── neovim plugin pre-sync ─────────────────────────────────────────

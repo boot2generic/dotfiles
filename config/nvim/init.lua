@@ -44,7 +44,10 @@ opt.signcolumn     = "yes"   -- always show sign column (no layout shift)
 opt.splitbelow     = true    -- new horizontal split goes below
 opt.splitright     = true    -- new vertical split goes right
 
-opt.clipboard      = "unnamedplus"  -- use system clipboard
+-- Deliberately NOT setting `opt.clipboard = "unnamedplus"`: syncing every
+-- dd/x/c delete to the Wayland clipboard wakes clipboard-autoclear.sh on
+-- every edit and leaks deleted code snippets.  Use <leader>y / <leader>p
+-- below for explicit system-clipboard copies/pastes.
 opt.undofile       = true           -- persistent undo history
 opt.updatetime     = 250            -- faster CursorHold / gitsigns refresh
 opt.timeoutlen     = 300            -- which-key popup delay
@@ -252,8 +255,9 @@ require("lazy").setup({
     "neovim/nvim-lspconfig",
     tag = "v1.8.0",
     dependencies = {
-      -- Mason: auto-install language servers
-      { "williamboman/mason.nvim", tag = "v1.11.0", config = true },
+      -- Mason: auto-install language servers (append PATH so project Nix
+      -- dev-shell LSP binaries always take precedence over Mason's globals)
+      { "williamboman/mason.nvim", tag = "v1.11.0", opts = { PATH = "append" } },
       { "williamboman/mason-lspconfig.nvim", tag = "v1.32.0" },
       -- Progress notifications for LSP loading
       { "j-hui/fidget.nvim", opts = {} },
@@ -279,10 +283,18 @@ require("lazy").setup({
 
       local servers = {
         "pyright", "clangd", "rust_analyzer", "lua_ls",
-        "intelephense", "html", "jsonls", "yamlls",
+        "intelephense", "html", "jsonls", "yamlls", "ts_ls",
       }
       for _, name in ipairs(servers) do
-        lsp[name].setup({ capabilities = capabilities })
+        local opts = { capabilities = capabilities }
+        if name == "lua_ls" then
+          opts.settings = {
+            Lua = {
+              diagnostics = { globals = { "vim" } },
+            },
+          }
+        end
+        lsp[name].setup(opts)
       end
 
       -- Diagnostic display
@@ -299,6 +311,11 @@ require("lazy").setup({
           local map = function(keys, fn, desc)
             vim.keymap.set("n", keys, fn, { buffer = buf, desc = desc })
           end
+          -- Clear Neovim 0.10 default grn/gra/grr maps if present so `gr`
+          -- responds instantaneously without waiting for timeoutlen.
+          pcall(vim.keymap.del, "n", "grn")
+          pcall(vim.keymap.del, "n", "gra")
+          pcall(vim.keymap.del, "n", "grr")
           map("gd",         vim.lsp.buf.definition,      "Go to definition")
           map("gD",         vim.lsp.buf.declaration,     "Go to declaration")
           map("gr",         vim.lsp.buf.references,      "References")
@@ -404,7 +421,7 @@ require("lazy").setup({
           untracked    = { text = "▎" },
         },
         on_attach = function(buf)
-          local gs = package.loaded.gitsigns
+          local gs = require("gitsigns")
           vim.keymap.set("n", "]g", gs.next_hunk,  { buffer = buf, desc = "Next hunk" })
           vim.keymap.set("n", "[g", gs.prev_hunk,  { buffer = buf, desc = "Prev hunk" })
           vim.keymap.set("n", "<leader>gb", gs.blame_line, { buffer = buf, desc = "Git blame" })
@@ -479,6 +496,12 @@ require("lazy").setup({
 local map = function(mode, lhs, rhs, desc)
   vim.keymap.set(mode, lhs, rhs, { silent = true, desc = desc })
 end
+
+-- Explicit system-clipboard yank/paste (+ register)
+map({ "n", "v" }, "<leader>y", '"+y', "Yank to system clipboard")
+map("n",          "<leader>Y", '"+Y', "Yank line to system clipboard")
+map({ "n", "v" }, "<leader>p", '"+p', "Paste from system clipboard")
+map({ "n", "v" }, "<leader>P", '"+P', "Paste before from system clipboard")
 
 -- File operations
 map("n", "<leader>w",  "<cmd>w<CR>",   "Save file")

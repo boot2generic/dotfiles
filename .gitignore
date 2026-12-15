@@ -68,3 +68,11 @@ bundle/
 
 # agent research/scratch area (fetched sources, notes, test harness)
 .research/
+
+# Local host troubleshooting / recovery helpers
+/diagnostic.sh
+/fix-wayland.sh
+/preflight-wayland.sh
+
+# Per-machine runtime app install lockfiles (live in ~/.local/state/dotfiles/locks)
+config/apps/.locks/

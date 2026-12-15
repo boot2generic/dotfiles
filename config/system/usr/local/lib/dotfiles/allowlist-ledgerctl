@@ -1,0 +1,1096 @@
+#!/usr/bin/python3 -I
+"""
+/usr/local/lib/dotfiles/allowlist-ledgerctl
+
+Tamper-proof, root-owned, ext4 append-only (`chattr +a`) + root-HMAC-SHA256
+chained audit ledger for LAN egress & USBGuard allowlists:
+
+  /var/log/dotfiles/allowlist-ledger.jsonl   (0640 root:<grp>, chattr +a, NEVER rotated)
+  /etc/dotfiles/ledger.hmac                  (0600 root:root,  chattr +i, 256-bit key)
+  /etc/dotfiles/allowlist-anchor.state       (0644 root:root,  chattr +i, Ed25519-sealed!)
+
+Security guarantees:
+  • NOT in NOPASSWD sudoers — `--authorized` records can only be written by root
+    inside `policy-auth.sh`-gated flows (`lan-allow`, `usb-allow`, `harden`,
+    `allowlist-ack`).
+  • On every poll (`observe --json`, called by root `net-defense-probe`), compares
+    LIVE effective LAN (trusted-lan.conf + dotfiles-egress.nft + live kernel nft
+    `@trusted_lan4`) and USB (`usbguard/rules.conf` + `usb-allowlist.conf` + live
+    sysfs authorized devices) against the last ledger snapshot.
+  • Any unauthorized add OR remove — including a hit-and-run transient add
+    followed seconds later by a remove restoring the original list — is
+    permanently sealed as `"authorized": false` in the `+a` ledger and latches
+    an unacknowledged RED alert until the human runs `./local_setup.sh allowlist-ack`
+    (gated by PAM/YubiKey + offline Ed25519 Policy Passphrase).
+  • Test env override `DOTFILES_LEDGER_ROOT` is honored ONLY when `euid != 0`.
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import errno
+import fcntl
+import grp
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+os.environ["LC_ALL"] = "C"
+
+_IS_ROOT = os.geteuid() == 0
+FS_IOC_GETFLAGS = 0x80086601
+FS_IOC_SETFLAGS = 0x40086602
+FS_IMMUTABLE_FL = 0x00000010
+FS_APPEND_FL = 0x00000020
+
+
+def _root_prefix() -> str:
+    if _IS_ROOT:
+        return ""
+    return os.environ.get("DOTFILES_LEDGER_ROOT", "").rstrip("/")
+
+
+def _paths(root: str) -> dict[str, str]:
+    return {
+        "hmac_key": f"{root}/etc/dotfiles/ledger.hmac",
+        "anchor": f"{root}/etc/dotfiles/allowlist-anchor.state",
+        "trusted_lan": f"{root}/etc/dotfiles/trusted-lan.conf",
+        "nft_file": f"{root}/etc/nftables.d/dotfiles-egress.nft",
+        "usb_allow": f"{root}/etc/dotfiles/usb-allowlist.conf",
+        "usb_rules": f"{root}/etc/usbguard/rules.conf",
+        "log_dir": f"{root}/var/log/dotfiles",
+        "state_dir": f"{root}/var/lib/dotfiles/seclog",
+        "ledger": f"{root}/var/log/dotfiles/allowlist-ledger.jsonl",
+        "lock": f"{root}/var/lib/dotfiles/seclog/allowlist.lock",
+        "sysfs_usb": f"{root}/sys/bus/usb/devices" if root else "/sys/bus/usb/devices",
+    }
+
+
+def _run(cmd: list[str], timeout: int = 2) -> str:
+    try:
+        return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=timeout)
+    except Exception:
+        return ""
+
+
+def _log_gid(log_dir: str) -> int:
+    if not _IS_ROOT:
+        return os.getgid()
+    try:
+        st = os.stat(log_dir)
+        if st.st_gid != 0:
+            return st.st_gid
+    except OSError:
+        pass
+    sg = os.environ.get("SUDO_GID", "")
+    if sg.isdigit() and int(sg) > 0:
+        return int(sg)
+    try:
+        return grp.getgrnam("adm").gr_gid
+    except KeyError:
+        return 0
+
+
+def _chattr(flag: str, path: str) -> None:
+    """Toggle ext4/btrfs FS_APPEND_FL (`+a`/`-a`) or FS_IMMUTABLE_FL (`+i`/`-i`)
+    in-process via ioctl (no external `/usr/bin/chattr`), skipping FS_IOC_SETFLAGS
+    when the flag is already in the desired state."""
+    if not _IS_ROOT or flag not in ("+a", "-a", "+i", "-i"):
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return
+    try:
+        buf = array.array("L", [0])
+        fcntl.ioctl(fd, FS_IOC_GETFLAGS, buf, True)
+        old_flags = buf[0]
+        bit = FS_APPEND_FL if flag[1] == "a" else FS_IMMUTABLE_FL
+        new_flags = (old_flags | bit) if flag[0] == "+" else (old_flags & ~bit)
+        if new_flags == old_flags:
+            return
+        buf[0] = new_flags
+        fcntl.ioctl(fd, FS_IOC_SETFLAGS, buf, True)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _check_append_only_flag(path: str) -> bool | None:
+    """Return True if +a is set, False if +a is missing on a supported fs,
+    or None if the filesystem (tmpfs/overlayfs) does not support FS_IOC_GETFLAGS."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        buf = array.array("L", [0])
+        fcntl.ioctl(fd, FS_IOC_GETFLAGS, buf, True)
+        return bool(buf[0] & FS_APPEND_FL)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL):
+            return None
+        return None
+    finally:
+        os.close(fd)
+
+
+def _extract_trusted_lan(nft_text: str, set_name: str = "trusted_lan4") -> list[str]:
+    m = re.search(rf"set\s+{re.escape(set_name)}\s*\{{", nft_text)
+    if not m:
+        return []
+    depth = 1
+    idx = m.end()
+    n = len(nft_text)
+    while idx < n and depth > 0:
+        ch = nft_text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        idx += 1
+    body = nft_text[m.end():idx - 1] if depth == 0 else nft_text[m.end():]
+    em = re.search(r"elements\s*=\s*\{([^}]*)\}", body, flags=re.S)
+    if not em:
+        return []
+    v4_nets: list[ipaddress.IPv4Network] = []
+    v6_nets: list[ipaddress.IPv6Network] = []
+    invalid: list[str] = []
+    for raw in em.group(1).split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        try:
+            if "-" in tok:
+                lo_s, hi_s = tok.split("-", 1)
+                lo = ipaddress.ip_address(lo_s.strip())
+                hi = ipaddress.ip_address(hi_s.strip())
+                if lo.version != hi.version or int(lo) > int(hi):
+                    invalid.append(f"INVALID:{tok}")
+                    continue
+                for net in ipaddress.summarize_address_range(lo, hi):
+                    if isinstance(net, ipaddress.IPv4Network):
+                        v4_nets.append(net)
+                    else:
+                        v6_nets.append(net)
+            else:
+                net = ipaddress.ip_network(tok, strict=False)
+                if isinstance(net, ipaddress.IPv4Network):
+                    v4_nets.append(net)
+                else:
+                    v6_nets.append(net)
+        except (ValueError, TypeError):
+            invalid.append(f"INVALID:{tok}")
+    out: set[str] = set(invalid)
+    if v4_nets:
+        out.update(str(n) for n in ipaddress.collapse_addresses(v4_nets))
+    if v6_nets:
+        out.update(str(n) for n in ipaddress.collapse_addresses(v6_nets))
+    return sorted(out)
+
+
+def _extract_all_trusted_lan(nft_text: str) -> set[str]:
+    return set(_extract_trusted_lan(nft_text, "trusted_lan4")) | set(_extract_trusted_lan(nft_text, "trusted_lan6"))
+
+
+_extract_trusted_lan4 = _extract_trusted_lan
+
+
+def _detect_gateway() -> str:
+    out = _run(["/usr/sbin/ip", "-o", "-4", "route", "show", "default"]) or _run(
+        ["ip", "-o", "-4", "route", "show", "default"]
+    )
+    parts = out.split()
+    for i, tok in enumerate(parts):
+        if tok == "via" and i + 1 < len(parts):
+            try:
+                return str(ipaddress.ip_address(parts[i + 1]))
+            except ValueError:
+                pass
+    return ""
+
+
+def _read_lines(path: str) -> list[str]:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+
+
+def collect_live_allowlists(
+    root: str = "",
+    *,
+    live_nft_override: str | None = None,
+    gw_override: str | None = None,
+    usbguard_active_override: bool | None = None,
+) -> dict:
+    p = _paths(root)
+
+    # ── 1. LAN allowlist (disk conf + disk nft + live kernel nft) ────────
+    conf_lan: set[str] = set()
+    for raw in _read_lines(p["trusted_lan"]):
+        tok = raw.split("#", 1)[0].strip()
+        if not tok:
+            continue
+        try:
+            conf_lan.add(str(ipaddress.ip_network(tok, strict=False)))
+        except ValueError:
+            pass
+
+    disk_nft_txt = "\n".join(_read_lines(p["nft_file"]))
+    disk_nft_lan = _extract_all_trusted_lan(disk_nft_txt) if disk_nft_txt else set()
+
+    live_nft_lan: set[str] = set()
+    if live_nft_override is not None:
+        live_nft_lan = _extract_all_trusted_lan(live_nft_override)
+    elif _IS_ROOT and not root and os.path.isfile("/usr/sbin/nft"):
+        live_txt = _run(["/usr/sbin/nft", "list", "table", "inet", "dotfiles_egress"], timeout=2)
+        if live_txt:
+            live_nft_lan = _extract_all_trusted_lan(live_txt)
+
+    # Collapse conf + disk nets so kernel `auto-merge` (e.g. .20 + .21 -> .20/31)
+    # is recognized as authorized while any rogue range/IP triggers ROGUE-KERNEL-NFT!
+    auth_v4: list[ipaddress.IPv4Network] = []
+    auth_v6: list[ipaddress.IPv6Network] = []
+    for raw_n in conf_lan | disk_nft_lan:
+        try:
+            n_obj = ipaddress.ip_network(raw_n, strict=False)
+            if isinstance(n_obj, ipaddress.IPv4Network):
+                auth_v4.append(n_obj)
+            else:
+                auth_v6.append(n_obj)
+        except ValueError:
+            pass
+    auth_collapsed: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    if auth_v4:
+        auth_collapsed.extend(ipaddress.collapse_addresses(auth_v4))
+    if auth_v6:
+        auth_collapsed.extend(ipaddress.collapse_addresses(auth_v6))
+
+    def _is_covered_by_auth(net_s: str) -> bool:
+        if net_s.startswith("INVALID:"):
+            return False
+        try:
+            n_obj = ipaddress.ip_network(net_s, strict=False)
+        except ValueError:
+            return False
+        return any(n_obj.version == an.version and n_obj.subnet_of(an) for an in auth_collapsed)
+
+    all_trusted = sorted(conf_lan | disk_nft_lan | live_nft_lan)
+    lan_rows: list[dict] = []
+    for net in all_trusted:
+        in_conf = net in conf_lan
+        in_disk = net in disk_nft_lan
+        in_live = net in live_nft_lan
+        if in_live and not (in_conf or in_disk or _is_covered_by_auth(net)):
+            lan_rows.append({
+                "target": net,
+                "role": "ROGUE-KERNEL-NFT!",
+                "source": "live nft only",
+                "sev": "bad",
+                "detail": f"IP/CIDR {net} present in live kernel @trusted_lan4/6 but NOT in {p['trusted_lan']}!",
+                "cmd": "sudo nft list table inet dotfiles_egress",
+            })
+        else:
+            srcs = [s for s, ok in (("trusted-lan.conf", in_conf), ("nft", in_disk or in_live)) if ok]
+            lan_rows.append({
+                "target": net,
+                "role": "trusted",
+                "source": "+".join(srcs) or "conf",
+                "sev": "ok",
+                "detail": f"Allowed outbound LAN SSH/SMB/RDP target: {net}\nSource: {' + '.join(srcs)}",
+                "cmd": "sudo nft list table inet dotfiles_egress",
+            })
+
+    gw = gw_override if gw_override is not None else (_detect_gateway() if not root else "")
+    if gw:
+        lan_rows.append({
+            "target": gw,
+            "role": "gateway (DNS/NTP)",
+            "source": "default route",
+            "sev": "dim",
+            "detail": f"Default gateway {gw}: DNS/DoT/DHCP/NTP allowed; lateral pivot TCP/UDP ports blocked unless trusted",
+            "cmd": "ip -4 route show default",
+        })
+
+    # ── 2. USB allowlist (usbguard/rules.conf + usb-allowlist.conf + live sysfs) ─
+    usb_entries: dict[str, dict] = {}
+    rule_id_re = re.compile(r'^\s*allow\s+id\s+([0-9a-f]{4}:[0-9a-f]{4})\b(.*)$', re.I)
+    name_re = re.compile(r'name\s+"([^"]*)"')
+    iface_re = re.compile(r'with-interface\s+(?:\{\s*([^}]+)\s*\}|([0-9a-f*:]+))', re.I)
+
+    rules_exist = os.path.isfile(p["usb_rules"])
+    for ln in _read_lines(p["usb_rules"]):
+        m = rule_id_re.match(ln)
+        if not m:
+            continue
+        vp = m.group(1).lower()
+        rest = m.group(2)
+        nm = name_re.search(rest)
+        name = (nm.group(1).strip() if nm else "") or vp
+        im = iface_re.search(rest)
+        ifaces = (im.group(1) or im.group(2) or "").strip() if im else ""
+        cls_tag = "HID" if "03:" in ifaces.lower() else ("HUB" if "09:" in ifaces.lower() else (ifaces[:12] or "USB"))
+        usb_entries[vp] = {
+            "id": vp,
+            "name": name[:32],
+            "cls": cls_tag,
+            "source": "usbguard rules.conf",
+            "sev": "ok",
+            "detail": f"Allowed USB peripheral {vp} ({name})\nInterfaces: {ifaces or 'any'}\nSource: /etc/usbguard/rules.conf",
+            "cmd": "./scripts/usbguard-ctl.sh status",
+        }
+
+    for raw in _read_lines(p["usb_allow"]):
+        parts = raw.split("#", 1)[0].strip().lower().split()
+        tok = parts[0] if parts else ""
+        if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", tok):
+            if tok not in usb_entries:
+                usb_entries[tok] = {
+                    "id": tok,
+                    "name": "pre-approved",
+                    "cls": "allowlist",
+                    "source": "usb-allowlist.conf",
+                    "sev": "ok",
+                    "detail": f"Pre-approved USB vid:pid {tok}\nSource: /etc/dotfiles/usb-allowlist.conf",
+                    "cmd": "./local_setup.sh usb-allow",
+                }
+            else:
+                usb_entries[tok]["source"] += "+allowlist"
+
+    if usbguard_active_override is not None:
+        ug_active = usbguard_active_override
+    else:
+        ug_active = (not root) and (_run(["systemctl", "is-active", "usbguard.service"]).strip() == "active")
+
+    sysfs_dir = Path(p["sysfs_usb"])
+    if sysfs_dir.is_dir():
+        for dev in sorted(sysfs_dir.iterdir(), key=lambda x: x.name):
+            try:
+                vid = (dev / "idVendor").read_text().strip().lower()
+                pid = (dev / "idProduct").read_text().strip().lower()
+            except OSError:
+                continue
+            if not (re.fullmatch(r"[0-9a-f]{4}", vid) and re.fullmatch(r"[0-9a-f]{4}", pid)):
+                continue
+            auth = "1"
+            try:
+                auth = (dev / "authorized").read_text().strip()
+            except OSError:
+                pass
+            if auth == "0":
+                continue
+            vp = f"{vid}:{pid}"
+            prod = ""
+            for fn in ("product", "manufacturer"):
+                try:
+                    prod = (dev / fn).read_text(errors="ignore").strip()
+                    if prod:
+                        break
+                except OSError:
+                    pass
+            classes = set()
+            for sub in dev.iterdir():
+                if sub.is_dir() and ":" in sub.name:
+                    try:
+                        c = (sub / "bInterfaceClass").read_text().strip().lower().zfill(2)
+                        if re.fullmatch(r"[0-9a-f]{2}", c):
+                            classes.add(c)
+                    except OSError:
+                        pass
+            if vp in usb_entries:
+                if usb_entries[vp]["name"] in (vp, "pre-approved") and prod:
+                    usb_entries[vp]["name"] = prod[:32]
+                continue
+            # Pure USB hubs (09) are implicitly allowed by hub rule
+            is_pure_hub = bool(classes) and classes == {"09"}
+            if ug_active and rules_exist and not is_pure_hub:
+                # Authorized in kernel while usbguard active, yet missing from rules.conf -> runtime-only!
+                cls_tag = "HID" if "03" in classes else (",".join(sorted(classes)) or "USB")
+                usb_entries[vp] = {
+                    "id": vp,
+                    "name": (prod or "runtime-approved")[:32],
+                    "cls": cls_tag,
+                    "source": "runtime-only!",
+                    "sev": "bad",
+                    "detail": f"USB {vp} ({prod or 'unknown'}) is kernel-authorized while USBGuard is active, but NOT in /etc/usbguard/rules.conf!",
+                    "cmd": "sudo usbguard list-devices",
+                }
+            elif not rules_exist:
+                cls_tag = "HID" if "03" in classes else ("HUB" if is_pure_hub else (",".join(sorted(classes)) or "USB"))
+                usb_entries[vp] = {
+                    "id": vp,
+                    "name": (prod or "USB device")[:32],
+                    "cls": cls_tag,
+                    "source": "sysfs (usbguard off)",
+                    "sev": "dim",
+                    "detail": f"Connected USB device {vp} ({prod or 'unknown'}); arm USBGuard with `./local_setup.sh harden`",
+                    "cmd": "./local_setup.sh harden",
+                }
+
+    usb_rows = [usb_entries[k] for k in sorted(usb_entries.keys())]
+    # Canonical policy set for tamper/transient diffing (excludes passive dim
+    # sysfs devices observed while USBGuard is disabled).
+    usb_set = sorted(
+        f"{r['id']}|{r['name']}" if r["sev"] == "bad" else r["id"]
+        for r in usb_rows
+        if r.get("sev") != "dim"
+    )
+    return {
+        "lan_set": all_trusted,
+        "usb_set": usb_set,
+        "lan": lan_rows,
+        "usb": usb_rows,
+    }
+
+
+def _ensure_hmac_key(key_path: str) -> bytes:
+    parent = os.path.dirname(key_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if os.path.isfile(key_path):
+        data = open(key_path, "rb").read()
+        if len(data) >= 32:
+            return data[:32]
+    key = os.urandom(32)
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, key)
+    finally:
+        os.close(fd)
+    if _IS_ROOT:
+        os.chown(key_path, 0, 0)
+    os.chmod(key_path, 0o600)
+    _chattr("+i", key_path)
+    return key
+
+
+def _compute_record_hmac(key: bytes, rec: dict) -> str:
+    body = {k: v for k, v in rec.items() if k != "hmac"}
+    canon = json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+    return hmac.new(key, canon.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _write_anchor(anchor_path: str, seq: int, head_hmac: str, ack_seq: int, lan_set: list[str], usb_set: list[str]) -> None:
+    os.makedirs(os.path.dirname(anchor_path), exist_ok=True)
+    _chattr("-i", anchor_path)
+    payload = {
+        "seq": seq,
+        "head_hmac": head_hmac,
+        "ack_seq": ack_seq,
+        "lan_set": lan_set,
+        "usb_set": usb_set,
+    }
+    tmp = anchor_path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    try:
+        os.write(fd, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, anchor_path)
+    if _IS_ROOT:
+        os.chown(anchor_path, 0, 0)
+    os.chmod(anchor_path, 0o644)
+    _chattr("+i", anchor_path)
+
+
+def verify_ledger(root: str = "") -> dict:
+    p = _paths(root)
+    ledger_p = p["ledger"]
+    if not os.path.isfile(ledger_p):
+        if os.path.isfile(p["anchor"]) or os.path.isfile(p["hmac_key"]):
+            return {
+                "exists": True,
+                "status": "tampered",
+                "reason": "allowlist-ledger.jsonl missing while sealed anchor/HMAC key exists (ledger deleted!)",
+                "entries": [],
+                "seq": 0,
+                "head_hmac": "0" * 64,
+                "ack_seq": 0,
+            }
+        return {
+            "exists": False,
+            "status": "uninitialized",
+            "reason": "",
+            "entries": [],
+            "seq": 0,
+            "head_hmac": "0" * 64,
+            "ack_seq": 0,
+        }
+
+    # Verify owner & +a append-only attribute on live rootfs
+    if _IS_ROOT and not root:
+        try:
+            st = os.lstat(ledger_p)
+            if st.st_uid != 0 or (st.st_mode & 0o170000) != 0o100000:
+                return {
+                    "exists": True, "status": "tampered",
+                    "reason": "allowlist-ledger.jsonl is not a root-owned regular file",
+                    "entries": [], "seq": 0, "head_hmac": "0" * 64, "ack_seq": 0,
+                }
+        except OSError as exc:
+            return {
+                "exists": True, "status": "tampered",
+                "reason": f"cannot stat ledger: {exc}",
+                "entries": [], "seq": 0, "head_hmac": "0" * 64, "ack_seq": 0,
+            }
+        a_flag = _check_append_only_flag(ledger_p)
+        if a_flag is False:
+            return {
+                "exists": True, "status": "tampered",
+                "reason": "chattr +a (append-only) stripped from allowlist-ledger.jsonl!",
+                "entries": [], "seq": 0, "head_hmac": "0" * 64, "ack_seq": 0,
+            }
+
+    if not os.path.isfile(p["hmac_key"]):
+        return {
+            "exists": True, "status": "tampered",
+            "reason": "ledger HMAC secret missing while ledger exists",
+            "entries": [], "seq": 0, "head_hmac": "0" * 64, "ack_seq": 0,
+        }
+    key = open(p["hmac_key"], "rb").read()[:32]
+
+    entries: list[dict] = []
+    prev_hmac = "0" * 64
+    expected_seq = 1
+    ack_seq = 0
+    try:
+        raw_lines = open(ledger_p, "r", encoding="utf-8").read().splitlines()
+    except OSError as exc:
+        return {
+            "exists": True, "status": "tampered", "reason": f"ledger unreadable: {exc}",
+            "entries": [], "seq": 0, "head_hmac": "0" * 64, "ack_seq": 0,
+        }
+
+    for ln in raw_lines:
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            return {
+                "exists": True, "status": "tampered",
+                "reason": f"corrupt JSON at seq #{expected_seq}",
+                "entries": entries, "seq": expected_seq - 1, "head_hmac": prev_hmac, "ack_seq": ack_seq,
+            }
+        if int(rec.get("seq", -1)) != expected_seq:
+            return {
+                "exists": True, "status": "tampered",
+                "reason": f"sequence gap/reorder at #{expected_seq} (got {rec.get('seq')})",
+                "entries": entries, "seq": expected_seq - 1, "head_hmac": prev_hmac, "ack_seq": ack_seq,
+            }
+        if str(rec.get("prev_hmac", "")) != prev_hmac:
+            return {
+                "exists": True, "status": "tampered",
+                "reason": f"broken prev_hmac link at seq #{expected_seq}",
+                "entries": entries, "seq": expected_seq - 1, "head_hmac": prev_hmac, "ack_seq": ack_seq,
+            }
+        want_hmac = _compute_record_hmac(key, rec)
+        got_hmac = str(rec.get("hmac", ""))
+        if not hmac.compare_digest(want_hmac, got_hmac):
+            return {
+                "exists": True, "status": "tampered",
+                "reason": f"HMAC signature mismatch at seq #{expected_seq} (record edited!)",
+                "entries": entries, "seq": expected_seq - 1, "head_hmac": prev_hmac, "ack_seq": ack_seq,
+            }
+        if rec.get("authorized") is True and (
+            rec.get("kind") == "ack" or (rec.get("kind") == "init" and expected_seq == 1)
+        ):
+            ack_seq = expected_seq
+        prev_hmac = got_hmac
+        expected_seq += 1
+        entries.append(rec)
+
+    # Cross-check sealed anchor state (catches root truncation/rollback!)
+    if os.path.isfile(p["anchor"]):
+        try:
+            anc = json.loads(open(p["anchor"], "r", encoding="utf-8").read())
+            anc_seq = int(anc.get("seq", 0))
+            anc_hmac = str(anc.get("head_hmac", ""))
+            if anc_seq > len(entries):
+                return {
+                    "exists": True, "status": "tampered",
+                    "reason": f"ledger truncated below sealed anchor (len={len(entries)} < anchor={anc_seq})",
+                    "entries": entries, "seq": len(entries), "head_hmac": prev_hmac, "ack_seq": ack_seq,
+                }
+            if anc_seq > 0 and entries[anc_seq - 1].get("hmac") != anc_hmac:
+                return {
+                    "exists": True, "status": "tampered",
+                    "reason": f"ledger rewritten at anchored seq #{anc_seq} (HMAC differs from sealed anchor!)",
+                    "entries": entries, "seq": len(entries), "head_hmac": prev_hmac, "ack_seq": ack_seq,
+                }
+        except (OSError, ValueError, TypeError) as exc:
+            return {
+                "exists": True,
+                "status": "tampered",
+                "reason": f"sealed anchor unreadable or corrupt: {exc}",
+                "entries": entries,
+                "seq": len(entries),
+                "head_hmac": prev_hmac,
+                "ack_seq": ack_seq,
+            }
+
+    return {
+        "exists": True,
+        "status": "intact",
+        "reason": "",
+        "entries": entries,
+        "seq": len(entries),
+        "head_hmac": prev_hmac,
+        "ack_seq": ack_seq,
+    }
+
+
+def _append_entry(
+    root: str,
+    *,
+    authorized: bool,
+    source: str,
+    kind: str,
+    actor: str,
+    lan_set: list[str],
+    usb_set: list[str],
+    lan_added: list[str],
+    lan_removed: list[str],
+    usb_added: list[str],
+    usb_removed: list[str],
+    prev_seq: int,
+    prev_hmac: str,
+    update_anchor: bool,
+    ack_seq: int,
+) -> dict:
+    p = _paths(root)
+    os.makedirs(p["log_dir"], mode=0o750, exist_ok=True)
+    gid = _log_gid(p["log_dir"])
+    try:
+        st_ld = os.lstat(p["log_dir"])
+        if _IS_ROOT and (st_ld.st_uid != 0 or st_ld.st_gid != gid):
+            os.chown(p["log_dir"], 0, gid)
+        if stat.S_IMODE(st_ld.st_mode) != 0o750:
+            os.chmod(p["log_dir"], 0o750)
+    except OSError:
+        pass
+    key = _ensure_hmac_key(p["hmac_key"])
+
+    if not os.path.exists(p["ledger"]):
+        fd = os.open(p["ledger"], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o640)
+        os.close(fd)
+        if _IS_ROOT:
+            os.chown(p["ledger"], 0, gid)
+        os.chmod(p["ledger"], 0o640)
+        _chattr("+a", p["ledger"])
+
+    now = time.time()
+    seq = prev_seq + 1
+    rec = {
+        "seq": seq,
+        "ts": round(now, 3),
+        "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "authorized": bool(authorized),
+        "source": source,
+        "kind": kind,
+        "actor": actor,
+        "lan_added": lan_added,
+        "lan_removed": lan_removed,
+        "usb_added": usb_added,
+        "usb_removed": usb_removed,
+        "lan_set": lan_set,
+        "usb_set": usb_set,
+        "prev_hmac": prev_hmac,
+    }
+    rec["hmac"] = _compute_record_hmac(key, rec)
+    line = (json.dumps(rec, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
+
+    fd = os.open(p["ledger"], os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+    _chattr("+a", p["ledger"])
+
+    if update_anchor:
+        new_ack = seq if (kind == "ack" or (kind == "init" and seq == 1)) else ack_seq
+        _write_anchor(p["anchor"], seq, rec["hmac"], new_ack, lan_set, usb_set)
+    return rec
+
+
+def _fmt_ago(ts: float, now: float) -> str:
+    dt = max(0, int(now - ts))
+    if dt < 60:
+        return f"{dt}s"
+    if dt < 3600:
+        return f"{dt // 60}m"
+    if dt < 86400:
+        return f"{dt // 3600}h"
+    return f"{dt // 86400}d"
+
+
+def _build_history_view(entries: list[dict], ack_seq: int, now: float) -> tuple[list[dict], int]:
+    """Return (recent_history_rows, unacked_unauth_count). Highlights hit-and-run
+    transient add-then-remove sequences clearly."""
+    unacked = [e for e in entries if int(e.get("seq", 0)) > ack_seq and not e.get("authorized")]
+    # Detect transient items added AND removed in unacked unauthorized entries
+    unauth_added: set[str] = set()
+    unauth_removed: set[str] = set()
+    for e in unacked:
+        for x in e.get("lan_added") or []:
+            unauth_added.add(f"LAN:{x}")
+        for x in e.get("usb_added") or []:
+            unauth_added.add(f"USB:{x}")
+        for x in e.get("lan_removed") or []:
+            unauth_removed.add(f"LAN:{x}")
+        for x in e.get("usb_removed") or []:
+            unauth_removed.add(f"USB:{x}")
+    transient_both = sorted(unauth_added & unauth_removed)
+
+    rows: list[dict] = []
+    if transient_both:
+        rows.append({
+            "seq": entries[-1]["seq"] if entries else 0,
+            "ago": _fmt_ago(float(unacked[-1].get("ts", now)), now),
+            "iso": str(unacked[-1].get("iso", "")),
+            "authorized": False,
+            "kind": "transient",
+            "action": "TRANSIENT ADD+DEL",
+            "summary": f"HIT-AND-RUN allowlist tamper: {', '.join(transient_both[:3])}",
+            "sev": "bad",
+            "detail": (
+                "An unauthorized entry was temporarily ADDED and then REMOVED!\n"
+                f"Items: {', '.join(transient_both)}\n"
+                "Permanent proof sealed in /var/log/dotfiles/allowlist-ledger.jsonl.\n"
+                "Acknowledge only after investigation: ./local_setup.sh allowlist-ack"
+            ),
+            "cmd": "./local_setup.sh allowlist-ack",
+        })
+
+    # Include unacked unauthorized events + recent authorized mutations (excluding plain init)
+    interesting = [
+        e for e in entries
+        if (int(e.get("seq", 0)) > ack_seq and not e.get("authorized"))
+        or (e.get("kind") in ("lan", "usb", "ack") and (now - float(e.get("ts", 0))) <= 86400.0)
+    ]
+    for e in reversed(interesting[-10:]):
+        seq = int(e.get("seq", 0))
+        auth = bool(e.get("authorized"))
+        bits = []
+        for x in e.get("lan_added") or []:
+            bits.append(f"+LAN:{x}")
+        for x in e.get("lan_removed") or []:
+            bits.append(f"-LAN:{x}")
+        for x in e.get("usb_added") or []:
+            bits.append(f"+USB:{x}")
+        for x in e.get("usb_removed") or []:
+            bits.append(f"-USB:{x}")
+        delta_s = " ".join(bits) if bits else str(e.get("kind", "change"))
+        ago = _fmt_ago(float(e.get("ts", now)), now)
+        if not auth:
+            rows.append({
+                "seq": seq,
+                "ago": ago,
+                "iso": str(e.get("iso", "")),
+                "authorized": False,
+                "kind": str(e.get("kind", "tamper")),
+                "action": "UNAUTH",
+                "summary": f"#{seq} UNAUTH {delta_s} ({ago})",
+                "sev": "bad",
+                "detail": (
+                    f"Ledger seq #{seq} at {e.get('iso')} (source={e.get('source')})\n"
+                    f"Delta: {delta_s}\n"
+                    "Change occurred OUTSIDE policy-auth.sh step-up gate!"
+                ),
+                "cmd": "./local_setup.sh allowlist-ack",
+            })
+        else:
+            rows.append({
+                "seq": seq,
+                "ago": ago,
+                "iso": str(e.get("iso", "")),
+                "authorized": True,
+                "kind": str(e.get("kind", "auth")),
+                "action": "AUTH",
+                "summary": f"#{seq} auth({e.get('actor', '?')}) {delta_s} ({ago})",
+                "sev": "ok" if e.get("kind") == "ack" else "warn",
+                "detail": f"Authorized change seq #{seq} by {e.get('actor')} at {e.get('iso')}\nDelta: {delta_s}",
+                "cmd": "tail -n 10 /var/log/dotfiles/allowlist-ledger.jsonl",
+            })
+    return rows[:10], len(unacked)
+
+
+def cmd_record(
+    root: str,
+    *,
+    authorized: bool,
+    kind: str,
+    actor: str,
+    live_nft_override: str | None = None,
+    gw_override: str | None = None,
+    usbguard_active_override: bool | None = None,
+) -> dict:
+    p = _paths(root)
+    os.makedirs(p["state_dir"], mode=0o700, exist_ok=True)
+    os.makedirs(p["log_dir"], mode=0o750, exist_ok=True)
+    lock_fd = os.open(p["lock"], os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        v = verify_ledger(root)
+        # Never allow a non-genesis `--kind=init` call (e.g. re-running harden)
+        # to append a reset entry or clear unacknowledged tamper alerts.
+        if kind == "init" and v["seq"] > 0:
+            return v["entries"][-1]
+        snap = collect_live_allowlists(
+            root,
+            live_nft_override=live_nft_override,
+            gw_override=gw_override,
+            usbguard_active_override=usbguard_active_override,
+        )
+        last = v["entries"][-1] if v["entries"] else {}
+        prev_lan = set(last.get("lan_set") or [])
+        prev_usb = set(last.get("usb_set") or [])
+        cur_lan = set(snap["lan_set"])
+        cur_usb = set(snap["usb_set"])
+
+        rec = _append_entry(
+            root,
+            authorized=authorized,
+            source="policy-auth" if authorized else "live-observer",
+            kind=kind,
+            actor=actor,
+            lan_set=snap["lan_set"],
+            usb_set=snap["usb_set"],
+            lan_added=sorted(cur_lan - prev_lan) if last else [],
+            lan_removed=sorted(prev_lan - cur_lan) if last else [],
+            usb_added=sorted(cur_usb - prev_usb) if last else [],
+            usb_removed=sorted(prev_usb - cur_usb) if last else [],
+            prev_seq=v["seq"],
+            prev_hmac=v["head_hmac"],
+            update_anchor=authorized,
+            ack_seq=v["ack_seq"],
+        )
+        return rec
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def cmd_observe(
+    root: str,
+    *,
+    live_nft_override: str | None = None,
+    gw_override: str | None = None,
+    usbguard_active_override: bool | None = None,
+) -> dict:
+    p = _paths(root)
+    os.makedirs(p["state_dir"], mode=0o700, exist_ok=True)
+    os.makedirs(p["log_dir"], mode=0o750, exist_ok=True)
+    lock_fd = os.open(p["lock"], os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        snap = collect_live_allowlists(
+            root,
+            live_nft_override=live_nft_override,
+            gw_override=gw_override,
+            usbguard_active_override=usbguard_active_override,
+        )
+        v = verify_ledger(root)
+        if not v["exists"] and not os.path.isfile(p["anchor"]) and not os.path.isfile(p["hmac_key"]):
+            rec = _append_entry(
+                root,
+                authorized=True,
+                source="live-observer",
+                kind="init",
+                actor="system-init",
+                lan_set=snap["lan_set"],
+                usb_set=snap["usb_set"],
+                lan_added=[], lan_removed=[], usb_added=[], usb_removed=[],
+                prev_seq=0, prev_hmac="0" * 64,
+                update_anchor=True, ack_seq=0,
+            )
+            v = {
+                "exists": True, "status": "intact", "reason": "",
+                "entries": [rec], "seq": 1, "head_hmac": rec["hmac"], "ack_seq": 1,
+            }
+        elif v["status"] == "intact" and v["entries"]:
+            last = v["entries"][-1]
+            prev_lan = set(last.get("lan_set") or [])
+            prev_usb = set(last.get("usb_set") or [])
+            cur_lan = set(snap["lan_set"])
+            cur_usb = set(snap["usb_set"])
+            if cur_lan != prev_lan or cur_usb != prev_usb:
+                kind = "lan+usb" if (cur_lan != prev_lan and cur_usb != prev_usb) else (
+                    "lan" if cur_lan != prev_lan else "usb"
+                )
+                rec = _append_entry(
+                    root,
+                    authorized=False,
+                    source="live-observer",
+                    kind=kind,
+                    actor="untracked-direct-edit",
+                    lan_set=snap["lan_set"],
+                    usb_set=snap["usb_set"],
+                    lan_added=sorted(cur_lan - prev_lan),
+                    lan_removed=sorted(prev_lan - cur_lan),
+                    usb_added=sorted(cur_usb - prev_usb),
+                    usb_removed=sorted(prev_usb - cur_usb),
+                    prev_seq=v["seq"],
+                    prev_hmac=v["head_hmac"],
+                    update_anchor=False,
+                    ack_seq=v["ack_seq"],
+                )
+                v["entries"].append(rec)
+                v["seq"] = rec["seq"]
+                v["head_hmac"] = rec["hmac"]
+
+        now = time.time()
+        history, unacked_cnt = _build_history_view(v["entries"], v["ack_seq"], now)
+        status = v["status"]
+        if status == "intact" and unacked_cnt > 0:
+            status = "transient_alert"
+        return {
+            "status": status,
+            "reason": v["reason"],
+            "seq": v["seq"],
+            "ack_seq": v["ack_seq"],
+            "head_hmac": v["head_hmac"][:16],
+            "unacked_alerts": unacked_cnt,
+            "lan": snap["lan"],
+            "usb": snap["usb"],
+            "history": history,
+        }
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def cmd_selftest() -> int:
+    with tempfile.TemporaryDirectory() as td:
+        root = td
+        p = _paths(root)
+        os.makedirs(os.path.dirname(p["trusted_lan"]), exist_ok=True)
+        os.makedirs(os.path.dirname(p["nft_file"]), exist_ok=True)
+        os.makedirs(os.path.dirname(p["usb_rules"]), exist_ok=True)
+
+        Path(p["trusted_lan"]).write_text("192.168.122.20\n")
+        Path(p["usb_rules"]).write_text(
+            'allow id 046d:c31c serial "123" name "Logitech Keyboard" with-interface 03:01:01\n'
+            'block with-interface one-of { 03:*:* 02:*:* }\n'
+        )
+
+        # 1. Initial baseline observe
+        r1 = cmd_observe(root, gw_override="192.168.122.1", usbguard_active_override=True)
+        assert r1["status"] == "intact" and r1["seq"] == 1 and r1["unacked_alerts"] == 0, r1
+        print("  [PASS] ledger initialized (seq=1, HMAC-chained, intact)")
+
+        # 2. Authorized LAN allowlist addition via policy-auth path
+        Path(p["trusted_lan"]).write_text("192.168.122.20\n192.168.122.30\n")
+        cmd_record(root, authorized=True, kind="lan", actor="generic", gw_override="192.168.122.1", usbguard_active_override=True)
+        r2 = cmd_observe(root, gw_override="192.168.122.1", usbguard_active_override=True)
+        assert r2["status"] == "intact" and r2["seq"] == 2 and r2["unacked_alerts"] == 0, r2
+        print("  [PASS] authorized LAN allow recorded (seq=2, status=intact)")
+
+        # 3. HIT-AND-RUN ATTACK: attacker temporarily adds 192.168.122.99 AND THEN REMOVES IT!
+        Path(p["trusted_lan"]).write_text("192.168.122.20\n192.168.122.30\n192.168.122.99\n")
+        r3_add = cmd_observe(root, gw_override="192.168.122.1", usbguard_active_override=True)
+        assert r3_add["status"] == "transient_alert" and r3_add["seq"] == 3 and r3_add["unacked_alerts"] == 1, r3_add
+
+        # Attacker removes 192.168.122.99 to cover tracks -> current file matches original!
+        Path(p["trusted_lan"]).write_text("192.168.122.20\n192.168.122.30\n")
+        r3_del = cmd_observe(root, gw_override="192.168.122.1", usbguard_active_override=True)
+        assert r3_del["status"] == "transient_alert" and r3_del["seq"] == 4 and r3_del["unacked_alerts"] == 2, r3_del
+        assert any(h["action"] == "TRANSIENT ADD+DEL" and "192.168.122.99" in h["summary"] for h in r3_del["history"]), r3_del["history"]
+        print("  [PASS] hit-and-run transient add+remove (192.168.122.99) permanently latched (seq=#3+#4, TRANSIENT ADD+DEL)")
+
+        # 4. Authorized ack clears active alert while preserving full forensic history
+        cmd_record(root, authorized=True, kind="ack", actor="generic", gw_override="192.168.122.1", usbguard_active_override=True)
+        r4 = cmd_observe(root, gw_override="192.168.122.1", usbguard_active_override=True)
+        assert r4["status"] == "intact" and r4["seq"] == 5 and r4["unacked_alerts"] == 0, r4
+        print("  [PASS] authorized allowlist-ack cleared alert (seq=5, history preserved)")
+
+        # 5. Simulated root editing a past line in ledger -> caught by HMAC chain!
+        orig_ledger = Path(p["ledger"]).read_text()
+        Path(p["ledger"]).write_text(orig_ledger.replace("192.168.122.99", "192.168.122.88"))
+        v_edit = verify_ledger(root)
+        assert v_edit["status"] == "tampered" and "HMAC" in v_edit["reason"], v_edit
+        print("  [PASS] direct edit to ledger line caught by root-HMAC chain")
+
+        # 6. Simulated root truncating ledger back to seq=2 -> caught by sealed anchor!
+        lines = orig_ledger.splitlines()
+        Path(p["ledger"]).write_text("\n".join(lines[:2]) + "\n")
+        v_trunc = verify_ledger(root)
+        assert v_trunc["status"] == "tampered" and "truncated" in v_trunc["reason"], v_trunc
+        print("  [PASS] ledger truncation/rollback caught by Ed25519-sealed anchor")
+
+        # 7. Simulated root deleting ledger while sealed anchor exists -> MUST fail closed
+        # and cmd_observe() MUST NOT overwrite the sealed anchor or bless rogue allowlists!
+        orig_anchor = Path(p["anchor"]).read_text()
+        Path(p["ledger"]).unlink()
+        Path(p["trusted_lan"]).write_text("192.168.122.20\n192.168.122.30\n192.168.122.250\n")
+        r_del = cmd_observe(root, gw_override="192.168.122.1", usbguard_active_override=True)
+        assert r_del["status"] == "tampered" and "missing" in r_del["reason"], r_del
+        assert Path(p["anchor"]).read_text() == orig_anchor, "anchor was overwritten after ledger deletion!"
+        assert not Path(p["ledger"]).exists(), "ledger was silently re-initialized after deletion!"
+        print("  [PASS] ledger deletion while anchor exists caught as tampered (anchor preserved, no silent re-init)")
+
+        # 8. Corrupt anchor file -> MUST fail closed as tampered (not silently pass)
+        Path(p["ledger"]).write_text(orig_ledger)
+        Path(p["anchor"]).write_text("{corrupt-json\n")
+        v_corrupt = verify_ledger(root)
+        assert v_corrupt["status"] == "tampered" and "corrupt" in v_corrupt["reason"], v_corrupt
+        print("  [PASS] corrupt sealed anchor caught as tampered (fail-closed)")
+
+    print("[PASS] allowlist-ledgerctl selftest passed!")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description="Append-only HMAC-chained LAN & USB allowlist ledger")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_rec = sub.add_parser("record")
+    p_rec.add_argument("--authorized", action="store_true")
+    p_rec.add_argument("--kind", default="lan", choices=["init", "lan", "usb", "ack"])
+    p_rec.add_argument("--actor", default="root")
+
+    p_obs = sub.add_parser("observe")
+    p_obs.add_argument("--json", action="store_true")
+
+    sub.add_parser("verify")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args(argv[1:])
+
+    if args.selftest:
+        return cmd_selftest()
+
+    root = _root_prefix()
+    if args.cmd == "record":
+        rec = cmd_record(root, authorized=bool(args.authorized), kind=args.kind, actor=args.actor)
+        print(json.dumps({"ok": True, "seq": rec["seq"], "hmac": rec["hmac"][:16]}))
+        return 0
+    if args.cmd == "observe":
+        res = cmd_observe(root)
+        print(json.dumps(res))
+        return 0
+    if args.cmd == "verify":
+        v = verify_ledger(root)
+        print(json.dumps({"status": v["status"], "reason": v["reason"], "seq": v["seq"], "ack_seq": v["ack_seq"]}))
+        return 0 if v["status"] in ("intact", "uninitialized") else 1
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -254,9 +254,19 @@ if not isinstance(apps, list):
     sys.exit(0)
 
 # --- helpers ----------------------------------------------------
+def _locks_dir() -> Path:
+    env_dir = os.environ.get("DOTFILES_LOCKS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if os.environ.get("HOME") == "/etc/skel" or os.geteuid() == 0:
+        return Path("/var/lib/dotfiles/locks")
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip() or str(Path.home() / ".local" / "state")
+    return Path(xdg_state) / "dotfiles" / "locks"
+
+
 def read_lockfile(name: str):
     """Return (installed_at, installed_version) or (None, None)."""
-    lf = repo_dir / "config" / "apps" / ".locks" / f"{name}.lock"
+    lf = _locks_dir() / f"{name}.lock"
     if not lf.is_file():
         return (None, None)
     try:
@@ -467,7 +477,8 @@ PY
   case "$method" in
     apt)
       local pkg
-      pkg="$(json_get "$found_json" 'install.apt.package')"
+      pkg="$(json_get "$found_json" 'install.package')"
+      [[ -z "$pkg" ]] && pkg="$(json_get "$found_json" 'install.apt.package')"
       [[ -z "$pkg" ]] && pkg="$app"
       if command -v dpkg-query >/dev/null 2>&1; then
         dpkg-query -W -f='  Status:  ${Status}\n  Version: ${Version}\n' "$pkg" 2>/dev/null \
@@ -515,7 +526,8 @@ PY
       # Try to derive the package name from the manifest; fall back to
       # the app name if not set.
       local pkg
-      pkg="$(json_get "$found_json" 'install.direct_deb.package')"
+      pkg="$(json_get "$found_json" 'install.package')"
+      [[ -z "$pkg" ]] && pkg="$(json_get "$found_json" 'install.direct_deb.package')"
       [[ -z "$pkg" ]] && pkg="$app"
       if command -v dpkg-query >/dev/null 2>&1; then
         dpkg-query -W -f='  Status:  ${Status}\n  Version: ${Version}\n' "$pkg" 2>/dev/null \
@@ -766,13 +778,13 @@ if method == "github-release":
         sys.stderr.write("[apps-cli] ERROR: lockfile installed_sha256 is not 64 lowercase hex chars; refusing freeze\n")
         sys.exit(1)
     gh["version"] = version
-    if "sha256_x86_64" in gh:
-        gh["sha256_x86_64"] = sha256
+    import platform
+    mach = platform.machine().lower()
+    arch_field = "sha256_aarch64" if mach in ("aarch64", "arm64") else "sha256_x86_64"
+    if arch_field in gh:
+        gh[arch_field] = sha256
     else:
-        # Manifests are expected to declare sha256_x86_64; the validator
-        # enforces it.  If it's truly absent we'd be inventing a new field,
-        # which we refuse to do.
-        sys.stderr.write("[apps-cli] ERROR: sha256_x86_64 field absent — refusing to invent it\n")
+        sys.stderr.write(f"[apps-cli] ERROR: {arch_field} field absent — refusing to invent it\n")
         sys.exit(4)
     pin["last_refreshed"] = today
 elif method == "direct-deb":
@@ -969,7 +981,8 @@ cmd_remove() {
   case "$method" in
     apt)
       local pkg
-      pkg="$(json_get "$found_json" 'install.apt.package')"
+      pkg="$(json_get "$found_json" 'install.package')"
+      [[ -z "$pkg" ]] && pkg="$(json_get "$found_json" 'install.apt.package')"
       [[ -z "$pkg" ]] && pkg="$app"
       plan_desc="apt remove ${pkg}"
       plan_cmd="sudo apt-get remove -y $(printf '%q' "$pkg")"
@@ -1028,20 +1041,25 @@ cmd_remove() {
           ;;
       esac
       plan_path="$install_to"
-      # For files use rm -f; for directories use rm -rf so font bundles
-      # etc. are cleaned out.  Manifest's install_to is the authoritative
-      # location.
+      local extra_rm=""
+      if [[ "$install_to" == *.AppImage ]]; then
+        local shim="${install_to%.AppImage}"
+        if [[ -L "$shim" && "$(readlink -f -- "$shim" 2>/dev/null || true)" == "$install_to_canonical" ]]; then
+          extra_rm=" && sudo rm -f -- $(printf '%q' "$shim")"
+        fi
+      fi
       if [[ -d "$install_to" ]]; then
-        plan_desc="rm -rf ${install_to} (directory)"
-        plan_cmd="rm -rf -- $(printf '%q' "$install_to")"
+        plan_desc="sudo rm -rf ${install_to} (directory)"
+        plan_cmd="sudo rm -rf -- $(printf '%q' "$install_to")${extra_rm}"
       else
-        plan_desc="rm -f ${install_to}"
-        plan_cmd="rm -f -- $(printf '%q' "$install_to")"
+        plan_desc="sudo rm -f ${install_to}"
+        plan_cmd="sudo rm -f -- $(printf '%q' "$install_to")${extra_rm}"
       fi
       ;;
     direct-deb)
       local pkg
-      pkg="$(json_get "$found_json" 'install.direct_deb.package')"
+      pkg="$(json_get "$found_json" 'install.package')"
+      [[ -z "$pkg" ]] && pkg="$(json_get "$found_json" 'install.direct_deb.package')"
       [[ -z "$pkg" ]] && pkg="$app"
       plan_desc="apt remove ${pkg} (from direct .deb install)"
       plan_cmd="sudo apt-get remove -y $(printf '%q' "$pkg")"

@@ -73,6 +73,7 @@ BEGIN {
     # Services we ship — [services][<.desktop>][_launch].
     svc_actions["Alacritty.desktop"]=1
     svc_actions["cyberpunk-cheatsheet.desktop"]=1
+    svc_actions["cybernotes.desktop"]=1
 }
 # Section header.  Capture [kwin], and the two-level
 # [services][<id>] heads that kglobalshortcutsrc uses.
@@ -112,12 +113,9 @@ BEGIN {
     desc    = (n >= 3) ? parts[3] : name
     gsub(/\x01/, ",", primary)
     gsub(/\x01/, ",", desc)
-    # Plasma writes alternate keys as "Meta+1\tCtrl+F1" with a literal
-    # backslash-t inside the primary slot.  After the backslash
-    # unescape above this looks like "Meta+1<TAB>Ctrl+F1" — show only
-    # the canonical primary (up to the first tab).
-    sub(/\t.*/, "", primary)
-    sub(/\\t.*/, "", primary)
+    # Plasma writes alternate active keys as "Meta+Tab\tMeta+W" inside the
+    # primary slot.  Render all active alternates separated by " / ".
+    gsub(/\t|\\t/, " / ", primary)
     # Filter: skip unbound + skip the conflict-resolver clears.
     if (primary == "" || primary == "none") next
     # Whitelist filter — ignore Plasma factory bindings.

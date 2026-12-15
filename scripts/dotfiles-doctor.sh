@@ -60,7 +60,7 @@ while [[ $# -gt 0 ]]; do
             sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
-        *) echo "Unknown flag: $1 (try --help)" >&2; exit 2 ;;
+        *) echo "Unknown flag: $1 (try --help)" >&2; exit 3 ;;
     esac
     shift
 done
@@ -467,7 +467,37 @@ do_network() {
 # config and forgot to copy it back to the repo" (or vice versa).
 do_deploy() {
     section "DEPLOY (config drift vs repo)"
-    local subdirs=(plasma i3 conky alacritty tmux)
+    # Compare deployed plasma scripts + key files individually because
+    # config/plasma/ in the repo holds several subdirectories deployed to
+    # different targets (~/.config/, ~/.config/autostart/, ~/.local/share/).
+    if [[ -d "${HOME}/.config/plasma" ]]; then
+        local p_diffs=0 p_sample="" pair src dst
+        local -a plasma_pairs=(
+            "${REPO_DIR}/config/plasma/kwinrc:${HOME}/.config/kwinrc"
+            "${REPO_DIR}/config/plasma/kdeglobals:${HOME}/.config/kdeglobals"
+            "${REPO_DIR}/config/plasma/apply-theme.sh:${HOME}/.config/plasma/apply-theme.sh"
+            "${REPO_DIR}/config/plasma/cheatsheet.sh:${HOME}/.config/plasma/cheatsheet.sh"
+            "${REPO_DIR}/config/plasma/clipboard-autoclear.sh:${HOME}/.config/plasma/clipboard-autoclear.sh"
+            "${REPO_DIR}/config/plasma/kga_push.py:${HOME}/.config/plasma/kga_push.py"
+            "${REPO_DIR}/config/plasma/kscreen-baseline.py:${HOME}/.config/plasma/kscreen-baseline.py"
+        )
+        for pair in "${plasma_pairs[@]}"; do
+            src="${pair%%:*}"; dst="${pair#*:}"
+            if [[ -f "$src" && -f "$dst" ]] && ! cmp -s "$src" "$dst" 2>/dev/null; then
+                p_diffs=$((p_diffs + 1))
+                [[ -z "$p_sample" ]] && p_sample="$(basename "$src") differs"
+            fi
+        done
+        if (( p_diffs == 0 )); then
+            row ok "plasma" "in sync"
+        else
+            row warn "plasma" "${p_diffs} diff(s): ${p_sample}"
+        fi
+    else
+        row dim "plasma" "no ${HOME}/.config/plasma on disk"
+    fi
+
+    local subdirs=(i3 conky alacritty tmux)
     local sub repo_path live_path n_diff
     for sub in "${subdirs[@]}"; do
         repo_path="${REPO_DIR}/config/${sub}"
@@ -480,16 +510,16 @@ do_deploy() {
             row dim "$sub" "no $live_path on disk"
             continue
         fi
-        # `diff -rq` exits 1 on any difference.  We DO want to count
-        # diffs but not abort the script on a non-zero exit — wrap with
-        # || true and trust the output.  Exclude noisy ephemeral
-        # subdirs (__pycache__, .git, cache files).
         local diff_out
         diff_out="$(diff -rq \
             --exclude='__pycache__' \
             --exclude='.git' \
             --exclude='*.pyc' \
             --exclude='baseline-*.txt' \
+            --exclude='anchor-*.txt' \
+            --exclude='.integrity-*' \
+            --exclude='mullvad-expected' \
+            --exclude='known-subnets.json' \
             "$repo_path" "$live_path" 2>/dev/null || true)"
         n_diff="$(grep -c '.' <<<"$diff_out" || true)"
         [[ -z "$n_diff" ]] && n_diff=0

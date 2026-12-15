@@ -129,6 +129,7 @@ Feature gap vs local_setup.sh:
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import shlex
@@ -406,10 +407,8 @@ def run_root(command: str, timeout: int = 300) -> tuple[int, str]:
     NOTE on log files: the redirect inside `bash -c` runs as root.  Debian's
     `fs.protected_regular = 2` blocks root from O_CREAT|O_TRUNC on a regular
     file in a sticky world-writable dir (/tmp) when the file is owned by
-    another user.  So every log path used by a run_root caller is prefixed
-    `/tmp/vma_*.log` — that namespace is never touched by local_setup.sh
-    (which uses `/tmp/<name>.log` from the user's bash redirect), so the
-    two scripts can run on the same VM without clobbering each other.
+    another user.  So every log path used by a run_root caller is staged inside
+    root-owned 0700 `/run/vma-logs/vma_*.log` (never world-writable /tmp).
 
     Bootstrap sudo first with: python3 vm_automation.py bootstrap
     """
@@ -532,13 +531,17 @@ def bootstrap_sudo() -> int:
     sudoers_line = f"{VM_USER} ALL=(ALL) NOPASSWD: ALL"
     cmds = [
         "export PATH=/usr/local/sbin:/usr/sbin:/sbin:$PATH",
+        "install -d -m 0700 -o root -g root /run/vma-logs",
         "DEBIAN_FRONTEND=noninteractive apt-get install -y sudo "
-        ">/tmp/vma_sudo_install.log 2>&1",
-        # Write sudoers drop-in (no spaces around > to avoid shell issues)
-        f"echo '{sudoers_line}' >/etc/sudoers.d/{VM_USER}",
-        f"chmod 440 /etc/sudoers.d/{VM_USER}",
-        # Validate with visudo
-        f"visudo -c -f /etc/sudoers.d/{VM_USER}",
+        ">/run/vma-logs/vma_sudo_install.log 2>&1",
+        # Stage and visudo-validate inside a root-only 0700 /run dir before installing
+        "d=$(mktemp -d /run/vma-sudoers.XXXXXX)",
+        "chmod 0700 \"$d\"",
+        f"printf '%s\\n' {shlex.quote(sudoers_line)} > \"$d/sudoers\"",
+        "chmod 0440 \"$d/sudoers\"",
+        "if /usr/sbin/visudo -cf \"$d/sudoers\" >/dev/null 2>&1; then "
+        f"install -m 0440 -o root -g root \"$d/sudoers\" /etc/sudoers.d/{VM_USER}; "
+        "rm -rf \"$d\"; else rm -rf \"$d\"; exit 1; fi",
     ]
 
     rc, out = _bootstrap_run_root_su(" && ".join(cmds), timeout=300)
@@ -787,9 +790,13 @@ def install_gui(
     print(f"[*] {len(packages)} packages queued")
 
     print("[*] Updating apt cache …")
-    rc, out = run_root("apt-get update -qq >/tmp/vma_apt_update.log 2>&1", timeout=120)
+    rc, out = run_root(
+        "install -d -m 0700 -o root -g root /run/vma-logs && "
+        "apt-get update -qq >/run/vma-logs/vma_apt_update.log 2>&1",
+        timeout=120,
+    )
     if rc != 0:
-        _, log = run("tail -20 /tmp/vma_apt_update.log")
+        _, log = run_root("tail -20 /run/vma-logs/vma_apt_update.log")
         print(log)
         print(f"[!] apt update failed (exit {rc})")
         return rc
@@ -797,12 +804,13 @@ def install_gui(
     print("[*] Installing packages (may take several minutes) …")
     pkg_str = " ".join(packages)
     rc, out = run_root(
+        "install -d -m 0700 -o root -g root /run/vma-logs && "
         f"DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
-        f"{pkg_str} >/tmp/vma_apt_install.log 2>&1",
+        f"{pkg_str} >/run/vma-logs/vma_apt_install.log 2>&1",
         timeout=900,
     )
     if verbose:
-        _, log = run("tail -30 /tmp/vma_apt_install.log")
+        _, log = run_root("tail -30 /run/vma-logs/vma_apt_install.log")
         print(log.strip())
     if rc != 0:
         print(f"[!] apt install failed (exit {rc})")
@@ -870,16 +878,16 @@ def install_mullvad() -> int:
     # fingerprint check happens BEFORE the .list file is written.
     setup = rf'''
 set -euo pipefail
-install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://repository.mullvad.net/deb/mullvad-keyring.asc \
-    -o /etc/apt/keyrings/mullvad-keyring.asc
+d=$(mktemp -d /run/vma-keyring.XXXXXX)
+trap 'rm -rf "$d"' EXIT
+chmod 0700 "$d"
+curl --proto '=https' --tlsv1.2 -fsSL https://repository.mullvad.net/deb/mullvad-keyring.asc \
+    -o "$d/mullvad-keyring.asc"
 
 # SECURITY: require the keyring to contain EXACTLY ONE PRIMARY key
-# matching our pin.  Mullvad's keyring legitimately ships a primary +
-# encryption subkey + signing subkey; we only count `fpr:` lines that
-# follow a `pub:` (primary), not those that follow `sub:`.
+# matching our pin BEFORE installing anything into /etc/apt/keyrings/.
 EXPECTED={shlex.quote(expected_fp)}
-FPS=$(gpg --show-keys --with-colons /etc/apt/keyrings/mullvad-keyring.asc \
+FPS=$(gpg --show-keys --with-colons "$d/mullvad-keyring.asc" \
     2>/dev/null \
     | awk -F: '
         /^pub:/ {{p=1; next}}
@@ -888,7 +896,6 @@ FPS=$(gpg --show-keys --with-colons /etc/apt/keyrings/mullvad-keyring.asc \
     ')
 NKEYS=$(printf '%s\n' "$FPS" | grep -c .)
 if [ "$NKEYS" != 1 ] || [ "$FPS" != "$EXPECTED" ]; then
-    rm -f /etc/apt/keyrings/mullvad-keyring.asc
     echo "Mullvad keyring failed pinning check:"
     echo "  expected exactly 1 PRIMARY key with fingerprint $EXPECTED"
     echo "  saw $NKEYS primary key(s):"
@@ -897,6 +904,7 @@ if [ "$NKEYS" != 1 ] || [ "$FPS" != "$EXPECTED" ]; then
     echo "in vm_automation.py (or pass MULLVAD_KEY_FINGERPRINT=<new>)."
     exit 1
 fi
+install -D -m 0644 -o root -g root "$d/mullvad-keyring.asc" /etc/apt/keyrings/mullvad-keyring.asc
 
 ARCH=$(dpkg --print-architecture)
 . /etc/os-release
@@ -957,8 +965,12 @@ def _backup(path):
     os.chmod(bak, 0o600)
     return bak
 
+def _is_debian_uri(tok):
+    low = tok.lower()
+    return ("debian.org" in low or low.rstrip("/").endswith(("/debian", "/debian-security"))) and not low.startswith("cdrom:")
+
 def update_list_file(path):
-    """Append components to `deb …` lines that are missing non-free-firmware."""
+    """Append only missing contrib/non-free/non-free-firmware tokens to Debian lines."""
     try:
         with open(path) as f: data = f.read()
     except FileNotFoundError:
@@ -966,11 +978,15 @@ def update_list_file(path):
     out = []
     changed = False
     for line in data.splitlines():
-        if (line.startswith("deb ") or line.startswith("deb-src "))             and "non-free-firmware" not in line:
-            # Append once at end-of-line.  Apt is whitespace-tolerant, so
-            # we don't need to deduplicate components like `contrib`.
-            line = line.rstrip() + " contrib non-free non-free-firmware"
-            changed = True
+        stripped = line.strip()
+        if (stripped.startswith("deb ") or stripped.startswith("deb-src ")) and not stripped.startswith("#"):
+            m = re.match(r"^(deb(?:-src)?)\s+(?:\[([^\]]*)\]\s+)?(\S+)\s+(\S+)(?:\s+(.*))?$", stripped)
+            if m and _is_debian_uri(m.group(3)):
+                comps = (m.group(5) or "").split()
+                missing = [c for c in ("contrib", "non-free", "non-free-firmware") if c not in comps]
+                if missing:
+                    line = line.rstrip() + " " + " ".join(missing)
+                    changed = True
         out.append(line)
     if changed:
         bak = _backup(path)
@@ -979,19 +995,29 @@ def update_list_file(path):
     return changed
 
 def update_sources_file(path):
-    """Append components to deb822-format `Components:` lines."""
+    """Append only missing contrib/non-free/non-free-firmware tokens to Debian deb822 stanzas."""
     try:
         with open(path) as f: data = f.read()
     except FileNotFoundError:
         return False
-    if "non-free-firmware" in data:
-        return False
-    new = re.sub(
-        r"(?m)^(Components:.*)$",
-        r"\1 contrib non-free non-free-firmware",
-        data,
-    )
-    if new != data:
+    stanzas = re.split(r"(\n\s*\n)", data)
+    changed = False
+    for i in range(0, len(stanzas), 2):
+        blk = stanzas[i]
+        uris = re.findall(r"(?m)^URIs:\s*(.+)$", blk)
+        if not uris or not any(_is_debian_uri(u) for line in uris for u in line.split()):
+            continue
+        def _repl(m):
+            nonlocal changed
+            comps = m.group(2).split()
+            missing = [c for c in ("contrib", "non-free", "non-free-firmware") if c not in comps]
+            if not missing:
+                return m.group(0)
+            changed = True
+            return m.group(1) + " ".join(comps + missing)
+        stanzas[i] = re.sub(r"(?m)^(Components:\s*)(.*)$", _repl, blk)
+    new = "".join(stanzas)
+    if changed and new != data:
         bak = _backup(path)
         with open(path, "w") as f: f.write(new)
         print(f"  edited {path}  (backup: {bak})")
@@ -999,13 +1025,13 @@ def update_sources_file(path):
     return False
 
 touched = 0
-for p in glob.glob("/etc/apt/sources.list") + glob.glob("/etc/apt/sources.list.d/*.list"):
+for p in ("/etc/apt/sources.list",):
     touched += int(update_list_file(p))
-for p in glob.glob("/etc/apt/sources.list.d/*.sources"):
+for p in ("/etc/apt/sources.list.d/debian.sources",):
     touched += int(update_sources_file(p))
 print(f"updated {touched} source file(s)")
 '''
-    rc, out = run_root(f"python3 -c {shlex.quote(remote_script)}", timeout=60)
+    rc, out = run_root(f"/usr/bin/python3 -I -c {shlex.quote(remote_script)}", timeout=60)
     print("    " + out.strip())
     return rc
 
@@ -1018,15 +1044,20 @@ def install_nvidia_drivers() -> int:
     retained for cases where you want to retry just the driver install.
     """
     enable_nonfree_repos()
-    run_root("apt-get update -qq >/tmp/vma_apt_update.log 2>&1", timeout=120)
+    run_root(
+        "install -d -m 0700 -o root -g root /run/vma-logs && "
+        "apt-get update -qq >/run/vma-logs/vma_apt_update.log 2>&1",
+        timeout=120,
+    )
 
     print("[*] Installing NVIDIA driver …")
     rc, out = run_root(
+        "install -d -m 0700 -o root -g root /run/vma-logs && "
         f"DEBIAN_FRONTEND=noninteractive apt-get install -y "
-        f"{' '.join(NVIDIA_PACKAGES)} >/tmp/vma_apt_nvidia.log 2>&1",
+        f"{' '.join(NVIDIA_PACKAGES)} >/run/vma-logs/vma_apt_nvidia.log 2>&1",
         timeout=600,
     )
-    _, log = run("tail -10 /tmp/vma_apt_nvidia.log")
+    _, log = run_root("tail -10 /run/vma-logs/vma_apt_nvidia.log")
     print(log.strip())
     if rc != 0:
         print(f"[!] NVIDIA install failed (exit {rc})")
@@ -1086,6 +1117,7 @@ def _patch_picom_backend(is_hyperv: bool) -> None:
     # The remote python script gets exactly two free-form arguments, so
     # there's no chance of injection or quote-escaping bugs.
     remote_script = r'''
+import base64
 import os, re, sys
 backend, use_damage = sys.argv[1], sys.argv[2]
 path = os.path.expanduser("~/.config/picom/picom.conf")
@@ -1095,7 +1127,7 @@ data = re.sub(r"^use-damage\s*=.*$",   f"use-damage = {use_damage};", data, flag
 with open(path, "w") as f: f.write(data)
 '''
     cmd = (
-        f"python3 -c {shlex.quote(remote_script)} "
+        f"/usr/bin/python3 -I -c {shlex.quote(remote_script)} "
         f"{shlex.quote(backend)} {shlex.quote(use_damage)}"
     )
     rc, out = run(cmd)
@@ -1221,20 +1253,20 @@ def deploy_configs(is_hyperv: bool = True) -> int:
         xorg_src = DOTFILES_DIR / "xorg.conf.d" / "10-hyperv.conf"
         if xorg_src.exists():
             print("[*] Deploying Hyper-V Xorg config …")
-            scp_rc = scp_to_vm(str(xorg_src), "/tmp/10-hyperv.conf")
-            if scp_rc != 0:
-                print(f"    [!] scp Hyper-V Xorg config (rc={scp_rc})")
-                errors += 1
+            b64 = base64.b64encode(xorg_src.read_bytes()).decode("ascii")
+            rc, out = run_root(
+                "set -eu\n"
+                "mkdir -p /etc/X11/xorg.conf.d\n"
+                "tmp=$(mktemp /run/hyperv-xorg.XXXXXX)\n"
+                "trap 'rm -f \"$tmp\"' EXIT\n"
+                f"printf '%s' {shlex.quote(b64)} | base64 -d > \"$tmp\"\n"
+                "install -m 0644 -o root -g root \"$tmp\" /etc/X11/xorg.conf.d/10-hyperv.conf\n"
+            )
+            if rc == 0:
+                print("    [ok] /etc/X11/xorg.conf.d/10-hyperv.conf")
             else:
-                rc, out = run_root(
-                    "mkdir -p /etc/X11/xorg.conf.d && "
-                    "cp /tmp/10-hyperv.conf /etc/X11/xorg.conf.d/10-hyperv.conf"
-                )
-                if rc == 0:
-                    print("    [ok] /etc/X11/xorg.conf.d/10-hyperv.conf")
-                else:
-                    print(f"    [!] Xorg config: {out.strip()[:200]}")
-                    errors += 1
+                print(f"    [!] Xorg config: {out.strip()[:200]}")
+                errors += 1
     else:
         run_root("rm -f /etc/X11/xorg.conf.d/10-hyperv.conf 2>/dev/null || true")
         print("    [ok] Hyper-V Xorg config skipped (physical)")
@@ -1266,40 +1298,21 @@ def deploy_configs(is_hyperv: bool = True) -> int:
             vm_home = getent_out.strip() if rc2 == 0 else ""
         if not vm_home:
             vm_home = f"/home/{VM_USER}"
-        # `rendered` MUST be initialised before the try, otherwise an
-        # exception inside `tempfile.NamedTemporaryFile(...)` (e.g. /tmp
-        # full on the controller) would leave it undefined and the
-        # `os.unlink(rendered)` in finally would raise TypeError, which
-        # the except clause does NOT catch — masking the real error.
-        rendered: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                "w", suffix=".conf", delete=False
-            ) as tf:
-                # Pure-Python string replace — no regex, immune to
-                # special characters in vm_home (`&`, `\`, `|`, etc.).
-                tf.write(lightdm_in.read_text().replace("@HOME@", vm_home))
-                rendered = tf.name
-            scp_rc = scp_to_vm(rendered, "/tmp/lightdm-gtk-greeter.conf")
-            if scp_rc != 0:
-                print(f"    [!] scp lightdm template (rc={scp_rc})")
-                errors += 1
-            else:
-                rc, out = run_root(
-                    "cp /tmp/lightdm-gtk-greeter.conf "
-                    "/etc/lightdm/lightdm-gtk-greeter.conf"
-                )
-                if rc == 0:
-                    print(f"    [ok] lightdm-gtk-greeter.conf deployed (HOME={vm_home})")
-                else:
-                    print(f"    [!] lightdm config: {out.strip()[:200]}")
-                    errors += 1
-        finally:
-            if rendered is not None:
-                try:
-                    os.unlink(rendered)
-                except OSError:
-                    pass
+        rendered_txt = lightdm_in.read_text().replace("@HOME@", vm_home)
+        b64_ldm = base64.b64encode(rendered_txt.encode("utf-8")).decode("ascii")
+        rc, out = run_root(
+            "set -eu\n"
+            "mkdir -p /etc/lightdm\n"
+            "tmp=$(mktemp /run/lightdm-greeter.XXXXXX)\n"
+            "trap 'rm -f \"$tmp\"' EXIT\n"
+            f"printf '%s' {shlex.quote(b64_ldm)} | base64 -d > \"$tmp\"\n"
+            "install -m 0644 -o root -g root \"$tmp\" /etc/lightdm/lightdm-gtk-greeter.conf\n"
+        )
+        if rc == 0:
+            print(f"    [ok] lightdm-gtk-greeter.conf deployed (HOME={vm_home})")
+        else:
+            print(f"    [!] lightdm config: {out.strip()[:200]}")
+            errors += 1
 
     # xrdp (only if installed)
     _, xrdp_check = run("dpkg -l xrdp 2>/dev/null | grep -q '^ii' && echo yes || echo no")
@@ -1384,23 +1397,36 @@ def setup_terminal_tools() -> int:
         # even if a CDN mirror were compromised.
         nf_cmds = r'''
 set -eu
-rel="https://github.com/ryanoasis/nerd-fonts/releases/download/v3.3.0"
+rel="https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1"
+exp="fab782a66f7d3019da64f6572db9fc5d3a4bcb19f9fa13e2d8a62e3693d6396e"
+workdir="$(mktemp -d)"
+chmod 0700 "$workdir"
+trap 'rm -rf "$workdir"' EXIT
 mkdir -p ~/.local/share/fonts/NerdFonts
-cd /tmp
-curl -fsSL "$rel/JetBrainsMono.zip" -o JetBrainsMono.zip
-curl -fsSL "$rel/SHA-256.txt"       -o nerd-fonts-sha256.txt
-exp="$(awk '$2=="JetBrainsMono.zip" {print $1}' nerd-fonts-sha256.txt | head -1)"
-[ -n "$exp" ] || { echo "JetBrainsMono.zip not in manifest" >&2; exit 1; }
-echo "$exp  JetBrainsMono.zip" | sha256sum -c - >/dev/null
-python3 -c "import zipfile, pathlib; \
-dest = pathlib.Path.home() / '.local/share/fonts/NerdFonts'; \
-dest.mkdir(parents=True, exist_ok=True); \
-z = zipfile.ZipFile('/tmp/JetBrainsMono.zip'); \
-n = sum(z.extract(f, dest) is None or 1 for f in z.namelist() \
-        if f.endswith('.ttf') and 'NerdFont' in f); \
-print('extracted', n, 'TTFs')"
+curl --proto '=https' --tlsv1.2 -fsSL "$rel/JetBrainsMono.zip" -o "$workdir/JetBrainsMono.zip"
+echo "$exp  $workdir/JetBrainsMono.zip" | sha256sum -c - >/dev/null
+python3 -I -c '
+import os, pathlib, stat, sys, zipfile
+zf_path = sys.argv[1]
+dest = pathlib.Path.home() / ".local/share/fonts/NerdFonts"
+dest.mkdir(parents=True, exist_ok=True)
+dest_r = os.path.realpath(dest)
+n = 0
+with zipfile.ZipFile(zf_path, "r") as z:
+    for info in z.infolist():
+        if stat.S_ISLNK(info.external_attr >> 16):
+            continue
+        if not (info.filename.endswith(".ttf") and "NerdFont" in info.filename):
+            continue
+        out_p = os.path.realpath(os.path.join(dest_r, os.path.basename(info.filename)))
+        if not out_p.startswith(dest_r + os.sep):
+            continue
+        with z.open(info, "r") as src, open(out_p, "wb") as dst:
+            dst.write(src.read())
+        n += 1
+print("extracted", n, "TTFs")
+' "$workdir/JetBrainsMono.zip"
 fc-cache -f ~/.local/share/fonts/ >/dev/null 2>&1 || true
-rm -f /tmp/JetBrainsMono.zip /tmp/nerd-fonts-sha256.txt
 '''
         rc, out = run(nf_cmds, timeout=180)
         if rc == 0:
@@ -1423,75 +1449,88 @@ rm -f /tmp/JetBrainsMono.zip /tmp/nerd-fonts-sha256.txt
             "ln -sf $(command -v batcat) ~/.local/bin/bat 2>/dev/null || true")
         print("    [ok] bat → batcat alias")
 
-    # tpm (tmux plugin manager)
-    _, tpm_check = run("test -d ~/.tmux/plugins/tpm && echo exists || echo missing")
-    if "exists" in tpm_check:
-        print("    [ok] tpm already installed")
-    else:
-        rc, out = run(
-            "git clone --depth=1 https://github.com/tmux-plugins/tpm "
-            "~/.tmux/plugins/tpm 2>&1 | tail -3",
-            timeout=60,
+    # Pinned 40-hex commit SHAs (in exact parity with local_setup.sh,
+    # scripts/lib/install-common.sh, and scripts/build-bundle.sh).
+    # Never run mutable-HEAD clones or remote `tpm/bin/install_plugins`.
+    def _git_clone_pinned(url: str, sha: str, dest: str, timeout: int = 120):
+        cmd = (
+            "set -euo pipefail; "
+            f'd="{dest}"; u="{url}"; s="{sha}"; '
+            'mkdir -p "$(dirname "$d")"; rm -rf "$d"; mkdir -p "$d"; '
+            'git -C "$d" init -q; '
+            'git -C "$d" remote add origin "$u"; '
+            'git -C "$d" fetch -q --depth=1 origin "$s"; '
+            'git -C "$d" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD; '
+            'got="$(git -C "$d" rev-parse HEAD)"; '
+            'test "$got" = "$s"'
         )
-        if rc == 0:
-            print("    [ok] tpm cloned")
+        return run(cmd, timeout=timeout)
+
+    # tpm + pinned tmux plugins (replaces remote tpm/bin/install_plugins)
+    tmux_plugins = [
+        ("tpm", "https://github.com/tmux-plugins/tpm.git",
+         "e261deb1b47614eed3400089ce7197dc68acc4eb"),
+        ("tmux-sensible", "https://github.com/tmux-plugins/tmux-sensible.git",
+         "25cb91f42d020f675bb0a2ce3fbd3a5d96119efa"),
+        ("tmux-yank", "https://github.com/tmux-plugins/tmux-yank.git",
+         "acfd36e4fcba99f8310a7dfb432111c242fe7392"),
+        ("tmux-resurrect", "https://github.com/tmux-plugins/tmux-resurrect.git",
+         "cff343cf9e81983d3da0c8562b01616f12e8d548"),
+        ("tmux-continuum", "https://github.com/tmux-plugins/tmux-continuum.git",
+         "0698e8f4b17d6454c71bf5212895ec055c578da0"),
+        ("tmux-fzf", "https://github.com/sainnhe/tmux-fzf.git",
+         "e5f427e9dcf180ca92e2f8af47ba07f644fd4585"),
+    ]
+    for pname, repo_url, sha in tmux_plugins:
+        dest = f"$HOME/.tmux/plugins/{pname}"
+        _, check = run(f'test -d "{dest}" && echo exists || echo missing')
+        if "exists" in check:
+            print(f"    [ok] {pname} already installed")
         else:
-            print(f"    [!] tpm: {out.strip()[:200]}")
-            errors += 1
+            rc, out = _git_clone_pinned(repo_url, sha, dest, timeout=90)
+            if rc == 0:
+                print(f"    [ok] {pname} cloned (pinned {sha[:10]})")
+            else:
+                print(f"    [!] {pname}: {out.strip()[:200]}")
+                errors += 1
 
-    # Install tpm plugins headlessly
-    rc, _ = run(
-        "TMUX_PLUGIN_MANAGER_PATH=~/.tmux/plugins "
-        "~/.tmux/plugins/tpm/bin/install_plugins 2>&1 | tail -3"
-    )
-    if rc == 0:
-        print("    [ok] tmux plugins installed")
-    else:
-        print("    [!] tmux plugin install had warnings (non-fatal)")
-
-    # oh-my-zsh — check for a real install (oh-my-zsh.sh must exist, not just the dir)
+    # oh-my-zsh — pinned 40-hex commit SHA (never `curl | sh`, never mutable HEAD)
     _, omz_check = run("test -f ~/.oh-my-zsh/oh-my-zsh.sh && echo exists || echo missing")
     omz_was_installed = "exists" in omz_check
     if omz_was_installed:
         print("    [ok] oh-my-zsh already installed")
     else:
-        # SECURITY: avoid the upstream `curl … | sh` installer.  We just
-        # need the repo cloned to ~/.oh-my-zsh — the installer's other
-        # job (writing a default ~/.zshrc) is something we'd overwrite a
-        # moment later anyway.  `git clone` is verifiable (TLS to GitHub,
-        # repo content is git-hashed) and doesn't pipe arbitrary remote
-        # text into a shell.
-        run("rm -rf ~/.oh-my-zsh")
-        rc, out = run(
-            "git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git "
-            "~/.oh-my-zsh 2>&1 | tail -3",
+        omz_sha = "2dee1cb94f5221de0bc13f4f3fa3680d58207f9e"
+        rc, out = _git_clone_pinned(
+            "https://github.com/ohmyzsh/ohmyzsh.git",
+            omz_sha,
+            "$HOME/.oh-my-zsh",
             timeout=120,
         )
         if rc == 0:
-            print("    [ok] oh-my-zsh cloned")
+            print(f"    [ok] oh-my-zsh cloned (pinned {omz_sha[:10]})")
         else:
             print(f"    [!] oh-my-zsh clone: {out.strip()[:200]}")
             errors += 1
 
-    # zsh plugins
+    # zsh plugins (pinned 40-hex commit SHAs)
     custom = "$HOME/.oh-my-zsh/custom"
-    for name, repo in [
+    for name, repo, sha in [
         ("zsh-autosuggestions",
-         "https://github.com/zsh-users/zsh-autosuggestions"),
+         "https://github.com/zsh-users/zsh-autosuggestions.git",
+         "85919cd1ffa7d2d5412f6d3fe437ebdbeeec4fc5"),
         ("zsh-syntax-highlighting",
-         "https://github.com/zsh-users/zsh-syntax-highlighting"),
+         "https://github.com/zsh-users/zsh-syntax-highlighting.git",
+         "c4d95591843d49838b7ad30081e7aba3135a6703"),
     ]:
         dest = f"{custom}/plugins/{name}"
-        _, check = run(f"test -d {dest} && echo exists || echo missing")
+        _, check = run(f'test -d "{dest}" && echo exists || echo missing')
         if "exists" in check:
             print(f"    [ok] {name} already installed")
         else:
-            rc, out = run(
-                f"git clone --depth=1 {repo} {dest} 2>&1 | tail -3",
-                timeout=60,
-            )
+            rc, out = _git_clone_pinned(repo, sha, dest, timeout=60)
             if rc == 0:
-                print(f"    [ok] {name}")
+                print(f"    [ok] {name} (pinned {sha[:10]})")
             else:
                 print(f"    [!] {name}: {out.strip()[:100]}")
                 errors += 1
@@ -1520,19 +1559,27 @@ trap "rm -rf '$tmpdir'" EXIT
 mkdir -p ~/.local/bin
 cd "$tmpdir"
 arch=$(uname -m)
+ver="v1.28.0"
 case "$arch" in
-    x86_64)  tarball=starship-x86_64-unknown-linux-gnu.tar.gz ;;
-    aarch64) tarball=starship-aarch64-unknown-linux-gnu.tar.gz ;;
-    armv7l)  tarball=starship-arm-unknown-linux-musleabihf.tar.gz ;;
-    *)       echo "unsupported arch: $arch" >&2; exit 1 ;;
+    x86_64)
+        tarball=starship-x86_64-unknown-linux-gnu.tar.gz
+        pinned_sha="354eb37cf2e7ccbaead900d07e7b2f20e3e981ad0b2e6ea1390572fc5cb1d136"
+        ;;
+    *)
+        echo "unsupported arch for pinned starship tarball: $arch" >&2; exit 1
+        ;;
 esac
-url="https://github.com/starship/starship/releases/latest/download/${tarball}"
-curl -fsSL "$url" -o starship.tar.gz
-curl -fsSL "${url}.sha256" -o starship.tar.gz.sha256
-# The .sha256 file is "<hash>  <name>" — sha256sum -c needs that format.
-echo "$(awk '{print $1}' starship.tar.gz.sha256)  starship.tar.gz" \
-    | sha256sum -c - >/dev/null
-tar -xzf starship.tar.gz starship
+url="https://github.com/starship/starship/releases/download/${ver}/${tarball}"
+curl --proto '=https' --tlsv1.2 -fsSL "$url" -o starship.tar.gz
+echo "${pinned_sha}  starship.tar.gz" | sha256sum -c - >/dev/null
+python3 -I -c '
+import sys, tarfile
+with tarfile.open("starship.tar.gz", "r:gz") as tf:
+    m = tf.getmember("starship")
+    if m.issym() or m.islnk() or m.isdev():
+        sys.exit(1)
+    tf.extract(m, ".", filter="data")
+'
 install -m 0755 starship ~/.local/bin/starship
 echo OK
 '''
@@ -1579,7 +1626,10 @@ echo OK
         errors += 1
 
     # lm-sensors auto-detect (non-fatal)
-    rc, _ = run_root("sensors-detect --auto >/tmp/vma_sensors.log 2>&1 || true")
+    rc, _ = run_root(
+        "install -d -m 0700 -o root -g root /run/vma-logs && "
+        "sensors-detect --auto >/run/vma-logs/vma_sensors.log 2>&1 || true"
+    )
     print("    [ok] sensors-detect run")
 
     # Neovim headless plugin sync (lazy.nvim) + treesitter parser compile.
@@ -1737,14 +1787,10 @@ _SUDOERS_NARROW = """\
 # `sudo -i`, `sudo nano /etc/...`).
 
 Cmnd_Alias DOTFILES_VPN = \\
-    /usr/bin/wg-quick up *,            \\
-    /usr/bin/wg-quick down *,          \\
-    /usr/bin/wg show,                  \\
-    /usr/bin/wg show *,                \\
-    /usr/bin/systemctl start  wg-quick@*, \\
-    /usr/bin/systemctl stop   wg-quick@*, \\
-    /usr/bin/systemctl status wg-quick@*, \\
-    /usr/bin/ls /etc/wireguard,        \\
+    /usr/bin/wg show, \\
+    /usr/bin/wg ^show [A-Za-z0-9_-]{{1,32}}$, \\
+    /usr/bin/systemctl ^(start|stop|status) wg-quick@[A-Za-z0-9_-]{{1,32}}(\\.service)?$, \\
+    /usr/bin/ls /etc/wireguard, \\
     /usr/bin/ls /etc/wireguard/
 
 # SECURITY: `apt-get -y install *` allowed `sudo apt install
@@ -1756,11 +1802,6 @@ Cmnd_Alias DOTFILES_APT = \\
     /usr/bin/apt-get update,           \\
     /usr/bin/apt-get clean,            \\
     /usr/bin/apt-get autoclean
-
-Cmnd_Alias DOTFILES_SVC = \\
-    /usr/bin/systemctl restart polybar, \\
-    /usr/bin/systemctl restart picom,   \\
-    /usr/bin/systemctl restart lightdm
 
 # Network introspection — read-only, used by conky's netstat.py /
 # listenports.py to show process names for system-owned sockets (sshd,
@@ -1774,7 +1815,12 @@ Cmnd_Alias DOTFILES_NET = \\
     /usr/bin/ss -ua -nip,              \\
     /usr/bin/ss -wa -nip
 
-{user} ALL=(root) NOPASSWD: DOTFILES_VPN, DOTFILES_APT, DOTFILES_SVC, DOTFILES_NET
+Cmnd_Alias DOTFILES_PROBES = \\
+    /usr/local/lib/dotfiles/critfile-hashes, \\
+    /usr/local/lib/dotfiles/disk-boot-probe, \\
+    /usr/local/lib/dotfiles/net-defense-probe
+
+{user} ALL=(root) NOPASSWD: DOTFILES_VPN, DOTFILES_APT, DOTFILES_NET, DOTFILES_PROBES
 """
 
 _SUDOERS_BROAD = """\
@@ -1802,36 +1848,21 @@ def _install_sudoers(content: str) -> int:
     if not re.match(r"^[a-z_][a-z0-9_-]*$", VM_USER):
         sys.exit(f"[!] refusing to install sudoers for unsafe VM_USER={VM_USER!r}")
     target = f"/etc/sudoers.d/{VM_USER}"
-
-    # Stage on the controller, scp to the VM, install in place.  The
-    # remote staging path lives in a per-user dir under /tmp; we make
-    # it 0700 so other VM users can't peek at the queued sudoers blob.
-    local_tmp = tempfile.NamedTemporaryFile(
-        mode="w", prefix="sudoers-", delete=False, encoding="utf-8")
-    try:
-        local_tmp.write(content)
-        local_tmp.close()
-        os.chmod(local_tmp.name, 0o600)
-        remote_stage = f"/tmp/.sudoers-stage-{os.getpid()}"
-        rc = scp_to_vm(local_tmp.name, remote_stage)
-        if rc != 0:
-            return rc
-        script = (
-            f"set -eu\n"
-            f"chmod 600 {shlex.quote(remote_stage)}\n"
-            f"visudo -c -f {shlex.quote(remote_stage)} >/dev/null\n"
-            f"install -m 0440 -o root -g root {shlex.quote(remote_stage)} "
-            f"  {shlex.quote(target)}\n"
-            f"rm -f {shlex.quote(remote_stage)}\n"
-        )
-        rc, out = run_root(script, timeout=30)
-        if rc != 0:
-            print(f"    [!] sudoers install failed: {out.strip()[-300:]}")
-            run(f"rm -f {shlex.quote(remote_stage)}")  # best-effort cleanup
-        return rc
-    finally:
-        try: os.unlink(local_tmp.name)
-        except OSError: pass
+    # Atomic root-only staging in /run (zero same-UID /tmp TOCTOU race).
+    b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    script = (
+        "set -eu\n"
+        "tmp=$(mktemp /run/sudoers-stage.XXXXXX)\n"
+        "trap 'rm -f \"$tmp\"' EXIT\n"
+        "chmod 0400 \"$tmp\"\n"
+        f"printf '%s' {shlex.quote(b64)} | base64 -d > \"$tmp\"\n"
+        "visudo -c -f \"$tmp\" >/dev/null\n"
+        f"install -m 0440 -o root -g root \"$tmp\" {shlex.quote(target)}\n"
+    )
+    rc, out = run_root(script, timeout=30)
+    if rc != 0:
+        print(f"    [!] sudoers install failed: {out.strip()[-300:]}")
+    return rc
 
 
 def harden_sudo() -> int:
@@ -1857,8 +1888,9 @@ def harden_ufw() -> int:
     # We invoke ufw by absolute path because /usr/sbin isn't always on
     # PATH for the SSH-launched non-interactive shell.
     cmds = (
+        "install -d -m 0700 -o root -g root /run/vma-logs && "
         "DEBIAN_FRONTEND=noninteractive apt-get install -y ufw "
-        ">/tmp/vma_apt_ufw.log 2>&1 && "
+        ">/run/vma-logs/vma_apt_ufw.log 2>&1 && "
         "/usr/sbin/ufw default deny incoming   >/dev/null && "
         "/usr/sbin/ufw default allow outgoing  >/dev/null && "
         "/usr/sbin/ufw allow ssh               >/dev/null && "
@@ -1892,10 +1924,23 @@ def unharden_ufw() -> int:
 
 
 def harden_uu() -> int:
-    print("[*] Enabling unattended-upgrades (Debian-Security only) …")
+    print("[*] Enabling unattended-upgrades (Debian-Security only, InstallOnShutdown) …")
+    src50 = Path(__file__).resolve().parent / "config/system/etc/apt/apt.conf.d/50unattended-upgrades"
+    stage50 = ""
+    if src50.is_file():
+        b64_50 = base64.b64encode(src50.read_bytes()).decode("ascii")
+        stage50 = (
+            "t50=$(mktemp /run/50uu-stage.XXXXXX) && chmod 0600 \"$t50\" && "
+            f"printf '%s' {shlex.quote(b64_50)} | base64 -d > \"$t50\" && "
+            "install -D -m 0644 -o root -g root \"$t50\" "
+            "/etc/apt/apt.conf.d/50unattended-upgrades && "
+            "rm -f \"$t50\" && "
+        )
     cmds = (
+        "install -d -m 0700 -o root -g root /run/vma-logs && "
         "DEBIAN_FRONTEND=noninteractive apt-get install -y "
-        "unattended-upgrades apt-listchanges >/tmp/vma_apt_uu.log 2>&1 && "
+        "unattended-upgrades apt-listchanges >/run/vma-logs/vma_apt_uu.log 2>&1 && "
+        + stage50 +
         "cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'\n"
         'APT::Periodic::Update-Package-Lists "1";\n'
         'APT::Periodic::Unattended-Upgrade "1";\n'
@@ -1903,8 +1948,11 @@ def harden_uu() -> int:
         "EOF\n"
         "systemctl enable --now unattended-upgrades.service >/dev/null 2>&1 || true"
     )
-    rc, _ = run_root(cmds, timeout=180)
-    print("    [ok] unattended-upgrades enabled")
+    rc, out = run_root(cmds, timeout=180)
+    if rc == 0:
+        print("    [ok] unattended-upgrades enabled")
+    else:
+        print(f"    [!] unattended-upgrades harden failed: {out.strip()[-300:]}")
     return rc
 
 
@@ -1928,8 +1976,9 @@ def unharden_uu() -> int:
 def harden_dns() -> int:
     print("[*] Configuring systemd-resolved — Quad9 DoT + DNSSEC …")
     cmds = (
+        "install -d -m 0700 -o root -g root /run/vma-logs\n"
         "DEBIAN_FRONTEND=noninteractive apt-get install -y systemd-resolved "
-        ">/tmp/vma_apt_resolved.log 2>&1\n"
+        ">/run/vma-logs/vma_apt_resolved.log 2>&1\n"
         "install -d -m 0755 /etc/systemd/resolved.conf.d\n"
         "cat > /etc/systemd/resolved.conf.d/dnsovertls.conf <<'EOF'\n"
         "[Resolve]\n"
@@ -1980,18 +2029,24 @@ def unharden_dns() -> int:
 
 
 def harden_phase() -> int:
-    """Run every harden_* step; tolerate individual warnings, fail loudly
-    only if the sudoers narrowing breaks (that's the bit that affects
-    next-time-you-sudo behaviour and a broken file is dangerous).
+    """Run every harden_* step and propagate any failure so partial
+    hardening is never reported as complete.
     """
     print("\n[*] Security-hardening pass on", VM_HOST)
-    harden_uu()
-    harden_dns()
-    harden_ufw()
+    failed_steps: list[str] = []
+    if harden_uu() != 0:
+        failed_steps.append("unattended-upgrades")
+    if harden_dns() != 0:
+        failed_steps.append("dns-dot")
+    if harden_ufw() != 0:
+        failed_steps.append("ufw")
     rc = harden_sudo()
     if rc != 0:
         print("[!] sudoers harden failed — leaving prior sudoers in place")
-        return rc
+        failed_steps.append("sudoers")
+    if failed_steps:
+        print(f"\n[!] Hardening incomplete on {VM_HOST} — failed step(s): {', '.join(failed_steps)}")
+        return 1
     print("\n[ok] Hardening complete on", VM_HOST)
     print("[i]  Verify on the VM: `sudo -l`, `sudo ufw status`, "
           "`resolvectl status`, `systemctl status unattended-upgrades`")
@@ -2012,78 +2067,105 @@ def unharden_phase() -> int:
 # Screenshot via Xvfb (headless)
 # ============================================================
 
+def _default_screenshot_path() -> str:
+    base = os.environ.get("XDG_RUNTIME_DIR") or os.path.join(
+        os.path.expanduser("~"), ".local", "state", "dotfiles"
+    )
+    out_dir = os.path.join(base, "dotfiles-vma")
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(out_dir, 0o700)
+    except OSError:
+        pass
+    return os.path.join(out_dir, "vm_i3_screenshot.png")
+
+
 def take_screenshot(
-    local_output: str = "/tmp/vm_i3_screenshot.png",
+    local_output: str | None = None,
     display: int = 99,
     width: int = 1920,
     height: int = 1080,
 ) -> int:
     """Start a headless Xvfb + i3 session, screenshot, copy back."""
+    if not local_output:
+        local_output = _default_screenshot_path()
     disp     = f":{display}"
     geometry = f"{width}x{height}x24"
-    remote   = "/tmp/vm_screenshot.png"
+    rc_dir, rdir_out = run("umask 077 && mktemp -d -t vma-shot.XXXXXX")
+    remote_dir = rdir_out.strip().splitlines()[-1].strip() if rc_dir == 0 and rdir_out.strip() else ""
+    if not remote_dir or not remote_dir.startswith("/"):
+        print("[!] Failed to create private remote temp dir for screenshot")
+        return 1
+    remote = f"{remote_dir}/vm_screenshot.png"
+    xvfb_log = f"{remote_dir}/xvfb.log"
+    i3_log = f"{remote_dir}/i3_xvfb.log"
+    alac_log = f"{remote_dir}/alacritty.log"
+    q_dir = shlex.quote(remote_dir)
 
     print(f"[*] Starting Xvfb{disp} ({geometry}) …")
-    child = _spawn_ssh(tty=True, timeout=120)
     try:
-        child.expect(PROMPT_RE)
-        child.sendline(
-            f"pkill -f 'Xvfb {disp}' 2>/dev/null; pkill polybar 2>/dev/null; "
-            f"pkill alacritty 2>/dev/null; sleep 0.5; echo CLEAN"
-        )
-        child.expect("CLEAN"); child.expect(PROMPT_RE)
-
-        child.sendline(
-            f"Xvfb {disp} -screen 0 {geometry} &>/tmp/xvfb.log & sleep 1.5 && echo XVFB_OK"
-        )
-        child.expect("XVFB_OK", timeout=15); child.expect(PROMPT_RE)
-
-        print("[*] Starting i3 …")
-        child.sendline(
-            f"DISPLAY={disp} i3 &>/tmp/i3_xvfb.log & sleep 5 && echo I3_OK"
-        )
-        child.expect("I3_OK", timeout=20); child.expect(PROMPT_RE)
-
-        print("[*] Launching alacritty …")
-        child.sendline(
-            f"DISPLAY={disp} alacritty &>/tmp/alacritty.log & sleep 3 && echo ALT_OK"
-        )
-        child.expect("ALT_OK", timeout=15); child.expect(PROMPT_RE)
-
-        child.sendline(
-            f"rm -f {remote}; DISPLAY={disp} scrot {remote} && echo SHOT_OK"
-        )
-        idx = child.expect(["SHOT_OK", pexpect.TIMEOUT], timeout=15)
-        if idx == 0:
-            # Drain the prompt only when scrot actually produced output;
-            # on timeout there's likely no prompt to consume yet, and
-            # waiting for one would burn another ~30s before we can
-            # report the timeout to the user.
+        child = _spawn_ssh(tty=True, timeout=120)
+        try:
             child.expect(PROMPT_RE)
-        else:
-            print("[!] scrot timed out")
-            child.sendline("cat /tmp/i3_xvfb.log 2>/dev/null"); child.expect(PROMPT_RE)
-            print(child.before[-2000:])
+            child.sendline(
+                f"umask 077; pkill -f 'Xvfb {disp}' 2>/dev/null; pkill polybar 2>/dev/null; "
+                f"pkill alacritty 2>/dev/null; sleep 0.5; echo CLEAN"
+            )
+            child.expect("CLEAN"); child.expect(PROMPT_RE)
+
+            child.sendline(
+                f"Xvfb {disp} -screen 0 {geometry} &>{shlex.quote(xvfb_log)} & sleep 1.5 && echo XVFB_OK"
+            )
+            child.expect("XVFB_OK", timeout=15); child.expect(PROMPT_RE)
+
+            print("[*] Starting i3 …")
+            child.sendline(
+                f"DISPLAY={disp} i3 &>{shlex.quote(i3_log)} & sleep 5 && echo I3_OK"
+            )
+            child.expect("I3_OK", timeout=20); child.expect(PROMPT_RE)
+
+            print("[*] Launching alacritty …")
+            child.sendline(
+                f"DISPLAY={disp} alacritty &>{shlex.quote(alac_log)} & sleep 3 && echo ALT_OK"
+            )
+            child.expect("ALT_OK", timeout=15); child.expect(PROMPT_RE)
+
+            child.sendline(
+                f"rm -f {shlex.quote(remote)}; DISPLAY={disp} scrot {shlex.quote(remote)} && echo SHOT_OK"
+            )
+            idx = child.expect(["SHOT_OK", pexpect.TIMEOUT], timeout=15)
+            if idx == 0:
+                child.expect(PROMPT_RE)
+            else:
+                print("[!] scrot timed out")
+                child.sendline(f"cat {shlex.quote(i3_log)} 2>/dev/null"); child.expect(PROMPT_RE)
+                print(child.before[-2000:])
+                child.sendline("exit"); child.close()
+                return 1
+
+            child.sendline(
+                f"pkill -f 'Xvfb {disp}' 2>/dev/null; pkill polybar 2>/dev/null; "
+                f"pkill alacritty 2>/dev/null; echo BYE"
+            )
+            child.expect(["BYE", pexpect.TIMEOUT], timeout=5)
             child.sendline("exit"); child.close()
-            return 1
 
-        child.sendline(
-            f"pkill -f 'Xvfb {disp}' 2>/dev/null; pkill polybar 2>/dev/null; "
-            f"pkill alacritty 2>/dev/null; echo BYE"
-        )
-        child.expect(["BYE", pexpect.TIMEOUT], timeout=5)
-        child.sendline("exit"); child.close()
+        except pexpect.EOF:
+            print("[!] SSH session ended unexpectedly"); return 1
+        except pexpect.TIMEOUT as e:
+            print(f"[!] Timeout: {e}"); child.sendline("exit"); child.close(); return 1
 
-    except pexpect.EOF:
-        print("[!] SSH session ended unexpectedly"); return 1
-    except pexpect.TIMEOUT as e:
-        print(f"[!] Timeout: {e}"); child.sendline("exit"); child.close(); return 1
-
-    print(f"[*] Copying screenshot to {local_output} …")
-    rc = scp_from_vm(remote, local_output)
-    if rc == 0:
-        print(f"[ok] Screenshot → {local_output}")
-    return rc
+        print(f"[*] Copying screenshot to {local_output} …")
+        rc = scp_from_vm(remote, local_output)
+        if rc == 0:
+            try:
+                os.chmod(local_output, 0o600)
+            except OSError:
+                pass
+            print(f"[ok] Screenshot → {local_output}")
+        return rc
+    finally:
+        run(f"rm -rf {q_dir} 2>/dev/null || true")
 
 
 # ============================================================
@@ -2136,7 +2218,7 @@ _STAGE_DESCRIPTIONS = {
         "Take a headless screenshot of the i3 desktop",
         "  • Start Xvfb on display :99 (1920x1080)\n"
         "  • Launch i3 + alacritty into it\n"
-        "  • Capture to /tmp/vm_i3_screenshot.png and copy back\n"
+        "  • Capture to a private 0700 per-user directory and copy back\n"
         "  • Useful for verifying the desktop without RDP / a monitor",
     ),
 }
@@ -2181,7 +2263,7 @@ def full_setup(
     hw: dict | None = None,
     force_hyperv: bool | None = None,
     install_nvidia: bool = False,
-    screenshot_path: str = "/tmp/vm_i3_screenshot.png",
+    screenshot_path: str | None = None,
     interactive: bool | None = None,
 ) -> int:
     """Detect hardware → bootstrap sudo → install → deploy → validate → screenshot.
@@ -2189,6 +2271,8 @@ def full_setup(
     interactive=None (default): pick interactive ON when stdin is a TTY,
     OFF otherwise.  Pass True or False to force.
     """
+    if not screenshot_path:
+        screenshot_path = _default_screenshot_path()
     if interactive is None:
         # Auto: TTY → interactive, piped/SSH-without-tty → bypass.  This
         # keeps automation flows working with no extra flags.
@@ -2333,8 +2417,7 @@ def main(argv: list[str]) -> int:
         return validate(is_hyperv=is_hyperv, has_nvidia=has_nvidia)
 
     if action == "screenshot":
-        path = next((a for a in argv[2:] if not a.startswith("--")),
-                    "/tmp/vm_i3_screenshot.png")
+        path = next((a for a in argv[2:] if not a.startswith("--")), None)
         return take_screenshot(local_output=path)
 
     if action == "harden":
@@ -2352,7 +2435,7 @@ def main(argv: list[str]) -> int:
         # mistaken for a path.
         path = next(
             (a for a in argv[2:] if not a.startswith("-")),
-            "/tmp/vm_i3_screenshot.png",
+            None,
         )
         return full_setup(force_hyperv=force_hyperv,
                           install_nvidia=install_nvidia,

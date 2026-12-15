@@ -1,0 +1,13 @@
+[Unit]
+Description=Dotfiles provenance-verified boot auto-baseliner
+After=default.target
+Before=dotfiles-security-panel.service
+
+[Service]
+Type=oneshot
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc %h/.local/share/dotfiles/securitypanel/auto_baseline.py --boot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target plasma-workspace.target

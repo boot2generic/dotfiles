@@ -17,12 +17,36 @@ shopt -s nullglob
 BATS=(/sys/class/power_supply/BAT*)
 [[ ${#BATS[@]} -eq 0 ]] && exit 0
 
-bat="${BATS[0]##*/}"
-sysdir="/sys/class/power_supply/$bat"
-
-[[ -r "$sysdir/capacity" && -r "$sysdir/status" ]] || exit 0
-capacity=$(< "$sysdir/capacity")
-status=$(< "$sysdir/status")
+# Sum across all present batteries (supports dual-battery ThinkPads).
+tot_now=0 tot_full=0 cap_sum=0 cap_cnt=0 status="Unknown"
+for b in "${BATS[@]}"; do
+  if [[ -r "$b/energy_now" && -r "$b/energy_full" ]]; then
+    tot_now=$(( tot_now + $(< "$b/energy_now") ))
+    tot_full=$(( tot_full + $(< "$b/energy_full") ))
+  elif [[ -r "$b/charge_now" && -r "$b/charge_full" ]]; then
+    tot_now=$(( tot_now + $(< "$b/charge_now") ))
+    tot_full=$(( tot_full + $(< "$b/charge_full") ))
+  fi
+  if [[ -r "$b/capacity" ]]; then
+    cap_sum=$(( cap_sum + $(< "$b/capacity") ))
+    cap_cnt=$(( cap_cnt + 1 ))
+  fi
+  if [[ -r "$b/status" ]]; then
+    st="$(< "$b/status")"
+    # Prefer active Charging/Discharging over idle/Full on dual-bat rigs.
+    if [[ "$st" == "Charging" || "$st" == "Discharging" || "$status" == "Unknown" ]]; then
+      status="$st"
+    fi
+  fi
+done
+if (( tot_full > 0 )); then
+  capacity=$(( (tot_now * 100) / tot_full ))
+elif (( cap_cnt > 0 )); then
+  capacity=$(( cap_sum / cap_cnt ))
+else
+  exit 0
+fi
+(( capacity > 100 )) && capacity=100
 
 # Cyberpunk palette
 COL_RED="#ff0055"

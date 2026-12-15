@@ -64,8 +64,14 @@ QtObject {
     // The poller writes each cell file atomically (tmp + rename), so a
     // file:// read always sees a complete document.
     readonly property string dataDir: "@XDG_RUNTIME_DIR@/dotfiles"
-    // file:// URL of the wrapper file for cell c (candidate c, then c-1,
-    // is the newest possible document at any given tick).
+    // Direct JSON document URL (used by XMLHttpRequest when
+    // QML_XHR_ALLOW_FILE_READ=1 is set on plasma-plasmashell.service —
+    // avoids compiling a new .qmlc cache file every 5 s).
+    function jsonUrl() {
+        return "file://" + dataDir + "/security-panel.json"
+    }
+    // Fallback file:// URL of the wrapper file for cell c when XHR is
+    // unavailable (e.g. an un-restarted shell or Xvfb harness without env).
     function docUrl(c) {
         return "file://" + dataDir + "/security-panel-data-c" + c + ".qml"
     }

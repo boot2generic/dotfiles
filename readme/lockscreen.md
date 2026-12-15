@@ -25,7 +25,7 @@ mouse — i3lock will accept input immediately.)
 ## How the image is generated
 
 `lock.sh`:
-1. Looks up your wallpaper at `~/.config/wallpaper/wallpaper.png`.
+1. Resolves your active desktop wallpaper via `resolve_wallpaper()`: uses your live `~/.fehbg` custom image if present, or picks a random slide from `~/.config/wallpaper/slideshow/` (or active Plasma `SlidePaths` if `org.kde.slideshow` is configured), falling back to `~/.config/wallpaper/wallpaper.png`.
 2. Resolves the screen geometry dynamically — `xdpyinfo` first,
    `xrandr | awk '/^Screen 0/'` (the `current ...` field) second,
    `1920x1080` fallback last. A degenerate `0x0` is rejected.  The
@@ -71,22 +71,23 @@ TIME=$(date '+%I:%M %p')    # 12-hour with am/pm
 
 ---
 
-## Auto-lock on idle
+## Auto-lock on idle & display blanking (DPMS)
 
-The dotfiles don't ship an auto-lock daemon by default. To add one:
+Auto-lock and locked display power-off are **enabled by default** on the i3/X11 path:
+
+- **`~/.config/i3/scripts/power-policy.sh`** (invoked by `exec_always` in `~/.config/i3/config` right before `xss-lock`) detects whether the machine is a desktop or laptop via DMI chassis type (`8|9|10|11|14|31|32`) or `/proc/acpi/button/lid/*`:
+  - **Desktop:** `xset s 900 0` (auto-lock via `xss-lock` after **15 minutes** of inactivity) and `xset +dpms dpms 0 0 910` (displays power off right after lock; system never sleeps).
+  - **Laptop:** `xset s 600 0` (auto-lock after **10 minutes**) and `xset +dpms dpms 0 0 615`.
+- **`~/.config/lockscreen/lock.sh`** switches X11 DPMS to `xset +dpms dpms 0 0 10` immediately before `i3lock --nofork`, so displays power off **10 seconds** after locking (and 10 seconds after any accidental mouse/key wake while locked). On unlock (or `EXIT`/`INT`/`TERM`), `_cleanup_lock` restores the normal unlocked DPMS timeout (`910`s desktop / `615`s laptop).
+
+Verify active X11 timeouts in a running i3 session:
 
 ```bash
-# Install:
-sudo apt install xss-lock xidlehook
-
-# Add to ~/.xsession (or i3 config) before exec i3:
-xss-lock --transfer-sleep-lock -- ~/.config/lockscreen/lock.sh &
-xidlehook --not-when-fullscreen --not-when-audio \
-    --timer 600 '~/.config/lockscreen/lock.sh' '' &
+~/.config/i3/scripts/power-policy.sh --print-policy
+xset q | grep -A3 -E 'Screen Saver|DPMS'
 ```
 
-Locks after 10 minutes idle, but skips when audio is playing or a fullscreen
-app is active (e.g. video playback).
+If you want media/fullscreen inhibition on top of `xss-lock`, you can also layer `xidlehook --not-when-fullscreen --not-when-audio`.
 
 ---
 

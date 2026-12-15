@@ -24,7 +24,15 @@ BAR_LEN=20
 action="${1:-get}"
 
 case "$action" in
-  up)        pactl set-sink-volume "$SINK"   "+${STEP}"  ;;
+  up)
+    cur=$(pactl get-sink-volume "$SINK" | head -1 | grep -oE '[0-9]+%' | head -1 | tr -d '%')
+    cur="${cur:-0}"
+    if (( cur + 5 >= 100 )); then
+      pactl set-sink-volume "$SINK" 100%
+    else
+      pactl set-sink-volume "$SINK" "+${STEP}"
+    fi
+    ;;
   down)      pactl set-sink-volume "$SINK"   "-${STEP}"  ;;
   mute)      pactl set-sink-mute   "$SINK"   toggle      ;;
   mute-mic)  pactl set-source-mute "$SOURCE" toggle      ;;

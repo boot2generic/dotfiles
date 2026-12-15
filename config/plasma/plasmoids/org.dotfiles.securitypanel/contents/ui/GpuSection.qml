@@ -24,7 +24,7 @@ Column {
     // 75+-slot frame; narrower frames shrink it (X11 test stack:
     // 70 slots → 63) so the row never runs past the frame.
     SlotMeter { id: _meter; frameWidth: root.width }
-    property int _nameChars: Math.max(0, Math.min(68, _meter.slots - 7))
+    property int _nameChars: Math.max(0, _meter.slots - 7)
 
     SectionHeader { title: "  GPU"; topSpacing: 12 }
 
@@ -48,6 +48,7 @@ Column {
         spacing: 0
         Cell { text: "Load   "; chars: 7; color: PlasmaCore.Theme.disabledTextColor }
         Text {
+            textFormat: Text.PlainText
             text: g ? _util(g.util_pct) + " util  " + _util(g.util_mem_pct, " mem") : ""
             color: PlasmaCore.Theme.textColor
             font.family: DataConstants.font
@@ -59,6 +60,7 @@ Column {
         spacing: 0
         Cell { text: "VRAM   "; chars: 7; color: PlasmaCore.Theme.disabledTextColor }
         Text {
+            textFormat: Text.PlainText
             text: g ? _raw(g.mem_used_mb) + "/" + _raw(g.mem_total_mb) + " MB" : ""
             color: PlasmaCore.Theme.textColor
             font.family: DataConstants.font
@@ -70,12 +72,45 @@ Column {
         spacing: 0
         Cell { text: "Temp   "; chars: 7; color: PlasmaCore.Theme.disabledTextColor }
         Text {
+            textFormat: Text.PlainText
             text: g ? _raw(g.temp_c) + (g.temp_c !== null && g.temp_c !== undefined ? "°C" : "")
-                    + "  " + _raw(g.power_w) + (g.power_w !== null && g.power_w !== undefined ? "W" : "")
+                    + "  " + _powerStr(g)
                     : ""
             color: PlasmaCore.Theme.textColor
             font.family: DataConstants.font
             font.pointSize: DataConstants.bodyPointSize
+        }
+        Text {
+            textFormat: Text.PlainText
+            visible: g !== null && g !== undefined && g.power_spark !== undefined && g.power_spark !== ""
+            text: visible ? "  " + g.power_spark : ""
+            color: PlasmaCore.Theme.disabledTextColor
+            font.family: DataConstants.font
+            font.pointSize: DataConstants.bodyPointSize
+        }
+        Text {
+            textFormat: Text.PlainText
+            visible: g !== null && g !== undefined && g.throttle !== null && g.throttle !== undefined
+                     && g.throttle !== "" && g.throttle !== "none"
+            text: visible ? "  [" + g.throttle + "]" : ""
+            color: g && g.throttle_sev === "bad"
+                   ? PlasmaCore.Theme.negativeTextColor
+                   : PlasmaCore.Theme.neutralTextColor
+            font.family: DataConstants.font
+            font.pointSize: DataConstants.bodyPointSize
+        }
+    }
+
+    Row {
+        spacing: 0
+        visible: g !== null && g !== undefined && g.top_procs !== null && g.top_procs !== undefined
+                 && g.top_procs.length > 0
+
+        Cell { text: "Procs  "; chars: 7; color: PlasmaCore.Theme.disabledTextColor }
+        Cell {
+            text: g && g.top_procs ? _procsStr(g.top_procs) : ""
+            chars: _nameChars
+            color: PlasmaCore.Theme.textColor
         }
     }
 
@@ -91,5 +126,21 @@ Column {
     function _raw(v) {
         if (v === null || v === undefined) return "[N/A]"
         return String(v)
+    }
+
+    function _powerStr(gpuObj) {
+        if (!gpuObj || gpuObj.power_w === null || gpuObj.power_w === undefined) return "[N/A]"
+        if (gpuObj.power_limit_w !== null && gpuObj.power_limit_w !== undefined) {
+            return String(gpuObj.power_w) + "/" + String(gpuObj.power_limit_w) + "W"
+        }
+        return String(gpuObj.power_w) + "W"
+    }
+
+    function _procsStr(procs) {
+        var out = []
+        for (var i = 0; i < procs.length && i < 6; i++) {
+            out.push(procs[i].comm + " " + procs[i].vram_mb + "M")
+        }
+        return out.join(" · ")
     }
 }

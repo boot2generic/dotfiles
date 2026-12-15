@@ -206,7 +206,7 @@ if isinstance(tag, str):
     # ever rejects a real tag the maintainer can pin frozen and submit
     # an issue.  Limit to 128 chars so a pathological tag doesn't blow
     # up downstream argv length.
-    if [[ ! "$resolved_version" =~ ^[A-Za-z0-9._+-]{1,128}$ ]]; then
+    if [[ ! "$resolved_version" =~ ^[A-Za-z0-9._+-]{1,128}$ ]] || [[ "$resolved_version" == *".."* ]]; then
         err "GitHub tag_name failed sanity check: $resolved_version"
         err "  expected: ^[A-Za-z0-9._+-]{1,128}$"
         emit "installed=false skipped_reason=bad-tag-name"
@@ -232,17 +232,45 @@ resolved_asset="${resolved_asset//\{version_no_v\}/$resolved_version_no_v}"
 asset_url="https://github.com/$repo/releases/download/$resolved_version/$resolved_asset"
 
 # ── Already-installed short-circuit (frozen only) ─────────────────
-# If the destination file's SHA already matches the pinned arch SHA,
-# nothing to do.  In track-latest mode we have no manifest sha to
-# compare against, so we'd have to download to know — at which point
-# we may as well install.  Skipping the short-circuit in that mode is
-# the simplest honest answer.
-if [[ "$pin_mode" == "frozen" && -f "$install_to" ]]; then
-    have_sha="$(sha256sum "$install_to" | awk '{print $1}')"
-    if [[ "$have_sha" == "$expected_sha" ]]; then
-        ok "$install_to already at pinned SHA"
-        emit "installed=false skipped_reason=already-installed"
-        exit 0
+# 1) Bare-binary install: destination file's SHA matches expected_sha.
+# 2) Archive install (.tar.*/.zip): archive SHA != extracted binary/dir,
+#    so check lockfile's recorded sha256 + version AND confirm destination
+#    exists in the right shape (for .zip font dirs, refuse to short-circuit
+#    if a broken regular file sits at $install_to).
+if [[ "$pin_mode" == "frozen" ]]; then
+    if [[ -f "$install_to" && "$resolved_asset" != *.zip ]]; then
+        have_sha="$(sha256sum "$install_to" | awk '{print $1}')"
+        if [[ "$have_sha" == "$expected_sha" ]]; then
+            ok "$install_to already at pinned SHA"
+            emit "installed=false skipped_reason=already-installed"
+            exit 0
+        fi
+    fi
+    if [[ -n "$LOCKFILE_PATH" && -f "$LOCKFILE_PATH" ]]; then
+        lock_sha="$(sed -nE 's/^[[:space:]]*(installed_)?sha256[[:space:]]*=[[:space:]]*"?([0-9a-fA-F]{64})"?.*$/\2/p' "$LOCKFILE_PATH" | head -n 1 || true)"
+        lock_ver="$(sed -nE 's/^[[:space:]]*(installed_)?version[[:space:]]*=[[:space:]]*"?([^"#[:space:]]+)"?.*$/\2/p' "$LOCKFILE_PATH" | head -n 1 || true)"
+        target_ok=0
+        if [[ "$resolved_asset" == *.zip ]]; then
+            [[ -d "$install_to" ]] && target_ok=1
+        else
+            [[ -e "$install_to" ]] && target_ok=1
+        fi
+        if [[ "$target_ok" -eq 1 && "$lock_sha" == "$expected_sha" && "$lock_ver" == "$resolved_version" ]]; then
+            ok "$app_name already installed at pinned archive SHA ($resolved_version)"
+            emit "installed=false skipped_reason=already-installed"
+            exit 0
+        fi
+    fi
+elif [[ "$pin_mode" == "track-latest" && -n "$LOCKFILE_PATH" && -f "$LOCKFILE_PATH" && -f "$install_to" ]]; then
+    lock_sha="$(sed -nE 's/^[[:space:]]*(installed_)?sha256[[:space:]]*=[[:space:]]*"?([0-9a-fA-F]{64})"?.*$/\2/p' "$LOCKFILE_PATH" | head -n 1 || true)"
+    lock_ver="$(sed -nE 's/^[[:space:]]*(installed_)?version[[:space:]]*=[[:space:]]*"?([^"#[:space:]]+)"?.*$/\2/p' "$LOCKFILE_PATH" | head -n 1 || true)"
+    if [[ -n "$lock_ver" && "$lock_ver" == "$resolved_version" && -n "$lock_sha" ]]; then
+        have_sha="$(sha256sum "$install_to" | awk '{print $1}')"
+        if [[ "$have_sha" == "$lock_sha" ]]; then
+            ok "$install_to already at latest release ($resolved_version)"
+            emit "installed=false skipped_reason=already-installed"
+            exit 0
+        fi
     fi
 fi
 
@@ -346,9 +374,22 @@ if [[ -n "$gpg_fingerprint" ]]; then
         emit "installed=false skipped_reason=gpg-helpers-missing"
         exit 1
     fi
+    local_kr=""
+    for _kr_cand in "${REPO_DIR}/config/apps/${app_name}/signing-key.asc" \
+                    "${REPO_DIR}/config/apps/${app_name}/signing-key.gpg"; do
+        if [[ -f "$_kr_cand" ]]; then
+            local_kr="$_kr_cand"
+            break
+        fi
+    done
+    if [[ -z "$local_kr" ]]; then
+        err "gpg_fingerprint pinned for ${app_name} but no signing-key.{asc,gpg} found under config/apps/${app_name}/"
+        emit "installed=false skipped_reason=gpg-keyring-missing"
+        exit 1
+    fi
     sig_status=""
     sig_rc=0
-    sig_status="$(gpg_verify_pinned "$sig_file" "$asset_file" "$gpg_fingerprint")" || sig_rc=$?
+    sig_status="$(gpg_verify_pinned "$sig_file" "$asset_file" "$gpg_fingerprint" "$local_kr")" || sig_rc=$?
     if (( sig_rc != 0 )); then
         err "gpg verification failed: $sig_status"
         emit "installed=false skipped_reason=gpg-verify-failed"
@@ -360,73 +401,139 @@ elif [[ "$pin_mode" == "track-latest" ]]; then
     warn "no gpg_fingerprint pinned for $repo — HTTPS is the only integrity check"
 fi
 
-# ── Install ───────────────────────────────────────────────────────
-# Detect archive vs bare binary by suffix.  Three tarball flavors
-# cover ~all practical github releases; .zip is rare enough that
-# we'll add it on demand instead of guessing extraction now.
-binary_to_install=""
-case "$resolved_asset" in
-    *.tar.gz|*.tgz|*.tar.xz)
-        log "extracting archive …"
-        extract_dir="$workdir/extracted"
-        mkdir -p "$extract_dir"
-        # Defensive tar flags:
-        #   --no-same-owner / --no-same-permissions
-        #     don't restore archive's uid/gid/mode (would let a hostile
-        #     tarball drop setuid bits in $workdir)
-        #   --no-overwrite-dir
-        #     refuse to clobber an existing directory's metadata
-        #   --no-acls / --no-xattrs
-        #     don't restore extended attributes (selinux contexts etc.)
-        #   --restrict
-        #     refuse to follow symlinks during extraction (newer tar);
-        #     fall back gracefully on older tar via `|| true` is wrong
-        #     since we'd then run with the unsafe defaults — instead we
-        #     just omit --restrict and rely on the other flags.
-        if ! tar --no-same-owner --no-same-permissions --no-overwrite-dir \
-                 --no-acls --no-xattrs \
-                 -xf "$asset_file" -C "$extract_dir" 2>&2; then
-            err "tar extraction failed"
-            emit "installed=false skipped_reason=extract-failed"
-            exit 2
-        fi
-        if [[ -n "$extract_path" ]]; then
-            binary_to_install="$extract_dir/$extract_path"
-        else
-            # Look for a single executable in the extracted root.
-            # If multiple match, manifest MUST set extract_path —
-            # bail out rather than guess.
-            mapfile -t candidates < <(find "$extract_dir" -maxdepth 2 -type f -perm -u+x)
-            if [[ "${#candidates[@]}" -eq 0 ]]; then
-                # Some tarballs ship non-executable files; try by name.
-                mapfile -t candidates < <(find "$extract_dir" -maxdepth 2 -type f \
-                    -name "$(basename "$install_to")")
-            fi
-            if [[ "${#candidates[@]}" -ne 1 ]]; then
-                err "could not auto-locate binary in archive (${#candidates[@]} candidates) — set extract_path"
-                emit "installed=false skipped_reason=extract-path-ambiguous"
-                exit 1
-            fi
-            binary_to_install="${candidates[0]}"
-        fi
-        ;;
-    *)
-        # Bare binary — install directly.
-        binary_to_install="$asset_file"
-        ;;
-esac
+# ── Install (root-only /run staging + root SHA-256 re-verification) ─
+# Copy the verified asset into a root-owned 0700 /run directory and re-verify
+# its SHA-256 AS ROOT before extracting or installing so a same-UID /tmp watcher
+# cannot swap the archive or extracted binary between verification and `install`.
+log "root-staging & installing → $install_to"
+if ! sudo /usr/bin/python3 -I - \
+    "$asset_file" "$resolved_asset" "$runtime_sha" "$install_to" "$extract_path" <<'PYEOF' 2>&2
+import hashlib, os, shutil, stat, subprocess, sys, tarfile, tempfile, zipfile
+from pathlib import Path
 
-if [[ ! -f "$binary_to_install" ]]; then
-    err "expected binary not found: $binary_to_install"
-    emit "installed=false skipped_reason=binary-missing"
-    exit 2
-fi
+asset_src, asset_name, want_sha, install_to, extract_path = sys.argv[1:6]
+td = tempfile.mkdtemp(prefix="dotfiles-ghrel-", dir="/run")
+try:
+    os.chmod(td, 0o700)
+    staged = os.path.join(td, os.path.basename(asset_name) or "asset")
+    shutil.copyfile(asset_src, staged)
+    os.chmod(staged, 0o600)
+    os.chown(staged, 0, 0)
 
-log "installing → $install_to"
-if ! sudo install -D -m 0755 "$binary_to_install" "$install_to" 2>&2; then
-    err "install -D failed (target: $install_to)"
+    # Re-verify SHA-256 on the root-owned /run copy
+    h = hashlib.sha256()
+    with open(staged, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    if h.hexdigest().lower() != want_sha.lower():
+        sys.stderr.write("REFUSED: root-staged asset SHA-256 mismatch (possible /tmp TOCTOU swap)\n")
+        sys.exit(99)
+
+    extract_dir = os.path.join(td, "extracted")
+    binary_to_install = ""
+    installed_zip_dir = False
+
+    if asset_name.endswith(".zip"):
+        os.makedirs(extract_dir, mode=0o700, exist_ok=True)
+        out_dir = os.path.realpath(extract_dir)
+        with zipfile.ZipFile(staged, "r") as zf:
+            for info in zf.infolist():
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    sys.stderr.write(f"refusing symlink in zip: {info.filename}\n")
+                    sys.exit(1)
+                dest = os.path.realpath(os.path.join(out_dir, info.filename))
+                if dest != out_dir and not dest.startswith(out_dir + os.sep):
+                    sys.stderr.write(f"ZipSlip path rejected: {info.filename}\n")
+                    sys.exit(1)
+                if info.is_dir():
+                    os.makedirs(dest, exist_ok=True)
+                else:
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
+                        dst_f.write(src_f.read())
+        if extract_path:
+            binary_to_install = os.path.join(out_dir, extract_path)
+        else:
+            fonts = [
+                str(p) for p in Path(out_dir).rglob("*")
+                if p.is_file() and not p.is_symlink() and p.suffix.lower() in (".ttf", ".otf")
+            ]
+            if fonts:
+                it_p = Path(install_to)
+                if it_p.is_file() or it_p.is_symlink():
+                    it_p.unlink()
+                it_p.mkdir(parents=True, exist_ok=True)
+                os.chmod(it_p, 0o755)
+                os.chown(it_p, 0, 0)
+                for ff in fonts:
+                    dst_f = it_p / os.path.basename(ff)
+                    shutil.copyfile(ff, dst_f)
+                    os.chmod(dst_f, 0o644)
+                    os.chown(dst_f, 0, 0)
+                installed_zip_dir = True
+            else:
+                bname = os.path.basename(install_to)
+                cands = [
+                    str(p) for p in Path(out_dir).rglob(bname)
+                    if p.is_file() and not p.is_symlink()
+                ]
+                if len(cands) != 1:
+                    sys.stderr.write(f"could not auto-locate binary in zip ({len(cands)} candidates)\n")
+                    sys.exit(1)
+                binary_to_install = cands[0]
+    elif asset_name.endswith((".tar.gz", ".tgz", ".tar.xz")):
+        os.makedirs(extract_dir, mode=0o700, exist_ok=True)
+        out_dir = os.path.realpath(extract_dir)
+        with tarfile.open(staged, "r:*") as tf:
+            for m in tf.getmembers():
+                if m.issym() or m.islnk() or m.isdev():
+                    sys.stderr.write(f"refusing unsafe tar member ({m.type}): {m.name}\n")
+                    sys.exit(1)
+            tf.extractall(out_dir, filter="data")
+        if extract_path:
+            binary_to_install = os.path.join(out_dir, extract_path)
+        else:
+            bname = os.path.basename(install_to)
+            cands = [
+                str(p) for p in Path(out_dir).rglob("*")
+                if p.is_file() and not p.is_symlink() and (os.stat(p).st_mode & 0o100)
+            ]
+            if not cands:
+                cands = [str(p) for p in Path(out_dir).rglob(bname) if p.is_file() and not p.is_symlink()]
+            if len(cands) != 1:
+                sys.stderr.write(f"could not auto-locate binary in archive ({len(cands)} candidates)\n")
+                sys.exit(1)
+            binary_to_install = cands[0]
+    else:
+        binary_to_install = staged
+
+    if not installed_zip_dir:
+        if os.path.islink(binary_to_install) or not os.path.isfile(binary_to_install):
+            sys.stderr.write(f"expected regular non-symlink binary not found: {binary_to_install}\n")
+            sys.exit(2)
+        rp_bin = os.path.realpath(binary_to_install)
+        rp_td = os.path.realpath(td)
+        if not rp_bin.startswith(rp_td + os.sep):
+            sys.stderr.write(f"refusing binary outside root staging dir: {rp_bin}\n")
+            sys.exit(2)
+        dst_parent = os.path.dirname(install_to)
+        if dst_parent:
+            os.makedirs(dst_parent, mode=0o755, exist_ok=True)
+        tmp_dst = f"{install_to}.tmp.{os.getpid()}"
+        shutil.copyfile(rp_bin, tmp_dst)
+        os.chmod(tmp_dst, 0o755)
+        os.chown(tmp_dst, 0, 0)
+        os.replace(tmp_dst, install_to)
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+PYEOF
+then
+    err "root-staged install failed (target: $install_to)"
     emit "installed=false skipped_reason=install-failed"
     exit 2
+fi
+if [[ "$resolved_asset" == *.zip && -d "$install_to" ]] && command -v fc-cache >/dev/null 2>&1; then
+    fc-cache -f "$install_to" >/dev/null 2>&1 || fc-cache -f >/dev/null 2>&1 || true
 fi
 
 ok "$install_to installed (version $resolved_version)"

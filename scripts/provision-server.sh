@@ -214,6 +214,13 @@ common_install_tpm
 [[ "${WANT_NVIM:-1}" == 1 ]] && common_nvim_plugin_sync online
 common_set_default_shell_zsh
 common_tighten_zsh_history
+mkdir -p "$HOME/.local/bin"
+if [[ -f "$HOME/.config/conky/sectop.py" ]]; then
+    chmod 0755 "$HOME/.config/conky/"*.py 2>/dev/null || true
+    ln -sf "$HOME/.config/conky/sectop.py" "$HOME/.local/bin/sectop"
+    ln -sf "$HOME/.config/conky/sectop.py" "$HOME/.local/bin/secpanel"
+    ok "sectop + secpanel installed (run \`sectop\` over SSH/tmux)"
+fi
 echo
 echo "  ── done ──"
 REMOTE_EOF
@@ -222,7 +229,7 @@ REMOTE_EOF
 # ── Push minimal config tree to remote ────────────────────────────
 RSYNC_OPTS=(-az --delete --exclude='__pycache__' --exclude='*.pyc'
             --exclude='.git' --exclude='.DS_Store')
-declare -a SYNC_DIRS=(zsh starship tmux)
+declare -a SYNC_DIRS=(zsh starship tmux conky)
 (( WANT_NVIM == 1 )) && SYNC_DIRS+=(nvim)
 
 if (( DRY_RUN == 1 )); then
@@ -256,6 +263,19 @@ for d in "${SYNC_DIRS[@]}"; do
         warn "  $src missing — skipping"
     fi
 done
+if [[ -f "$REPO_DIR/config/plasma/securitypanel/auto_baseline.py" ]]; then
+    ssh "${SSH_OPTS[@]}" "$TARGET" 'mkdir -p ~/.local/share/dotfiles/securitypanel'
+    rsync -az "$REPO_DIR/config/plasma/securitypanel/auto_baseline.py" \
+        "$TARGET:~/.local/share/dotfiles/securitypanel/auto_baseline.py"
+    ssh "${SSH_OPTS[@]}" "$TARGET" 'chmod 0755 ~/.local/share/dotfiles/securitypanel/auto_baseline.py'
+    ok "  auto_baseline.py → ~/.local/share/dotfiles/securitypanel/"
+fi
+if [[ -f "$REPO_DIR/scripts/sandbox-run.sh" ]]; then
+    ssh "${SSH_OPTS[@]}" "$TARGET" 'mkdir -p ~/.local/share/dotfiles ~/.local/bin'
+    rsync -az "$REPO_DIR/scripts/sandbox-run.sh" "$TARGET:~/.local/share/dotfiles/sandbox-run.sh"
+    ssh "${SSH_OPTS[@]}" "$TARGET" 'chmod 0755 ~/.local/share/dotfiles/sandbox-run.sh && ln -sf ../share/dotfiles/sandbox-run.sh ~/.local/bin/dotfiles-sandbox && ln -sf ../share/dotfiles/sandbox-run.sh ~/.local/bin/sbx'
+    ok "  sandbox-run.sh → ~/.local/bin/sbx"
+fi
 
 # ── Run the remote-side install ───────────────────────────────────
 # Stream the shared library + driver to ssh's stdin.  Bash reads them

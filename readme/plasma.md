@@ -39,6 +39,29 @@ The SDDM greeter itself runs in X11 mode (Debian default), so the greeter render
 ./local_setup.sh setup --plasma --bypass
 ```
 
+### Profiles (easier than composing the flags yourself)
+
+An interactive `setup` on a real terminal offers a numbered menu of these
+profiles (Enter accepts the detection-backed recommendation); the same
+names work as `--profile=NAME` for scripted/headless runs. Either way
+they expand to the equivalent flags below, so the two can never drift.
+
+| Profile | Equivalent flags | Installs |
+|---|---|---|
+| `nvidia` | `--desktop=plasma --nvidia` | Full GPU desktop, Plasma Wayland + all apps + **securitypanel widget** + `sectop` |
+| `intel-amd` | `--desktop=plasma` | Full GPU desktop, Plasma Wayland + all apps + **widget** + `sectop` |
+| `vm` / `i3` | `--desktop=i3 --no-gpu` | Full X11 i3 desktop + **Conky HUD + Polybar security pill + `sectop` scratchpad** |
+| `dev-server` | `--desktop=headless` + dev toolchain + Nix | Headless developer server (zero GUI) + CLI security apps + **`sectop` TUI** + full hardening |
+| `headless` | `--desktop=headless --no-nix` | Lean headless server (zero GUI) + CLI security apps + **`sectop` TUI** + full hardening |
+| `minimal` | (terminal action) | Shell stack + **`sectop` TUI** only (no desktop/DM/firewall changes) |
+
+Rule of thumb: **conky only launches on boot on the X11 / no-GPU / i3
+profile.** Plasma profiles deploy the securitypanel widget and retire
+conky's desktop integration (autostart entry, KWin pin, running
+process) so the two never double up. `--profile=` is mutually exclusive
+with the desktop/GPU flags it stands in for (`--desktop`, `--plasma`,
+`--i3`, `--nvidia`, …) — the installer refuses a contradictory mix.
+
 The plasma path is fully additive over the i3 path — none of the i3 configs are removed from the repo. You can switch back at any time:
 
 ```bash
@@ -84,7 +107,9 @@ The Plasma path ships a `CyberpunkCyan` color scheme that mirrors the alacritty 
 | Negative | `#ff0055` | 255, 0, 85 |
 | Visited / secondary | `#ff00cc` | 255, 0, 204 |
 
-The color scheme is the keystone — KWin window borders, krunner, knotifications, GTK apps (via `plasma-integration`), and the lock screen all inherit from it. The deploy phase calls `plasma-apply-colorscheme CyberpunkCyan` (which is idempotent, version-stable across Plasma 6.x). On first plasma login the `~/.config/autostart/cyberpunk-theme.desktop` entry re-runs `apply-theme.sh` to live-apply the wallpaper too.
+The color scheme is the keystone — KWin window borders, krunner, knotifications, GTK apps (via `plasma-integration`), and the lock screen all inherit from it. The deploy phase calls `plasma-apply-colorscheme CyberpunkCyan` (which is idempotent, version-stable across Plasma 6.x). On first plasma login the `~/.config/autostart/cyberpunk-theme.desktop` entry re-runs `apply-theme.sh` to live-apply the theme + wallpaper too.
+
+**Wallpaper is applied once — and mirrored live to your lockscreen.** `apply-theme.sh` pushes the default wallpaper only the first time it finds a live shell, then writes `~/.local/state/dotfiles/wallpaper-managed` so later logins (and later `deploy`s) *leave your System Settings choice in place*. `~/.config/plasma/sync-lockscreen-wallpaper.py` (invoked at `deploy`, at login via `apply-theme.sh`, and automatically mid-session whenever `~/.config/plasma-org.kde.plasma.desktop-appletsrc` changes via `dotfiles-wallpaper-sync.path`) keeps `~/.config/kscreenlockerrc` matching your desktop wallpaper — whether a single image (`org.kde.image`), a slideshow (`org.kde.slideshow` with `SlidePaths`, `SlideInterval`, and `SlideshowMode`), or any other Plasma wallpaper plugin. Opt out with `touch ~/.config/dotfiles-local/keep-lockscreen-wallpaper`.
 
 Konsole gets its own matching profile + colorscheme — opening konsole from dolphin gives you the same colors as alacritty.
 
@@ -155,8 +180,10 @@ CLI:
 
 | Invocation | What it does |
 |---|---|
-| `kscreen-baseline.py --snapshot` | Write current state (mode, scale, VRR policy, HDR, enabled) for every connected output to `~/.config/dotfiles/kscreen-baseline.json`. Refuses to write an empty baseline. Records `/etc/machine-id` for cross-machine detection (see D8 recovery below). |
-| `kscreen-baseline.py` (or `apply`) | Default action — replay the saved baseline. Silent no-op when no baseline exists, so a fresh install doesn't break. |
+| `kscreen-baseline.py --snapshot` | Write current state (mode, scale, VRR, HDR, WCG, RGB range, color power preference) for every connected output to `~/.config/dotfiles/kscreen-baseline.json`. Refuses to write an empty baseline. Records `/etc/machine-id` for cross-machine detection (see D8 recovery below). |
+| `kscreen-baseline.py` (or `apply`) | Default action — replay the saved baseline atomically. If you edited Display Configuration in KDE System Settings *after* the last snapshot, auto-refreshes the baseline from your new System Settings layout instead of reverting it (pass `--force` to override). |
+| `kscreen-baseline.py --autoconfigure` | GPU-aware multi-monitor optimizer (`--auto`): detects GPU vendor/tier, EDID OLED/model names, HDR/WCG/VRR capabilities, and DSC 4-head + flicker-free active pixel-rate budgets. Prioritizes the primary/hero display (e.g. center 32" 4K 240 Hz OLED at full `3840x2160@240` + HDR + WCG + Full RGB + `preferAccuracy` + 125% scale) while keeping side monitors at full native resolution and stepping down refresh rate (e.g. 2× `2560x1440@144` single-head non-DSC SDR, `vrr=never`) so the GPU never overloads or flickers. Add `--dry-run` to preview without changing displays. |
+| `kscreen-baseline.py --autoconfigure --if-unconfigured` | Used automatically at login/deploy: runs autoconfigure ONLY on virgin installs (`display-autoconfig-armed`). If `~/.local/share/kscreen/` already has a working configuration, marks `display-preserved`, touches **zero** monitor settings, and passively snapshots your current setup. Opt out permanently via `touch ~/.config/dotfiles-local/keep-display-settings`. |
 | `kscreen-baseline.py --show` | Print the current baseline JSON. |
 | `kscreen-baseline.py --reset` | Delete the baseline file. |
 | `kscreen-baseline.py --enable-hdr <output>` | Probe capability, toggle HDR on, **persist the new state to the baseline** so the next `apply` re-asserts it. |
@@ -229,7 +256,7 @@ The plasma path ships `~/.config/kglobalshortcutsrc` with the key bindings i3 us
 | Hotkey | Action | i3 equivalent |
 |---|---|---|
 | `Meta+Return` | Launch Alacritty | `bindsym $mod+Return exec alacritty` |
-| `Ctrl+Return` | Launch Alacritty (secondary; unbinds Konsole's launcher) | – |
+| `Ctrl+Alt+T` | Launch Alacritty (secondary; unbinds Konsole's launcher) | – |
 | `Meta+1`…`Meta+4` | Switch to virtual desktop 1–4 | `bindsym $mod+1..4 workspace 1..4` |
 | `Meta+Shift+1`…`Meta+Shift+4` | Move active window to desktop 1–4 | `bindsym $mod+Shift+1..4 move container to workspace 1..4` |
 | `Meta+period` / `Meta+comma` | Cycle desktop right / left | `bindsym $mod+period/comma` |
@@ -278,8 +305,12 @@ native Plasma chrome. On every `deploy` the conky desktop integration is
 retired (detection-based, idempotent — a second run finds nothing and is
 a no-op):
 
-- `~/.config/autostart/conky.desktop` (the old plasma autostart) is removed;
-  any *other* `conky*.desktop` entry is left alone and warned about.
+- any `~/.config/autostart/*.desktop` entry whose `Exec=` points at **our**
+  `conky.conf` (the old plasma autostart, by whatever name it carries) is
+  removed — so conky can't relaunch at the next boot. A *foreign* conky
+  autostart (another tool's, pointing elsewhere) is detected and warned
+  about but left alone. A system-wide `/etc/xdg/autostart/conky*.desktop`
+  (root-owned, never installed by us) is detected + warned, never deleted.
 - the `conky-desktop-pin` rule is removed from `~/.config/kwinrulesrc`
   (the old KWin below/skip-taskbar pin for the XWayland window) — surgically:
   other rules in the file, and the `count=`/`rules=` bookkeeping, are
@@ -311,21 +342,45 @@ QML cannot run processes, so a **poller user service**
 systemd at login) bridges the shell helpers and the widget:
 
 ```
-~/.config/conky/*.py helpers (per-section cadence: network / gpu /
-disk / system every 5 s tick, connections 6 s, listening 9 s,
-cpu_temp / clipboard 10 s, health 30 s)
-        │  every 5 s (ticks grid-aligned to 5 s wall boundaries)
+dotfiles-auto-baseline.service (oneshot, once per boot_id, Before=panel)
+        │  provenance-verified baseline reconciliation against Golden Anchors
+        ▼
+~/.config/conky/*.py helpers (per-section cadence: network / connections /
+capture every 2 s, inbound / listening / gpu / disk / system every 4 s,
+cpu_temp / clipboard 10 s, displays 15 s, health 20 s)
+        │  2.5 s tick + sub-second Linux inotify (/dev/video*, autostart,
+        │  systemd/user, conky) & udevadm (usb/drm/net) event wakeups
         ▼
 dotfiles-security-panel.service → poller.py (aggregator)
-        │  atomic writes
+        │  atomic write (0600) + edge-triggered notify-send on new BAD alerts
         ▼
-$XDG_RUNTIME_DIR/dotfiles/security-panel.json            (0600; verification copy)
-$XDG_RUNTIME_DIR/dotfiles/security-panel-data-c<cell>.qml (one per 5 s cell)
-        │  cell = floor(ts / 5) — written exactly once, pruned to the
-        │  3-cell window the widget probes
-        ▼  Loader candidates c, c−1, c−2; strictly-newest ts wins
+$XDG_RUNTIME_DIR/dotfiles/security-panel.json
+        │  XMLHttpRequest read (QML_XHR_ALLOW_FILE_READ=1; zero .qmlc churn)
+        ▼
 org.dotfiles.securitypanel (desktop containment [1], top-right)
 ```
+
+Anti-clutter & forensic interactivity:
+- **Exception-First `HEALTH` bar:** collapses all green/dim checks into a single
+  posture bar (`25/25 OK  [all ▸]`) while keeping any `WARN`/`BAD` row always
+  visible. Click `[all ▸]` / `[hide ▾]` to inspect every check.
+- **`RECENT ALERTS` bar:** self-hiding 90-second transient latch for bursts
+  (camera opens, new USB devices, inbound LAN scans, outbound pivots) so
+  fleeting compromises remain visible even after the socket or process exits.
+- **Universal clickable forensic drawers:** click any row in `HEALTH`,
+  `CAPTURE`, `INBOUND DEFENSE`, `LISTENING PORTS`, or `CONNECTIONS` to inspect
+  process ancestry (`parent → proc`), secret-redacted `cmdline`, resolved `exe`,
+  systemd unit, and a 1-click `[copy]` button for `ufw` / `audit.sh` / `ausearch`
+  remediation commands.
+- **Zero-height Unicode sparklines:** inline 12-sample trend sparklines (`▁▂▃▄▅▆▇█`)
+  embedded directly on `SYSTEM` load, `GPU` power, `DISK` I/O, and `NETWORK`
+  RX/TX rows without adding vertical height.
+- `SYSTEM` also displays live connected monitor modes/Hz (`Disp`, warning on
+  refresh-rate drops vs `kscreen-baseline.json`), `CAPTURE` alerts on active
+  mic/camera/Wayland screencasts, `INBOUND DEFENSE` tracks UFW blocks, SSH
+  probes, half-open `SYN_RECV` scans, and ARP-spoof / gateway-MAC flips, and
+  `CONNECTIONS` tracks live inbound/outbound traffic, outbound LAN pivots
+  (`[PIVOT!]`/`[SWEEP!]`), and a 15-second recently-closed socket trail (`×`).
 
 Why per-cell files at all: the QQmlEngine caches a compiled QML wrapper
 by its resolved path, so re-loading the *same* path never re-reads the
@@ -352,14 +407,14 @@ Expected behaviours (by design, not bugs):
 
 ### Sections
 
-SYSTEM (host/OS/uptime/load/CPU°) · HEALTH (25 checks — the same set as
-the conky panel; see [readme/security.md](security.md) → "Security
-monitoring") · CLIPBOARD · GPU (only when a GPU reports) · DISK (mounts
-+ bars + I/O) · NETWORK (interfaces + ▲/▼ rates) · LISTENING PORTS
-(proto :port process, three severity styles) · CONNECTIONS (per-
-connection direction/remote/process/bandwidth, collapsed with "…N more").
-The i3 panel's NEW PROCESSES / TOP PROCESSES sections have no widget
-equivalent in v1.
+RECENT ALERTS (self-hiding 90 s transient latch) · SYSTEM (host/OS/uptime/load+sparkline/CPU°/Displays) ·
+HEALTH (27 checks collapsed to an Exception-First Posture Bar by default; see
+[readme/security.md](security.md) → "Security monitoring") · CAPTURE (live mic/cam/screencast) ·
+CLIPBOARD · INBOUND DEFENSE (UFW blocks, SSH probes, SYN_RECV, ARP-spoof) ·
+GPU (power+sparkline/throttling/top VRAM PIDs, only when a GPU reports) ·
+DISK (mounts + bars + I/O sparkline) · NETWORK (interfaces + ▲/▼ rates + sparklines) ·
+LISTENING PORTS (proto :port process + clickable forensic tree) · CONNECTIONS
+(live inbound/outbound traffic, beacons, VPN bypass, LAN pivots, 15 s recently-closed `×` trail).
 
 ### Placement and geometry
 
@@ -453,6 +508,24 @@ Alacritty ships with `decorations = "full"`, requesting server-side decorations 
 | `config/plasma/breezerc` | `[Style] DrawBackgroundGradient=false` | Flat dark bar instead of Breeze's default glassy gradient — fits the rest of the cyberpunk palette |
 
 **Real alpha-transparent title bars** require a third-party decoration theme (Klassy, BreezeEnhanced, BreezeBlurred). None are packaged on Debian Trixie at time of writing; this stock-Breeze recipe gets visually as close as the bundled tools allow. If you want true alpha later, add the upstream repo for one of those themes and switch `library` in `kdeglobals [org.kde.kdecoration2]`.
+
+## Power management & auto-lock (desktop vs. laptop)
+
+`~/.config/plasma/configure-power.sh` runs during `./local_setup.sh deploy` and on every Plasma login via `apply-theme.sh` (so Generic-OS ISO installs automatically adapt to the real target hardware on first boot). It detects chassis type via `/sys/class/dmi/id/chassis_type` (`8|9|10|11|14|31|32`) or `/proc/acpi/button/lid/*` (deliberately ignoring `/sys/class/power_supply/*` alone so wireless mice and USB UPS units never misclassify a desktop as a laptop).
+
+| Setting | Desktop (non-laptop) | Laptop |
+|---|---|---|
+| Screen auto-lock (`kscreenlockerrc` `[Daemon]`) | `Autolock=true`, **`Timeout=15`** (15 min), `LockGrace=0`, `LockOnResume=true` | Ensures `Autolock=true`, `LockGrace=0`, `LockOnResume=true` (seeds `Timeout=10` only if unset) |
+| Lockscreen wallpaper / slideshow | **Preserved** (`[Greeter]` section untouched) | **Preserved** |
+| Display dim & idle off (`powerdevilrc` `[AC][Display]`) | Dim at 10 min (`600`s), turn off at 15 min (`900`s) | Left to user / PowerDevil defaults |
+| Turn off displays when locked (`powerdevilrc`) | **`TurnOffDisplayIdleTimeoutWhenLockedSec=10`** (10 s) | Left to user / PowerDevil defaults |
+| Auto-suspend (`powerdevilrc` `[AC][SuspendAndShutdown]`) | **`AutoSuspendAction=0`** (never sleep) | Left to user / PowerDevil defaults |
+| Systemd sleep/logind (`/etc/systemd/{sleep,logind}.conf.d/`) | `AllowSuspend=no`, `AllowHibernation=no`, `IdleAction=ignore`, sleep keys ignored | Removed if present (laptop suspend & lid-close intact) |
+
+**Opt-out markers** (per-machine, never committed):
+
+- `touch ~/.config/dotfiles-local/keep-power-settings` — stops `configure-power.sh` from modifying `powerdevilrc` or `kscreenlockerrc`.
+- `touch ~/.config/dotfiles-local/allow-desktop-sleep && ./local_setup.sh deploy` — removes `/etc/systemd/sleep.conf.d/90-dotfiles-desktop-nosleep.conf` and `/etc/systemd/logind.conf.d/90-dotfiles-desktop-power.conf` on a desktop so sleep/hibernate is re-enabled.
 
 ## ThinkPad T14 (Intel iGPU laptop) notes
 

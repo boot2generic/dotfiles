@@ -6,13 +6,15 @@
 # escape.  Matches the rest of the dotfiles' security posture
 # (WireGuard 0600, narrow sudoers, zsh history 0600).
 #
-# Timeout=10 (minutes) — auto-lock kicks in 10 min after last input.
+# Timeout=15 (minutes) — desktop default (auto-lock 15 min after last input);
+# config/plasma/configure-power.sh enforces 15m on desktops and 10m on laptops
+# without clobbering any user-configured lockscreen slideshow.
 
 [Daemon]
 Autolock=true
 LockGrace=0
 LockOnResume=true
-Timeout=10
+Timeout=15
 
 [Greeter]
 Theme=org.kde.breezedark.desktop

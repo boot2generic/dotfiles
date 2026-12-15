@@ -47,6 +47,13 @@ case "$status" in
   *)       icon="⏺" ;;
 esac
 
+# Escape Pango/XML metacharacters (&, <, >) so track titles like "R&B <Remix>"
+# cannot inject markup or break dunst notification rendering.
+safe_title="${title:-—}"
+safe_title="${safe_title//&/&amp;}"
+safe_title="${safe_title//</&lt;}"
+safe_title="${safe_title//>/&gt;}"
+
 notify-send -u low \
   -h "string:x-canonical-private-synchronous:media" \
-  "${icon}  ${status}" "${title:-—}"
+  "${icon}  ${status}" "${safe_title}"

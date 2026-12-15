@@ -67,11 +67,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 # ── Tunables ─────────────────────────────────────────────────
-# Small on purpose: the user asked for a tight cap so the log can never
-# eat the filesystem.  256 KiB active + one 256 KiB rollover = 512 KiB
-# worst case per tier.  At ~200 bytes/event that's ~1300 events live and
-# ~2600 retained — plenty for a "recent bad behaviour" glance.
-SECLOG_MAX_BYTES = 256 * 1024
+# Bounded cap so the log can never eat the filesystem while retaining
+# enough history to resist log-flood rotation attacks.  Matches the
+# Tier-2 root helper's SECLOG_MAX_BYTES (2 MiB active + rollovers).
+SECLOG_MAX_BYTES = 2 * 1024 * 1024
 # Hard ceiling on a single record so one giant diff can't blow the cap
 # (and matches the stdin length limit enforced by the root helper).
 MAX_RECORD_BYTES = 8 * 1024
@@ -269,8 +268,18 @@ def _emit_line(st: dict, path: Path, tier: int, record: dict) -> None:
         if hint:
             record["fix"] = hint
     line = json.dumps(record, separators=(",", ":"))
-    if len(line) > MAX_RECORD_BYTES:
-        line = line[:MAX_RECORD_BYTES]
+    if len(line.encode("utf-8")) > MAX_RECORD_BYTES:
+        # Shrink detail/summary BEFORE serializing so we NEVER slice
+        # mid-JSON and produce invalid JSONL (which Tier-2 also rejects).
+        trimmed = dict(record)
+        if "detail" in trimmed:
+            d_str = json.dumps(trimmed["detail"], separators=(",", ":"), default=str)
+            trimmed["detail"] = {"truncated": d_str[:2048] + "…"}
+        line = json.dumps(trimmed, separators=(",", ":"))
+        if len(line.encode("utf-8")) > MAX_RECORD_BYTES:
+            trimmed.pop("detail", None)
+            trimmed["summary"] = str(trimmed.get("summary", ""))[:512] + "…"
+            line = json.dumps(trimmed, separators=(",", ":"))
     line += "\n"
     if tier == 2:
         if not _tier2_append(line):
@@ -366,7 +375,7 @@ _FIX_HINTS = {
     "netstat_beacon":  "inspect the remote IP + process; block/kill if unexpected",
     "supply_chain":    "run scripts/verify-pins.sh; then scripts/refresh-pins.sh --app <name>",
     "seclog_tamper":   "someone modified the security log — review the diff; investigate the host",
-    "fsint":           "a monitored file was accessed — nothing legitimate should touch it. Check the logged actor (audit/open_now); when hardened: sudo ausearch -k integrity -f <path>. Reset after investigating: python3 ~/.config/conky/integrity.py --reset",
+    "fsint":           "a monitored file was accessed — nothing legitimate should touch it. Check the logged actor (audit/open_now); when hardened: sudo ausearch --input-logs -i -k integrity -ts recent. Reset after investigating: python3 ~/.config/conky/integrity.py --reset",
 }
 
 
@@ -574,10 +583,13 @@ def verify() -> tuple[str, str]:
 # history stays viewable with `seclog`.
 _CONKY_DIR = Path.home() / ".config" / "conky"
 _BASELINES = {
-    "critfile": "baseline-critical-files.txt",
-    "suid":     "baseline-suid.txt",
-    "ports":    "baseline-ports.txt",
-    "modules":  "baseline-modules.txt",
+    "critfile":     "baseline-critical-files.txt",
+    "suid":         "baseline-suid.txt",
+    "ports":        "baseline-ports.txt",
+    "modules":      "baseline-modules.txt",
+    "usb":          "baseline-usb.txt",
+    "user-persist": "baseline-user-persist.txt",
+    "boot":         "baseline-boot.txt",
 }
 
 
@@ -591,14 +603,20 @@ def clear(names: list[str] | None = None) -> dict:
         targets = [n for n in names if n in _BASELINES]
     removed: list[str] = []
     unknown = [n for n in (names or []) if n not in _BASELINES and n != "all"]
+    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    dirs = [_CONKY_DIR, Path(xdg) / "dotfiles" / "securitypanel"]
     for t in targets:
-        f = _CONKY_DIR / _BASELINES[t]
-        try:
-            if f.exists():
-                f.unlink()
-                removed.append(t)
-        except OSError:
-            pass
+        did = False
+        for d in dirs:
+            f = d / _BASELINES[t]
+            try:
+                if f.exists():
+                    f.unlink()
+                    did = True
+            except OSError:
+                pass
+        if did:
+            removed.append(t)
     append({"sev": "info", "check": "user_ack",
             "summary": f"alerts cleared by user: "
                        f"{', '.join(removed) if removed else 'none (already clean)'}",
@@ -618,6 +636,19 @@ def _supports_color() -> bool:
     return sys.stdout.isatty()
 
 
+def _sanitize_term(s: str) -> str:
+    """Strip C0/C1 control characters and ANSI/OSC escape sequences before
+    rendering untrusted log fields to a terminal."""
+    out: list[str] = []
+    for ch in str(s):
+        cp = ord(ch)
+        if cp < 0x20 or (0x7F <= cp <= 0x9F):
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _fmt_event(raw: str, color: bool) -> str:
     """One line per event — a simple, lightly-coloured display of the log
     line, NOT a reformat.  Fields are colourised (dim timestamp, coloured
@@ -628,23 +659,28 @@ def _fmt_event(raw: str, color: bool) -> str:
     try:
         ev = json.loads(raw)
     except ValueError:
-        return raw.rstrip("\n")
+        return _sanitize_term(raw.rstrip("\n"))
+    if not isinstance(ev, dict):
+        return _sanitize_term(raw.rstrip("\n"))
     c = _C if color else {k: "" for k in _C}
-    sev = ev.get("sev", "info")
+    sev = _sanitize_term(str(ev.get("sev", "info")))
     col = c.get(sev, c["info"])
     detail = ev.get("detail")
     detail_str = ""
     if detail is not None:
         # Compact, single-line; diffs keep their \n escaped so the row
         # stays one line.
-        detail_str = (f"  {c['dim']}"
-                      f"{json.dumps(detail, separators=(',', ':'))}{c['rst']}")
+        detail_json = _sanitize_term(json.dumps(detail, separators=(',', ':')))
+        detail_str = f"  {c['dim']}{detail_json}{c['rst']}"
     fix = ev.get("fix")
-    fix_str = f"  {c['info']}→ fix: {fix}{c['rst']}" if fix else ""
-    return (f"{c['dim']}{ev.get('ts','?')}{c['rst']} "
+    fix_str = f"  {c['info']}→ fix: {_sanitize_term(str(fix))}{c['rst']}" if fix else ""
+    ts_s = _sanitize_term(str(ev.get("ts", "?")))
+    chk_s = _sanitize_term(str(ev.get("check", "?")))
+    sum_s = _sanitize_term(str(ev.get("summary", "")))
+    return (f"{c['dim']}{ts_s}{c['rst']} "
             f"{col}{sev.upper():<4}{c['rst']} "
-            f"{c['bold']}{ev.get('check','?')}{c['rst']} "
-            f"{ev.get('summary','')}{detail_str}{fix_str}")
+            f"{c['bold']}{chk_s}{c['rst']} "
+            f"{sum_s}{detail_str}{fix_str}")
 
 
 def _cli_tail(n: int, follow: bool) -> int:

@@ -199,22 +199,24 @@ cmd_status() {
 # ============================================================
 # Subcommand: add
 # ============================================================
-cmd_add() {
-  local name="${1:-}"
-  sane_name "$name" || die "add: invalid name '$name' (need ${NAME_RE}, ≤64 chars, no leading dot)"
-
-  # Where to write — if the per-machine file exists, edit that.
-  # Otherwise CREATE the per-machine file from the repo default
-  # (preserving comments) so the next add lands there.
+# Seed the per-machine list from the repo default so neither `add` nor
+# `remove` ever mutates the git-tracked config/vpn/exclude.list.
+ensure_local_list() {
   if [[ ! -f "$LOCAL_LIST" ]]; then
     mkdir -p "$(dirname "$LOCAL_LIST")"
     if [[ -f "$DEFAULT_LIST" ]]; then
       cp "$DEFAULT_LIST" "$LOCAL_LIST"
       log "seeded per-machine list from repo default: $LOCAL_LIST"
     else
-      printf '# vpn-exclude per-machine list (created by add)\n' > "$LOCAL_LIST"
+      printf '# vpn-exclude per-machine list\n' > "$LOCAL_LIST"
     fi
   fi
+}
+
+cmd_add() {
+  local name="${1:-}"
+  sane_name "$name" || die "add: invalid name '$name' (need ${NAME_RE}, ≤64 chars, no leading dot)"
+  ensure_local_list
 
   # Idempotent: skip the append if the name is already in the file
   # (uncommented).  awk is honest about ignoring whitespace + comments.
@@ -233,9 +235,9 @@ cmd_add() {
 cmd_remove() {
   local name="${1:-}"
   sane_name "$name" || die "remove: invalid name '$name' (need ${NAME_RE}, ≤64 chars, no leading dot)"
+  ensure_local_list
 
-  local active
-  active="$(active_list)"
+  local active="$LOCAL_LIST"
   if [[ ! -f "$active" ]]; then
     die "remove: no list file at $active — nothing to remove"
   fi

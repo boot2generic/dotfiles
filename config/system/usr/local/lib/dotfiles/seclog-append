@@ -1,90 +1,288 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """
 seclog-append — the ONLY writer of the Tier-2 root-owned security log.
 
 Installed by `local_setup.sh harden` to /usr/local/lib/dotfiles/seclog-append
 (root-owned, mode 0755 — NOT user-writable) and exposed to the user's
-conky processes through a single narrow NOPASSWD sudoers rule
-(DOTFILES_SECLOG).  health.py / netstat.py / listenports.py pipe ONE
-formatted JSONL record to it on stdin; it validates and appends to
+collectors through a single narrow NOPASSWD sudoers rule (DOTFILES_SECLOG).
 
-    /var/log/dotfiles/security.log
+Hardening:
+  • Rejects ANY command-line arguments — log path is hard-coded (test env
+    overrides are honored ONLY when os.geteuid() != 0).
+  • Reads at most MAX_RECORD_BYTES from stdin, requires valid UTF-8, single
+    JSON object containing required schema keys (ts, sev, check, summary).
+  • Stamps authoritative root kernel clock (`host_ts`), monotonic sequence
+    number (`seq`), and a root-only 256-bit HMAC-SHA256 chain (`prev_hmac`,
+    `hmac`) keyed from `/etc/dotfiles/seclog.hmac` (0600 root:root +i), so
+    unprivileged callers cannot backdate timestamps or forge chain links.
+  • Enforces a sliding 60-second flood rate limit (120 records or 128 KiB/min)
+    so an unprivileged UID-1000 attacker cannot rotate-evict prior forensic
+    history via NOPASSWD spam; emits ONE chained `seclog_flood` BAD record
+    per window and rejects excess spam with exit code 3.
+  • Retains 8 append-only rollovers (`.1`..`.8`, 2 MiB each) under `fcntl.flock`
+    with `O_NOFOLLOW | O_APPEND` and `chattr +a`.
 
-which is root-owned and `chattr +a` (append-only).  Because the log is
-append-only and root-owned, a process running as the user can neither
-edit, truncate, nor backdate it — that is the Tier-2 guarantee.  Appends
-are permitted under +a, so the normal path never removes the attribute;
-only the (rare) size-cap rotation briefly clears it under this helper's
-own root context.
-
-Hardening of the helper itself:
-  • Takes NO arguments — the log path is hard-coded, so the NOPASSWD
-    grant can never be pointed at another file.
-  • Reads at most MAX_RECORD_BYTES from stdin and requires exactly one
-    line containing one valid JSON object — no log injection of forged
-    multi-line content.
-  • Opens the log with O_NOFOLLOW + O_APPEND.  (The containing dir is
-    root-owned 0755 so a user can't pre-place a symlink anyway; this is
-    belt-and-suspenders.)
-
-Exit codes: 0 ok · 1 bad input · 2 io/attr error.
+Exit codes: 0 ok · 1 bad input · 2 io/attr error · 3 rate-limited flood.
 """
+from __future__ import annotations
+
+import array
+import fcntl
+import grp
+import hashlib
+import hmac
 import json
 import os
+import stat
 import subprocess
 import sys
+import time
 
-LOG_DIR = "/var/log/dotfiles"
+os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+os.environ["LC_ALL"] = "C"
+
+_IS_ROOT = os.geteuid() == 0
+LOG_DIR = "/var/log/dotfiles" if _IS_ROOT else os.environ.get("DOTFILES_SECLOG_DIR", "/var/log/dotfiles")
+STATE_DIR = "/var/lib/dotfiles/seclog" if _IS_ROOT else os.environ.get("DOTFILES_SECLOG_STATE_DIR", LOG_DIR)
+HMAC_KEY_PATH = "/etc/dotfiles/seclog.hmac" if _IS_ROOT else os.environ.get("DOTFILES_SECLOG_HMAC_KEY", "/etc/dotfiles/seclog.hmac")
 LOG = os.path.join(LOG_DIR, "security.log")
-ROLLED = LOG + ".1"
+LOCK_FILE = os.path.join(STATE_DIR, "seclog.lock")
+CHAIN_STATE_FILE = os.path.join(STATE_DIR, "chain.state")
+LEGACY_CHAIN_STATE_FILE = os.path.join(LOG_DIR, ".chain.state")
+RATELIMIT_FILE = os.path.join(STATE_DIR, "ratelimit")
+ROTATE_HELPER_BIN = "/usr/local/lib/dotfiles/dotfiles-seclog-rotate"
+
 MAX_RECORD_BYTES = 8 * 1024
-SECLOG_MAX_BYTES = 256 * 1024   # keep in lock-step with seclog.py
+SECLOG_MAX_BYTES = 2 * 1024 * 1024   # keep in lock-step with seclog.py
+MAX_ROTATIONS = 8
+MAX_RECORDS_PER_MIN = 120
+MAX_BYTES_PER_MIN = 128 * 1024
+REQUIRED_KEYS = ("ts", "sev", "check", "summary")
+VALID_SEVS = {"ok", "info", "warn", "bad", "dim"}
+FS_IOC_GETFLAGS = 0x80086601
+FS_IOC_SETFLAGS = 0x40086602
+FS_IMMUTABLE_FL = 0x00000010
+FS_APPEND_FL = 0x00000020
+
+
+def _log_gid() -> int:
+    if not _IS_ROOT:
+        return os.getgid()
+    try:
+        st = os.stat(LOG_DIR)
+        if st.st_gid != 0:
+            return st.st_gid
+    except OSError:
+        pass
+    sudo_gid = os.environ.get("SUDO_GID", "")
+    if sudo_gid.isdigit() and int(sudo_gid) > 0:
+        return int(sudo_gid)
+    try:
+        return grp.getgrnam("adm").gr_gid
+    except KeyError:
+        return 0
 
 
 def _chattr(flag: str, path: str) -> None:
-    """Best-effort chattr; ignore failures (e.g. filesystem without
-    append-only support — the file is still root-owned, which is most of
-    the protection)."""
+    """Toggle ext4/btrfs FS_APPEND_FL (`+a`/`-a`) or FS_IMMUTABLE_FL (`+i`/`-i`)
+    in-process via ioctl so seclog-append never spawns external `/usr/bin/chattr`."""
+    if not _IS_ROOT or flag not in ("+a", "-a", "+i", "-i"):
+        return
     try:
-        subprocess.run(["chattr", flag, path],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=5)
-    except Exception:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return
+    try:
+        buf = array.array("l", [0])
+        fcntl.ioctl(fd, FS_IOC_GETFLAGS, buf, True)
+        old_flags = buf[0]
+        bit = FS_APPEND_FL if flag[1] == "a" else FS_IMMUTABLE_FL
+        new_flags = (old_flags | bit) if flag[0] == "+" else (old_flags & ~bit)
+        if new_flags == old_flags:
+            return
+        buf[0] = new_flags
+        fcntl.ioctl(fd, FS_IOC_SETFLAGS, buf, True)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _ensure_hmac_key() -> bytes:
+    parent = os.path.dirname(HMAC_KEY_PATH)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if os.path.isfile(HMAC_KEY_PATH):
+        try:
+            data = open(HMAC_KEY_PATH, "rb").read()
+            if len(data) >= 32:
+                _chattr("+i", HMAC_KEY_PATH)
+                return data[:32]
+        except OSError:
+            pass
+    key = os.urandom(32)
+    fd = os.open(HMAC_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, key)
+    finally:
+        os.close(fd)
+    if _IS_ROOT:
+        os.chown(HMAC_KEY_PATH, 0, 0)
+    os.chmod(HMAC_KEY_PATH, 0o600)
+    _chattr("+i", HMAC_KEY_PATH)
+    return key
+
+
+def _load_chain_state() -> tuple[int, str]:
+    for cand in (CHAIN_STATE_FILE, LEGACY_CHAIN_STATE_FILE):
+        try:
+            st = json.loads(open(cand, "r", encoding="utf-8").read())
+            return int(st.get("seq", 0)), str(st.get("hmac", "0" * 64))
+        except (OSError, ValueError, TypeError):
+            continue
+    return 0, "0" * 64
+
+
+def _save_chain_state(seq: int, digest: str) -> None:
+    tmp = CHAIN_STATE_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, json.dumps({"seq": seq, "hmac": digest}, separators=(",", ":")).encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, CHAIN_STATE_FILE)
+    if _IS_ROOT:
+        os.chown(CHAIN_STATE_FILE, 0, 0)
+    os.chmod(CHAIN_STATE_FILE, 0o600)
+
+
+def _check_and_update_ratelimit(now: float, incoming_bytes: int) -> tuple[bool, bool]:
+    """Return (allowed, should_emit_flood_alert)."""
+    st = {"win_start": now, "count": 0, "bytes": 0, "alerted": False}
+    try:
+        loaded = json.loads(open(RATELIMIT_FILE, "r", encoding="utf-8").read())
+        if isinstance(loaded, dict) and (now - float(loaded.get("win_start", 0.0))) < 60.0:
+            st = loaded
+    except (OSError, ValueError, TypeError):
         pass
 
+    over = (int(st.get("count", 0)) >= MAX_RECORDS_PER_MIN) or (
+        int(st.get("bytes", 0)) + incoming_bytes > MAX_BYTES_PER_MIN
+    )
+    emit_alert = False
+    if over:
+        if not st.get("alerted", False):
+            st["alerted"] = True
+            emit_alert = True
+    else:
+        st["count"] = int(st.get("count", 0)) + 1
+        st["bytes"] = int(st.get("bytes", 0)) + incoming_bytes
 
-def _ensure_log() -> None:
-    os.makedirs(LOG_DIR, exist_ok=True)
-    os.chmod(LOG_DIR, 0o755)
-    if not os.path.exists(LOG):
-        fd = os.open(LOG, os.O_WRONLY | os.O_CREAT, 0o644)
+    tmp = RATELIMIT_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, json.dumps(st, separators=(",", ":")).encode("utf-8"))
+    finally:
         os.close(fd)
-        os.chmod(LOG, 0o644)
+    os.replace(tmp, RATELIMIT_FILE)
+    if _IS_ROOT:
+        os.chown(RATELIMIT_FILE, 0, 0)
+    os.chmod(RATELIMIT_FILE, 0o600)
+    return (not over), emit_alert
+
+
+def _ensure_dir_mode(path: str, uid: int, gid: int, mode: int) -> None:
+    os.makedirs(path, mode=mode, exist_ok=True)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if _IS_ROOT and (st.st_uid != uid or st.st_gid != gid):
+        os.chown(path, uid, gid)
+    if stat.S_IMODE(st.st_mode) != mode:
+        os.chmod(path, mode)
+
+
+def _ensure_log(gid: int) -> None:
+    _ensure_dir_mode(LOG_DIR, 0, gid, 0o750)
+    if not os.path.exists(LOG):
+        fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o640)
+        os.close(fd)
+        if _IS_ROOT:
+            os.chown(LOG, 0, gid)
+        os.chmod(LOG, 0o640)
         _chattr("+a", LOG)
 
 
-def _maybe_rotate(incoming: int) -> None:
+def _maybe_rotate(incoming: int, gid: int) -> None:
     try:
         size = os.path.getsize(LOG)
     except OSError:
         return
-    if size == 0 or size + incoming <= SECLOG_MAX_BYTES:
+    if size == 0 or size < SECLOG_MAX_BYTES:
         return
-    # Rotation must modify the directory entry, which +a forbids — clear
-    # it for the swap, then re-arm.  Only this helper (root) ever does so.
-    _chattr("-a", LOG)
-    try:
-        os.replace(LOG, ROLLED)        # security.log → security.log.1
-        os.chmod(ROLLED, 0o644)
-    except OSError:
-        pass
-    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    # On live rootfs, delegate rotation to the dedicated zero-argument compiled
+    # ELF helper (`/usr/local/lib/dotfiles/dotfiles-seclog-rotate`) so auditd
+    # identifies rotation via kernel-verified `exe=` rather than user-mutable PROCTITLE.
+    if _IS_ROOT and os.path.isfile(ROTATE_HELPER_BIN) and os.access(ROTATE_HELPER_BIN, os.X_OK):
+        try:
+            st = os.lstat(ROTATE_HELPER_BIN)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == 0 and (st.st_mode & 0o022) == 0:
+                subprocess.run([ROTATE_HELPER_BIN], check=False, timeout=15)
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for idx in range(MAX_ROTATIONS, 0, -1):
+        dst = f"{LOG}.{idx}"
+        src = LOG if idx == 1 else f"{LOG}.{idx - 1}"
+        if not os.path.exists(src):
+            continue
+        _chattr("-a", src)
+        if os.path.exists(dst):
+            _chattr("-a", dst)
+        try:
+            os.replace(src, dst)
+            if _IS_ROOT:
+                os.chown(dst, 0, gid)
+            os.chmod(dst, 0o640)
+            _chattr("+a", dst)
+        except OSError:
+            pass
+    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
     os.close(fd)
-    os.chmod(LOG, 0o644)
+    if _IS_ROOT:
+        os.chown(LOG, 0, gid)
+    os.chmod(LOG, 0o640)
     _chattr("+a", LOG)
 
 
+def _append_chained(obj: dict, key: bytes, gid: int, now: float) -> None:
+    prev_seq, prev_hmac = _load_chain_state()
+    seq = prev_seq + 1
+    host_ts = round(now, 3)
+    body = {k: v for k, v in obj.items() if k not in ("seq", "host_ts", "prev_hmac", "hmac")}
+    body["seq"] = seq
+    body["host_ts"] = host_ts
+    body["prev_hmac"] = prev_hmac
+    canon_pre = json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+    digest = hmac.new(key, canon_pre.encode("utf-8"), hashlib.sha256).hexdigest()
+    body["hmac"] = digest
+    out_bytes = (json.dumps(body, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
+
+    _maybe_rotate(len(out_bytes), gid)
+    fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    try:
+        os.write(fd, out_bytes)
+    finally:
+        os.close(fd)
+    _save_chain_state(seq, digest)
+
+
 def main() -> int:
+    if len(sys.argv) > 1:
+        sys.stderr.write("seclog-append: arguments are not accepted\n")
+        return 1
+
     raw = sys.stdin.buffer.read(MAX_RECORD_BYTES + 1)
     if not raw:
         sys.stderr.write("seclog-append: empty input\n")
@@ -92,13 +290,14 @@ def main() -> int:
     if len(raw) > MAX_RECORD_BYTES:
         sys.stderr.write("seclog-append: record too large\n")
         return 1
-    # Exactly one record: one line, one JSON object.
-    text = raw.decode("utf-8", "strict") if _is_utf8(raw) else None
-    if text is None:
+    try:
+        text = raw.decode("utf-8", "strict")
+    except UnicodeDecodeError:
         sys.stderr.write("seclog-append: non-utf8 input\n")
         return 1
-    line = text.rstrip("\n")
-    if "\n" in line:
+
+    line = text.rstrip("\r\n")
+    if "\n" in line or "\r" in line:
         sys.stderr.write("seclog-append: multi-line input rejected\n")
         return 1
     try:
@@ -109,29 +308,49 @@ def main() -> int:
     if not isinstance(obj, dict):
         sys.stderr.write("seclog-append: record is not a JSON object\n")
         return 1
+    for k in REQUIRED_KEYS:
+        if k not in obj or not isinstance(obj[k], str) or not obj[k]:
+            sys.stderr.write(f"seclog-append: missing or invalid field '{k}'\n")
+            return 1
+    if obj["sev"] not in VALID_SEVS:
+        sys.stderr.write("seclog-append: invalid sev\n")
+        return 1
 
-    out = line + "\n"
+    gid = _log_gid()
+    lock_fd = None
+    now = time.time()
     try:
-        _ensure_log()
-        _maybe_rotate(len(out.encode("utf-8")))
-        # O_APPEND is allowed under +a; O_NOFOLLOW refuses a symlinked path.
-        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
-        try:
-            os.write(fd, out.encode("utf-8"))
-        finally:
-            os.close(fd)
+        _ensure_dir_mode(STATE_DIR, 0, 0, 0o700)
+        _ensure_dir_mode(LOG_DIR, 0, gid, 0o750)
+        lock_fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        _ensure_log(gid)
+        key = _ensure_hmac_key()
+        allowed, emit_flood = _check_and_update_ratelimit(now, len(raw))
+        if not allowed:
+            if emit_flood:
+                flood_rec = {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                    "sev": "bad",
+                    "check": "seclog_flood",
+                    "summary": f"seclog-append rate limit exceeded (>{MAX_RECORDS_PER_MIN}/min or >{MAX_BYTES_PER_MIN // 1024}KiB/min) — log-eviction attempt blocked!",
+                }
+                _append_chained(flood_rec, key, gid, now)
+            sys.stderr.write("seclog-append: rate limit exceeded (flood protection active)\n")
+            return 3
+
+        _append_chained(obj, key, gid, now)
     except OSError as e:
         sys.stderr.write(f"seclog-append: io error: {e}\n")
         return 2
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
     return 0
-
-
-def _is_utf8(b: bytes) -> bool:
-    try:
-        b.decode("utf-8", "strict")
-        return True
-    except UnicodeDecodeError:
-        return False
 
 
 if __name__ == "__main__":

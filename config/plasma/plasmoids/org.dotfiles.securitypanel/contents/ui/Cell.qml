@@ -36,6 +36,7 @@ Item {
     required property color color
 
     property real charW: 6.4
+    property int elideMode: Text.ElideRight
 
     width: cell.chars * cell.charW
     height: _label.implicitHeight
@@ -47,6 +48,7 @@ Item {
     implicitHeight: cell.height
 
     Text {
+        textFormat: Text.PlainText
         id: _measure
         visible: false
         text: "0"
@@ -56,6 +58,7 @@ Item {
     }
 
     Text {
+        textFormat: Text.PlainText
         id: _label
         anchors.left: parent.left
         width: parent.width
@@ -66,6 +69,6 @@ Item {
         horizontalAlignment: Text.AlignLeft
         // Budget guard (see header comment): over-long values elide
         // instead of spilling past the cell (and the widget frame).
-        elide: Text.ElideRight
+        elide: cell.elideMode
     }
 }

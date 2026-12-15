@@ -97,7 +97,7 @@ _lockfile_write_atomic() {
     dir="$(dirname -- "$dest")"
 
     if [[ ! -d "$dir" ]]; then
-        if ! mkdir -p -- "$dir"; then
+        if ! mkdir -p -m 0700 -- "$dir"; then
             _lockfile_err "could not create parent dir: $dir"
             return 1
         fi
@@ -117,7 +117,7 @@ _lockfile_write_atomic() {
         _lockfile_err "could not write tempfile: $tmp"
         return 1
     fi
-    if ! chmod 0644 "$tmp"; then
+    if ! chmod 0600 "$tmp"; then
         _lockfile_err "could not chmod tempfile: $tmp"
         return 1
     fi
@@ -131,9 +131,20 @@ _lockfile_write_atomic() {
 # Public API
 # ============================================================
 
-# Resolve config/apps/.locks/<name>.lock under REPO_DIR.  Does not check
-# existence — purely a path-builder so callers can pass it to write/read/
-# delete without re-deriving the layout.
+# Resolve runtime lockfile directory outside the git checkout so per-machine
+# install timestamps are never committed to version control.
+lockfile_dir() {
+    if [[ -n "${DOTFILES_LOCKS_DIR:-}" ]]; then
+        printf '%s\n' "$DOTFILES_LOCKS_DIR"
+    elif [[ "${HOME:-}" == "/etc/skel" || "${EUID:-$(id -u)}" -eq 0 ]]; then
+        printf '/var/lib/dotfiles/locks\n'
+    else
+        printf '%s/dotfiles/locks\n' "${XDG_STATE_HOME:-${HOME}/.local/state}"
+    fi
+}
+
+# Resolve <lockfile_dir>/<name>.lock.  Keeps the 2-arg signature (<repo_dir> <name>)
+# for backwards compatibility while storing runtime lock state outside git.
 #
 # Args: <repo_dir> <name>
 # Prints: absolute path on stdout.
@@ -144,10 +155,10 @@ lockfile_path() {
         _lockfile_err "lockfile_path: REPO_DIR and NAME required"
         return 1
     fi
-    printf '%s/config/apps/.locks/%s.lock\n' "$repo_dir" "$name"
+    printf '%s/%s.lock\n' "$(lockfile_dir)" "$name"
 }
 
-# Returns 0 if the lockfile for NAME exists under REPO_DIR, 1 otherwise.
+# Returns 0 if the lockfile for NAME exists, 1 otherwise.
 # Convenience for `apps-cli.sh status` / `verify` etc.
 #
 # Args: <repo_dir> <name>
@@ -158,7 +169,7 @@ lockfile_exists() {
         _lockfile_err "lockfile_exists: REPO_DIR and NAME required"
         return 1
     fi
-    [[ -f "$repo_dir/config/apps/.locks/$name.lock" ]]
+    [[ -f "$(lockfile_dir)/${name}.lock" ]]
 }
 
 # Delete a lockfile at the given path.  No-op (but logs) if it's not

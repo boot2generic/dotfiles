@@ -18,6 +18,7 @@ Column {
     SectionHeader { title: "  CLIPBOARD"; topSpacing: 12 }
 
     Text {
+        textFormat: Text.PlainText
         width: parent.width
         text: doc && doc.clipboard ? doc.clipboard.text : ""
         color: DataConstants.severityColor(doc && doc.clipboard ? doc.clipboard.sev : "dim")

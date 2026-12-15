@@ -68,16 +68,12 @@ read_only_style   = "bg:#12121f fg:#ff0055"
 
 # ── Git ──────────────────────────────────────────────────────
 [git_branch]
-style  = "bg:#0d0d1a fg:#ff00cc bold"
+style  = "fg:#ff00cc bold"
 format = "[ $symbol$branch(:$remote_branch)]($style)"
 symbol = " "
 
-# git_status sits flush against git_branch (same bg colour) — its
-# leading content is the status flags directly.  Trailing literal
-# space removed; adjacent (non-bg) language modules now sit one
-# leading-space away rather than two.
 [git_status]
-style       = "bg:#0d0d1a fg:#00ff41"
+style       = "fg:#00ff41"
 format      = "[$all_status$ahead_behind]($style)"
 conflicted  = " "
 ahead       = "⇡${count} "

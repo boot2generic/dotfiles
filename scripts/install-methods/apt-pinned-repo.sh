@@ -125,9 +125,14 @@ fi
 # `set -o pipefail` the assignment would abort the script before we
 # could emit a friendly error.  Use `|| true` on the gpg side so the
 # pipeline always reports awk's status, then check for empty output.
-actual_fpr="$( { gpg --with-colons --import-options show-only --import \
-                     < "$keyring_src" 2>/dev/null || true; } \
-              | awk -F: '$1=="fpr"{print $10; exit}')"
+gpg_colons="$(gpg --with-colons --import-options show-only --import < "$keyring_src" 2>/dev/null || true)"
+pub_count="$(awk -F: '$1=="pub"{c++} END{print c+0}' <<<"$gpg_colons")"
+if [[ "$pub_count" -ne 1 ]]; then
+    err "keyring $keyring_src must contain exactly 1 primary key (found: $pub_count)"
+    emit "installed=false skipped_reason=keyring-multi-key"
+    exit 1
+fi
+actual_fpr="$(awk -F: '$1=="fpr"{print $10; exit}' <<<"$gpg_colons")"
 expected_fpr="$(printf '%s' "$key_fingerprint" | tr -d ' \t\n' | tr 'a-f' 'A-F')"
 actual_fpr_norm="$(printf '%s' "$actual_fpr" | tr -d ' \t\n' | tr 'a-f' 'A-F')"
 
@@ -145,9 +150,36 @@ if [[ "$actual_fpr_norm" != "$expected_fpr" ]]; then
 fi
 ok "keyring fingerprint verified: $actual_fpr_norm"
 
+_dedupe_apt_sources() {
+    local reconciler="${REPO_DIR}/scripts/lib/apt-sources-reconcile.py"
+    [[ -f "$reconciler" && "$DRY_RUN" != "1" ]] || return 0
+    local rc=0
+    /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc \
+        "$reconciler" --mode=dedupe-only --check >/dev/null 2>&1 || rc=$?
+    if (( rc == 10 )); then
+        sudo /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc \
+            "$reconciler" --mode=dedupe-only >&2 || true
+    fi
+}
+
 # Already-installed short-circuit happens AFTER fingerprint check so
 # we catch a rotated upstream key on every run, not just first install.
 if dpkg -s "$package" 2>/dev/null | grep -q '^Status: install ok installed'; then
+    _dedupe_apt_sources
+    if [[ -n "$LOCKFILE_PATH" && ! -f "$LOCKFILE_PATH" && "$DRY_RUN" != "1" ]]; then
+        installed_version="$(dpkg-query -W -f='${Version}' "$package" 2>/dev/null || true)"
+        if source "${REPO_DIR}/scripts/lib/lockfile.sh" 2>/dev/null; then
+            lockfile_write \
+                --path         "$LOCKFILE_PATH" \
+                --name         "$app_name" \
+                --method       "apt-pinned-repo" \
+                --version      "$installed_version" \
+                --sha256       "" \
+                --install-path "" \
+                --verified-by  "gpg-keyring:${actual_fpr_norm}" \
+                --pin-mode     "$pin_mode" || true
+        fi
+    fi
     ok "$package already installed"
     emit "installed=false skipped_reason=already-installed"
     exit 0
@@ -187,6 +219,8 @@ if grep -q '\$(distro_codename)' "/etc/apt/sources.list.d/$sources_file"; then
         "/etc/apt/sources.list.d/$sources_file"
     ok "substituted \$(distro_codename) → $codename"
 fi
+
+_dedupe_apt_sources
 
 # Refresh ONLY this repo to surface key errors before we trust the
 # rest of apt.  Dir::Etc::sourceparts="-" disables the dir-scan;

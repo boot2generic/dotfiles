@@ -17,17 +17,29 @@
 # its own session rather than mirroring the same one across monitors.
 #
 # Guards, in order:
-#   $TMUX          — already inside tmux (don't nest)
-#   -o interactive — scripts and scp/rsync-style non-interactive shells
-#   command -v     — machine without tmux still gets a plain shell
-#   $TERM = linux  — raw console/TTY (recovery logins stay simple)
-#   $TERM_PROGRAM  — vscode's integrated terminal manages its own tabs
-if [[ -z "$TMUX" ]] && [[ -o interactive ]] \
+#   $TMUX / $NO_TMUX       — already inside tmux or explicitly opted out
+#   $SSH_CONNECTION / $SSH_TTY — incoming SSH session (use your workstation's
+#                            local tmux instead of nesting a remote tmux;
+#                            opt in per-host via ~/.config/dotfiles-local/ssh-auto-tmux)
+#   $TERM = tmux* / screen* — already inside an outer terminal multiplexer
+#   -o interactive         — scripts and scp/rsync-style non-interactive shells
+#   command -v             — machine without tmux still gets a plain shell
+#   $TERM = linux          — raw console/TTY (recovery logins stay simple)
+#   embedded IDE/editor    — vscode, nvim :term, emacs, JetBrains, Kate/Dolphin Konsole
+if [[ -z "${TMUX:-}" ]] && [[ -z "${NO_TMUX:-}" ]] && [[ -z "${HERDR_ENV:-}" ]] \
+   && { [[ -z "${SSH_CONNECTION:-}" && -z "${SSH_TTY:-}" ]] || [[ -f "$HOME/.config/dotfiles-local/ssh-auto-tmux" ]]; } \
+   && [[ "${TERM:-}" != tmux* && "${TERM:-}" != screen* ]] \
+   && [[ -o interactive ]] && [[ -t 0 && -t 1 ]] \
    && command -v tmux &>/dev/null \
-   && [[ "$TERM" != "linux" ]] \
-   && [[ "$TERM_PROGRAM" != "vscode" ]]; then
-    _detached="$(tmux list-sessions -F '#{session_name} #{session_attached}' 2>/dev/null \
-                 | awk '$2 == 0 { print $1; exit }')"
+   && [[ "${TERM:-}" != "linux" ]] \
+   && [[ "${TERM_PROGRAM:-}" != "vscode" ]] \
+   && [[ -z "${VSCODE_PID:-}" ]] \
+   && [[ -z "${NVIM:-}" ]] \
+   && [[ -z "${INSIDE_EMACS:-}" ]] \
+   && [[ "${TERMINAL_EMULATOR:-}" != *JetBrains* ]] \
+   && [[ -z "${KONSOLE_DBUS_SERVICE:-}" ]]; then
+    _detached="$(tmux list-sessions -F $'#{session_name}\t#{session_attached}' 2>/dev/null \
+                 | awk -F'\t' '$2 == 0 { print $1; exit }')"
     if [[ -n "$_detached" ]]; then
         exec tmux attach-session -t "$_detached"
     else
@@ -53,7 +65,10 @@ plugins=(
     zsh-syntax-highlighting   # real-time command syntax coloring
 )
 
-source "$ZSH/oh-my-zsh.sh"
+# Enable Oh-My-Zsh's built-in herdr plugin when available (returns immediately if herdr isn't installed).
+[[ -f "$ZSH/plugins/herdr/herdr.plugin.zsh" ]] && plugins+=(herdr)
+
+[[ -f "$ZSH/oh-my-zsh.sh" ]] && source "$ZSH/oh-my-zsh.sh"
 
 # ── Cyberpunk styling for the interactive plugins ────────────
 # zsh-autosuggestions: the ghosted inline suggestion.  Dim slate-blue so
@@ -80,8 +95,10 @@ ZSH_HIGHLIGHT_STYLES[redirection]='fg=#ff00cc'
 ZSH_HIGHLIGHT_STYLES[comment]='fg=#5555aa,italic'
 
 # ── Environment ──────────────────────────────────────────────
-export LANG=en_US.UTF-8
-export LC_ALL=en_US.UTF-8
+# Respect the host's configured locale instead of forcing LC_ALL (which
+# breaks perl/python/man on hosts where en_US.UTF-8 isn't generated).
+export LANG="${LANG:-en_US.UTF-8}"
+export GPG_TTY="${TTY:-$(tty 2>/dev/null || true)}"
 
 # Default editor: neovim
 export EDITOR=nvim
@@ -92,70 +109,119 @@ export MANPAGER="nvim +Man!"   # use nvim to render man pages
 export XDG_CONFIG_HOME="$HOME/.config"
 export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_CACHE_HOME="$HOME/.cache"
+export XDG_STATE_HOME="$HOME/.local/state"
+
+# Deduplicate PATH automatically across re-sources (`reload`).
+typeset -U path PATH
 
 # Local binaries
 export PATH="$HOME/.local/bin:$PATH"
 
-# VPN split-tunnel shim dir.  Managed by scripts/vpn-exclude.sh — each
-# file in there is a wrapper that exec's `mullvad-exclude <real-binary>`
-# so the app bypasses the Mullvad tunnel.  We prepend the dir BEFORE
-# ~/.local/bin so shims for tools installed under ~/.local/bin (e.g.
-# claude, installed via npm) still get intercepted.
+# VPN split-tunnel shim dir.
 [[ -d "$HOME/.local/bin/vpn-excluded" ]] && \
   export PATH="$HOME/.local/bin/vpn-excluded:$PATH"
 
-# /usr/sbin houses tools we *use* as a regular user — `tlp-stat`,
-# `iw dev`, `rfkill list`, `powertop`, `nft list ruleset`, …  Debian's
-# default /etc/profile only adds /usr/sbin for root, which makes the
-# bare commands in `readme/system.md` and friends silently fail for
-# everyone else.  Append (don't prepend) so /usr/bin still wins on the
-# rare collision.
+# /usr/sbin for regular-user diagnostic tools (tlp-stat, iw, rfkill, …).
 case ":$PATH:" in
   *":/usr/sbin:"*) ;;
   *) export PATH="$PATH:/usr/sbin" ;;
 esac
 
-# ── History ──────────────────────────────────────────────────
+# Sync Wayland/X11/SSH/DBus env from tmux into long-lived panes after a
+# reattach or graphical re-login so clipboard & GUI helpers keep working.
+if [[ -n "${TMUX:-}" ]]; then
+    _sync_tmux_env() {
+        local _line _k _v
+        while IFS= read -r _line; do
+            case "$_line" in
+                WAYLAND_DISPLAY=*|DISPLAY=*|SSH_AUTH_SOCK=*|DBUS_SESSION_BUS_ADDRESS=*)
+                    _k="${_line%%=*}"
+                    _v="${_line#*=}"
+                    export "${_k}=${_v}"
+                    ;;
+                -WAYLAND_DISPLAY|-DISPLAY|-SSH_AUTH_SOCK|-DBUS_SESSION_BUS_ADDRESS)
+                    unset "${_line#-}"
+                    ;;
+            esac
+        done < <(tmux show-environment 2>/dev/null)
+    }
+    autoload -Uz add-zsh-hook
+    add-zsh-hook preexec _sync_tmux_env
+fi
+
+# ── History (strictly isolated per terminal window / tmux pane) ──
+# oh-my-zsh's lib/history.zsh enables SHARE_HISTORY by default — explicitly
+# turn it OFF here so no other terminal's history ever leaks into Up-arrow.
+unsetopt SHARE_HISTORY
+unsetopt INC_APPEND_HISTORY_TIME 2>/dev/null || true
+
 HISTSIZE=50000
 SAVEHIST=50000
-HISTFILE="$HOME/.zsh_history"
 
-setopt HIST_IGNORE_ALL_DUPS    # de-duplicate history
-setopt HIST_IGNORE_SPACE       # don't save commands starting with space
+# Give every tmux pane (and every standalone terminal window) its OWN
+# dedicated HISTFILE under ~/.local/state/zsh/history/ (mode 0700/0600).
+# Up-arrow ONLY walks commands entered in THIS window/pane.
+# Safe commands are also mirrored into $GLOBAL_HISTFILE (~/.zsh_history)
+# via zshaddhistory() so Ctrl-R can still search across all terminals.
+GLOBAL_HISTFILE="$HOME/.zsh_history"
+_zsh_hist_dir="${XDG_STATE_HOME:-$HOME/.local/state}/zsh/history"
+mkdir -p -m 0700 "$_zsh_hist_dir" 2>/dev/null
+chmod 0700 "$_zsh_hist_dir" 2>/dev/null || true
+
+if [[ -n "${TMUX_PANE:-}" ]]; then
+    _pane_id="pane-${TMUX_PANE#%}"
+    _pane_id="${_pane_id//[^A-Za-z0-9_-]/_}"
+    HISTFILE="${_zsh_hist_dir}/tmux-${_pane_id}.hist"
+    unset _pane_id
+else
+    HISTFILE="${_zsh_hist_dir}/term-$$.hist"
+fi
+if [[ ! -f "$HISTFILE" ]]; then
+    (umask 077; : > "$HISTFILE") 2>/dev/null
+fi
+chmod 0600 "$HISTFILE" 2>/dev/null || true
+if [[ ! -f "$GLOBAL_HISTFILE" ]]; then
+    (umask 077; : > "$GLOBAL_HISTFILE") 2>/dev/null
+fi
+chmod 0600 "$GLOBAL_HISTFILE" 2>/dev/null || true
+
+# Prune stale per-terminal/per-pane histfiles untouched for >30 days (quiet).
+find "$_zsh_hist_dir" -maxdepth 1 -type f -name '*.hist' -mtime +30 -delete 2>/dev/null || true
+unset _zsh_hist_dir
+
+setopt APPEND_HISTORY
+setopt INC_APPEND_HISTORY      # flush THIS pane's commands to its own HISTFILE
+setopt HIST_IGNORE_DUPS
+setopt HIST_IGNORE_ALL_DUPS
+setopt HIST_IGNORE_SPACE       # leading space keeps command out of history
+setopt HIST_REDUCE_BLANKS
 setopt EXTENDED_HISTORY        # save timestamp + duration
 
-# Per-pane up-arrow, shared search.
-#
-# We deliberately do NOT enable SHARE_HISTORY.  SHARE_HISTORY makes
-# every shell import other shells' commands into its in-memory
-# history on every prompt, which means up-arrow in tmux pane A walks
-# through commands typed in pane B / window C / yesterday's session.
-# That breaks the "up-arrow = stuff I just typed here" muscle memory.
-#
-# INC_APPEND_HISTORY writes each command to $HISTFILE the moment it
-# runs, so the disk file contains everything from every pane — but
-# the in-memory history of each shell stays per-pane.  Up-arrow then
-# only walks THIS pane's commands.
-#
-# Ctrl-r still searches across panes via the custom fzf widget at the
-# bottom of this file (history-fzf-disk-widget), which reads $HISTFILE
-# directly without merging it into the running shell's in-memory history.
-setopt INC_APPEND_HISTORY      # write to $HISTFILE immediately, no merge
+# SECURITY: case-insensitive secret filter via zshaddhistory().  Returning 1
+# prevents the command from entering RAM history, the per-pane HISTFILE, OR
+# GLOBAL_HISTFILE (~/.zsh_history).  Safe commands are mirrored to
+# GLOBAL_HISTFILE for Ctrl-R cross-terminal search.
+zshaddhistory() {
+    emulate -L zsh
+    local line="${1%$'\n'}"
+    [[ -z "$line" ]] && return 1
+    # Honour HIST_IGNORE_SPACE for GLOBAL_HISTFILE too.
+    [[ "$line" == [[:space:]]* ]] && return 1
+    local lower="${line:l}"
+    if [[ "$lower" =~ '(password|passwd|secret|api[_-]?key|token|bearer[[:space:]]+|authorization:|aws_secret|private[_-]?key|mullvad[[:space:]]+account[[:space:]]+login|wg[[:space:]]+set[[:space:]].*private-key|gpg[[:space:]]+--pinentry-mode|ghp_[a-z0-9]{20,}|sk-[a-z0-9]{20,}|xox[baprs]-)' ]]; then
+        return 1
+    fi
+    if [[ -n "${GLOBAL_HISTFILE:-}" ]]; then
+        local _ts="${EPOCHSECONDS:-$(date +%s)}"
+        (umask 077; printf ': %s:0;%s\n' "$_ts" "$line" >> "$GLOBAL_HISTFILE") 2>/dev/null
+    fi
+    return 0
+}
 
-# SECURITY: never persist commands that look like they contain credentials.
-# zsh checks every command line against this glob; a match drops the line
-# on the floor (not even kept in RAM history).  Combined with
-# HIST_IGNORE_SPACE, you can either prefix the command with a space or
-# trust the pattern below to catch the obvious cases.
-HISTORY_IGNORE='(*PASSWORD*|*PASSWD*|*TOKEN*|*SECRET*|*API_KEY*|*PRIVATE_KEY*|mullvad account login*|wg set * private-key*|export *_KEY=*|export *PASS*=*|gpg --pinentry-mode*)'
-
-# Tighten history-file permissions on shell start.  Many CLI tools
-# (zsh, less, python, sqlite, mysql, gdb, …) create their history
-# files with mode 0644 — readable by group/other.  Any of these can
-# accidentally capture a credential the user typed without a leading
-# space.  Forcing 0600 on shell start closes that gap consistently.
+# Tighten history-file permissions on shell start.
 for _hist in \
     "$HISTFILE" \
+    "$GLOBAL_HISTFILE" \
     "$HOME/.fzf_history" \
     "$HOME/.python_history" \
     "$HOME/.lesshst" \
@@ -279,13 +345,13 @@ alias ports='ss -tulpn'
 # `seclog-raw`  → verbatim JSONL dump (pipe to jq/grep)
 # (auto-targets the active log: Tier-2 /var/log/dotfiles/security.log when
 #  hardened, else the Tier-1 ~/.local/state/dotfiles/security.log)
-alias seclog='python3 ~/.config/conky/seclog.py --tail'
-alias seclogf='python3 ~/.config/conky/seclog.py --follow'
-alias seclog-raw='python3 ~/.config/conky/seclog.py --raw'
+alias seclog='python3 -I -B -X pycache_prefix=/dev/null/no-pyc ~/.config/conky/seclog.py --tail'
+alias seclogf='python3 -I -B -X pycache_prefix=/dev/null/no-pyc ~/.config/conky/seclog.py --follow'
+alias seclog-raw='python3 -I -B -X pycache_prefix=/dev/null/no-pyc ~/.config/conky/seclog.py --raw'
 # Clear/ack a drift alert after you've investigated it: re-baselines the
 # named check (critfile|suid|ports|modules, default all) so the conky row
 # goes green next cycle.  Logs a `user_ack` event; never deletes history.
-alias seclog-clear='python3 ~/.config/conky/seclog.py --clear'
+alias seclog-clear='python3 -I -B -X pycache_prefix=/dev/null/no-pyc ~/.config/conky/seclog.py --clear'
 
 # File integrity monitor — checks a set of watched files for any access;
 # the conky "file integrity" row goes red + a security-log event fires
@@ -294,8 +360,8 @@ alias seclog-clear='python3 ~/.config/conky/seclog.py --clear'
 # `fim-reset`  → re-baseline after investigating an alert (overwrites the
 #                files; identify the actor first — when hardened:
 #                `sudo ausearch -k integrity`)
-alias fim='python3 ~/.config/conky/integrity.py --status'
-alias fim-reset='python3 ~/.config/conky/integrity.py --reset'
+alias fim='python3 -I -B -X pycache_prefix=/dev/null/no-pyc ~/.config/conky/integrity.py --status'
+alias fim-reset='python3 -I -B -X pycache_prefix=/dev/null/no-pyc ~/.config/conky/integrity.py --reset'
 
 # ── bat (pretty cat with syntax highlighting) ─────────────────
 # Debian ships bat as 'batcat'; ~/.local/bin/bat is symlinked by install script
@@ -325,6 +391,23 @@ else
     alias df='df -h'
     alias du='du -h'
 fi
+
+# Interactive terminal security & traffic console (btop-style widget for SSH/tmux/i3)
+sectop() {
+    if [[ -x "$HOME/.local/bin/sectop" ]]; then
+        "$HOME/.local/bin/sectop" "$@"
+    elif [[ -f "$HOME/.config/conky/sectop.py" ]]; then
+        python3 -I -B -X pycache_prefix=/dev/null/no-pyc "$HOME/.config/conky/sectop.py" "$@"
+    else
+        echo "sectop not deployed — run ./local_setup.sh deploy or ./scripts/install-shell.sh" >&2
+        return 1
+    fi
+}
+alias secpanel='sectop'
+
+# Bubblewrap credential/persistence sandbox helpers
+alias sbx='dotfiles-sandbox'
+alias sbx-offline='dotfiles-sandbox --no-net'
 
 # Reload shell config
 alias reload='source ~/.zshrc'
@@ -376,10 +459,10 @@ set-title() {
         echo "set-title: oh-my-zsh auto-title restored"
     else
         export DISABLE_AUTO_TITLE=true
-        print -Pn "\e]0;${_title}\a"
-        print -Pn "\e]2;${_title}\a"
-        if [[ -n "$TMUX" ]]; then
-            print -Pn "\ek${_title}\e\\"
+        printf '\033]0;%s\007' "$_title"
+        printf '\033]2;%s\007' "$_title"
+        if [[ -n "${TMUX:-}" ]]; then
+            printf '\033k%s\033\\' "$_title"
         fi
     fi
 }
@@ -405,30 +488,59 @@ _zle-set-title-prefix() {
 zle -N _zle-set-title-prefix
 bindkey '^Xt' _zle-set-title-prefix
 
-# ff: fzf-find a file and open in nvim
+# Wayland-first clipboard helper (used by fcp and ad-hoc piping)
+_clip_copy() {
+    if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-copy &>/dev/null; then
+        wl-copy
+    elif command -v xclip &>/dev/null; then
+        xclip -selection clipboard
+    elif command -v xsel &>/dev/null; then
+        xsel --clipboard --input
+    else
+        return 1
+    fi
+}
+
+# ff: fzf-find a file and open in nvim (prefers rg/fd, safe `--` for leading `-`)
 ff() {
-    local file
-    file=$(find "${1:-.}" -type f 2>/dev/null \
-        | fzf --preview 'head -100 {}' \
-              --preview-window=right:60%:wrap \
-              --prompt='Open > ')
-    [ -n "$file" ] && nvim "$file"
+    local target="${1:-.}" file
+    if command -v rg &>/dev/null; then
+        file=$(rg --files --hidden --glob '!.git' -- "$target" 2>/dev/null \
+            | fzf --preview 'head -100 -- {}' --preview-window=right:60%:wrap --prompt='Open > ')
+    elif command -v fd &>/dev/null; then
+        file=$(fd --type f --hidden --exclude .git . "$target" 2>/dev/null \
+            | fzf --preview 'head -100 -- {}' --preview-window=right:60%:wrap --prompt='Open > ')
+    else
+        file=$(find "$target" -type f 2>/dev/null \
+            | fzf --preview 'head -100 -- {}' --preview-window=right:60%:wrap --prompt='Open > ')
+    fi
+    [[ -n "$file" ]] && nvim -- "$file"
 }
 
 # fcd: fzf-find a directory and cd into it
 fcd() {
-    local dir
-    dir=$(find "${1:-.}" -type d 2>/dev/null \
-        | fzf --prompt='cd > ')
-    [ -n "$dir" ] && cd "$dir"
+    local target="${1:-.}" dir
+    if command -v fd &>/dev/null; then
+        dir=$(fd --type d --hidden --exclude .git . "$target" 2>/dev/null | fzf --prompt='cd > ')
+    elif command -v fdfind &>/dev/null; then
+        dir=$(fdfind --type d --hidden --exclude .git . "$target" 2>/dev/null | fzf --prompt='cd > ')
+    else
+        dir=$(find "$target" -type d 2>/dev/null | fzf --prompt='cd > ')
+    fi
+    [[ -n "$dir" ]] && cd -- "$dir"
 }
 
-# fcp: fzf-find a file and copy its path to clipboard
+# fcp: fzf-find a file and copy its path to clipboard (Wayland-first)
 fcp() {
-    local path
-    path=$(find "${1:-.}" 2>/dev/null \
-        | fzf --prompt='Copy path > ')
-    [ -n "$path" ] && echo -n "$path" | xclip -selection clipboard && echo "Copied: $path"
+    local target="${1:-.}" picked
+    if command -v fd &>/dev/null; then
+        picked=$(fd --hidden --exclude .git . "$target" 2>/dev/null | fzf --prompt='Copy path > ')
+    elif command -v fdfind &>/dev/null; then
+        picked=$(fdfind --hidden --exclude .git . "$target" 2>/dev/null | fzf --prompt='Copy path > ')
+    else
+        picked=$(find "$target" 2>/dev/null | fzf --prompt='Copy path > ')
+    fi
+    [[ -n "$picked" ]] && printf '%s' "$picked" | _clip_copy && printf 'Copied: %s\n' "$picked"
 }
 
 # ── Nix package manager (optional, opt-in) ───────────────────
@@ -461,15 +573,13 @@ fi
 # default fzf-history-widget that reads in-memory history only).
 history-fzf-disk-widget() {
     local selected
-    # zsh extended_history format: lines look like
-    #     ": 1234567890:0;ls -la"
-    # Strip the timestamp prefix when present, leave plain lines alone.
-    # awk dedupes while preserving order; tac reverses to put most-
-    # recent commands at the top of the fzf list.
+    # Search BOTH this pane's HISTFILE and GLOBAL_HISTFILE (~/.zsh_history)
+    # without polluting this pane's in-memory Up-arrow history.
     selected="$(
-        sed -E 's/^: [0-9]+:[0-9]+;//' "$HISTFILE" 2>/dev/null \
-          | awk '!seen[$0]++' \
+        cat -- "${GLOBAL_HISTFILE:-$HOME/.zsh_history}" "$HISTFILE" 2>/dev/null \
+          | sed -E 's/^: [0-9]+:[0-9]+;//' \
           | tac \
+          | awk '!seen[$0]++' \
           | fzf --height=40% --layout=reverse --tiebreak=index \
                 --query "$LBUFFER" --no-multi --exit-0 \
                 --prompt='history (all panes)> '
@@ -484,7 +594,9 @@ bindkey '^R' history-fzf-disk-widget
 
 # ── Starship prompt ───────────────────────────────────────────
 export STARSHIP_CONFIG="$HOME/.config/starship/starship.toml"
-eval "$(starship init zsh)"
+if command -v starship &>/dev/null; then
+    eval "$(starship init zsh)"
+fi
 
 # ── Security posture banner ───────────────────────────────────
 # One-line "am I hardened?" indicator at session start.  The narrow
@@ -503,4 +615,17 @@ if [[ -o interactive ]]; then
         fi
     fi
     unset _dot_banner_flag
+    # Headless / SSH provenance boot auto-baseliner (once per kernel boot_id;
+    # pure <2ms stat/read no-op on subsequent shells after this boot reconciled).
+    if [[ -f "$HOME/.local/share/dotfiles/securitypanel/auto_baseline.py" \
+          && -r /proc/sys/kernel/random/boot_id ]]; then
+        _cur_boot_id="$(< /proc/sys/kernel/random/boot_id)"
+        _seen_boot_id=""
+        [[ -r "$HOME/.local/state/dotfiles/last-auto-baseline-boot-id" ]] \
+            && _seen_boot_id="$(< "$HOME/.local/state/dotfiles/last-auto-baseline-boot-id")"
+        if [[ "$_cur_boot_id" != "$_seen_boot_id" ]]; then
+            ( python3 -I -B -X pycache_prefix=/dev/null/no-pyc "$HOME/.local/share/dotfiles/securitypanel/auto_baseline.py" --boot >/dev/null 2>&1 &! )
+        fi
+        unset _cur_boot_id _seen_boot_id
+    fi
 fi

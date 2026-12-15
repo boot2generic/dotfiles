@@ -7,17 +7,16 @@ export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_CACHE_HOME="$HOME/.cache"
 
 export GTK_THEME=Adwaita:dark
-export QT_QPA_PLATFORMTHEME=gtk2
+export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-gtk3}"
 export QT_AUTO_SCREEN_SCALE_FACTOR=0
 
-export LANG=en_US.UTF-8
-export LC_ALL=en_US.UTF-8
+export LANG="${LANG:-en_US.UTF-8}"
 
 export EDITOR=nvim
 export VISUAL=nvim
 
-# Local binaries (starship, fd, bat symlinks installed here)
-export PATH="$HOME/.local/bin:$PATH"
+# Local binaries + VPN split-tunnel shims
+export PATH="$HOME/.local/bin/vpn-excluded:$HOME/.local/bin:$PATH"
 
 # Starship prompt config
 export STARSHIP_CONFIG="$HOME/.config/starship/starship.toml"
@@ -28,9 +27,8 @@ export STARSHIP_CONFIG="$HOME/.config/starship/starship.toml"
 # Set DPI (adjust for HiDPI; 96 = standard)
 xrandr --dpi 96 2>/dev/null || true
 
-# Start PulseAudio if not already running (needed for polybar volume module
-# and system audio in both lightdm and xrdp sessions)
-if command -v pulseaudio >/dev/null 2>&1; then
+# Start PulseAudio only if neither pipewire-pulse nor pulseaudio is active.
+if ! pgrep -u "$USER" -x pipewire-pulse >/dev/null 2>&1 && command -v pulseaudio >/dev/null 2>&1; then
     pulseaudio --check 2>/dev/null || pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1
 fi
 

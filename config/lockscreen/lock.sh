@@ -11,7 +11,83 @@
 # discovered at runtime — see resolve_geometry() — so this works on the
 # T14 (1920x1200, 16:10), a 2560x1440 desktop, or a 3440x1440 ultrawide.
 
-WALLPAPER="${XDG_CONFIG_HOME:-$HOME/.config}/wallpaper/wallpaper.png"
+# Resolve the active desktop wallpaper (supports custom ~/.fehbg image,
+# slideshow directories / Plasma SlidePaths with random pick per lock,
+# and falls back to ~/.config/wallpaper/wallpaper.png).
+resolve_wallpaper() {
+    local cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}"
+    local default_wp="${cfg_dir}/wallpaper/wallpaper.png"
+
+    # 1. Live feh desktop wallpaper (~/.fehbg)
+    if [[ -r "${HOME}/.fehbg" ]]; then
+        local feh_wp
+        feh_wp="$(awk '
+            /feh/ {
+                line = $0
+                last = ""
+                while (match(line, /'\''[^'\'']+'\''|"[^"]+"/)) {
+                    tok = substr(line, RSTART + 1, RLENGTH - 2)
+                    if (tok ~ /^\//) last = tok
+                    line = substr(line, RSTART + RLENGTH)
+                }
+                if (last != "") { print last; exit }
+            }
+        ' "${HOME}/.fehbg" 2>/dev/null || true)"
+        if [[ -n "$feh_wp" && -f "$feh_wp" && -r "$feh_wp" ]]; then
+            echo "$feh_wp"
+            return
+        fi
+    fi
+
+    # 2. Slideshow directory (~/.config/wallpaper/slideshow or active Plasma SlidePaths)
+    local -a slide_dirs=()
+    if [[ -d "${cfg_dir}/wallpaper/slideshow" ]]; then
+        slide_dirs+=("${cfg_dir}/wallpaper/slideshow")
+    fi
+    local _rc _raw_paths _p
+    for _rc in "${cfg_dir}/plasma-org.kde.plasma.desktop-appletsrc" "${cfg_dir}/kscreenlockerrc"; do
+        if [[ -r "$_rc" ]] && grep -qE '^[[:space:]]*(wallpaperplugin|WallpaperPlugin)=org\.kde\.slideshow' "$_rc" 2>/dev/null; then
+            _raw_paths="$(awk -F= '/^[[:space:]]*SlidePaths=/{print substr($0, index($0,$2)); exit}' "$_rc" 2>/dev/null || true)"
+            if [[ -n "$_raw_paths" ]]; then
+                local IFS=','
+                for _p in $_raw_paths; do
+                    _p="${_p#file://}"
+                    [[ -d "$_p" ]] && slide_dirs+=("$_p")
+                done
+                break
+            fi
+        fi
+    done
+
+    if (( ${#slide_dirs[@]} > 0 )); then
+        local pick
+        pick="$(find "${slide_dirs[@]}" -maxdepth 3 -type f \
+            \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) \
+            ! -path '/usr/share/wallpapers/Next*' 2>/dev/null | shuf -n 1 2>/dev/null || true)"
+        if [[ -n "$pick" && -f "$pick" && -r "$pick" ]]; then
+            echo "$pick"
+            return
+        fi
+    fi
+
+    echo "$default_wp"
+}
+
+WALLPAPER="$(resolve_wallpaper)"
+
+# Re-entrancy guard: never stack multiple i3lock instances if lid-close +
+# hotkey fire together.  Use a private 0700 per-user directory (never /tmp)
+# and never allow a lockfile open failure to abort i3lock via POSIX exec exit.
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && -O "${XDG_RUNTIME_DIR}" ]]; then
+    _lock_dir="${XDG_RUNTIME_DIR}/dotfiles"
+else
+    _lock_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/dotfiles"
+fi
+if mkdir -p -m 0700 "$_lock_dir" 2>/dev/null \
+   && ( exec 9>"${_lock_dir}/dotfiles-i3lock-${UID}.lock" ) 2>/dev/null; then
+    exec 9>"${_lock_dir}/dotfiles-i3lock-${UID}.lock"
+    flock -n 9 || exit 0
+fi
 
 # Resolve the screen geometry to render at.  Order of preference:
 #   1. xdpyinfo `dimensions:` line — works under any X11 session, gives
@@ -68,9 +144,31 @@ GEOMETRY="$(resolve_geometry)"
 # 0600-mode path; we always remove it on exit (success, error, or
 # signal).  --suffix=.png keeps the literal extension so ImageMagick
 # infers PNG output without us specifying -define png:.
+_unlocked_dpms_off_sec() {
+    case "${DOTFILES_CHASSIS_OVERRIDE:-}" in
+        laptop)  echo 615; return ;;
+        desktop) echo 910; return ;;
+    esac
+    local chassis
+    chassis="$(cat /sys/class/dmi/id/chassis_type 2>/dev/null || echo)"
+    if [[ "$chassis" =~ ^(8|9|10|11|14|31|32)$ ]] || compgen -G "/proc/acpi/button/lid/*" >/dev/null 2>&1; then
+        echo 615
+    else
+        echo 910
+    fi
+}
+
+_cleanup_lock() {
+    rm -f "${LOCK_IMG:-}"
+    if [[ -n "${DISPLAY:-}" && ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles-local/keep-power-settings" ]] \
+       && command -v xset >/dev/null 2>&1; then
+        xset +dpms dpms 0 0 "$(_unlocked_dpms_off_sec)" >/dev/null 2>&1 || true
+    fi
+}
+
 LOCK_IMG="$(mktemp --tmpdir --suffix=.png lockscreen.XXXXXX)"
 chmod 600 "$LOCK_IMG"
-trap 'rm -f "$LOCK_IMG"' EXIT INT TERM
+trap '_cleanup_lock' EXIT INT TERM
 
 FONT_BOLD=$(fc-match --format='%{file}' 'JetBrains Mono:style=Bold'    2>/dev/null)
 FONT_REG=$( fc-match --format='%{file}' 'JetBrains Mono:style=Regular' 2>/dev/null)
@@ -133,10 +231,30 @@ fi
 # An empty $LOCK_IMG would cause i3lock to error out — and the screen
 # would NOT lock.  Fall back to i3lock's built-in solid-colour mode so
 # the user is never left with an unlocked session because of a
-# rendering glitch.  --color expects 6 hex digits without a `#`.
+# rendering glitch.  Also handle xss-lock's XSS_SLEEP_LOCK_FD cleanly
+# so suspend does not stall waiting for the fd to close.
+_i3lock_args=(--nofork)
 if (( convert_ok )) && [[ -s "$LOCK_IMG" ]]; then
-    i3lock -i "$LOCK_IMG" --nofork
+    _i3lock_args=(-i "$LOCK_IMG" --nofork)
 else
-    i3lock --color 080810 --nofork
+    _i3lock_args=(--color 0a0e14 --nofork)
+fi
+# Turn off displays 10 seconds after locking (and 10s after any key bump while
+# locked); `_cleanup_lock` restores normal unlocked DPMS immediately on unlock.
+if [[ -n "${DISPLAY:-}" && ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles-local/keep-power-settings" ]] \
+   && command -v xset >/dev/null 2>&1; then
+    xset +dpms dpms 0 0 10 >/dev/null 2>&1 || true
+fi
+
+if [[ -n "${XSS_SLEEP_LOCK_FD:-}" ]]; then
+    # Close the sleep lock fd inside i3lock once it is ready (background + wait)
+    # so systemd-logind proceeds to suspend ONLY after i3lock grabs the screen.
+    i3lock "${_i3lock_args[@]}" {XSS_SLEEP_LOCK_FD}<&- &
+    _i3lock_pid=$!
+    sleep 0.5
+    exec {XSS_SLEEP_LOCK_FD}<&-
+    wait "$_i3lock_pid"
+else
+    i3lock "${_i3lock_args[@]}"
 fi
 # Cleanup is handled by the EXIT trap above (covers crashes / Ctrl-C too).

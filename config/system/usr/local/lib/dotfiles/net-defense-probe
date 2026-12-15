@@ -1,0 +1,1220 @@
+#!/usr/bin/python3 -I
+"""
+/usr/local/lib/dotfiles/net-defense-probe — Zero-argument privileged probe for
+external network probing, port scans ([UFW BLOCK]), SSH brute-force / banner
+grabs, and IP-forwarding / NAT pivot posture.
+
+Security properties:
+  - Accepts ZERO CLI arguments (exits 2 on any argv[1:]).
+  - Emits ONLY sanitized aggregated attacker IPs, targeted ports, counts, and
+    boolean posture scalars as JSON on stdout — never raw log lines or usernames.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+os.environ["LC_ALL"] = "C"
+
+_UFW_SRC_RE = re.compile(r"\bSRC=([^\s]+)")
+_UFW_DST_RE = re.compile(r"\bDST=([^\s]+)")
+_UFW_PROTO_RE = re.compile(r"\bPROTO=([^\s]+)")
+_UFW_DPT_RE = re.compile(r"\bDPT=(\d+)")
+_SSH_FROM_RE = re.compile(r"\bfrom\s+([0-9a-fA-F:.]+)\s+port\b")
+_SSH_EVENT_RE = re.compile(
+    r"Failed password|Invalid user|Connection closed by authenticating user|"
+    r"Did not receive identification string|Unable to negotiate|"
+    r"kex_exchange_identification|Disconnected from authenticating user"
+)
+
+_NOISY_UDP_DPT = {67, 68, 137, 138, 1900, 5353, 5355}
+_MCAST_NETS = [
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("255.255.255.255/32"),
+    ipaddress.ip_network("ff00::/8"),
+    ipaddress.ip_network("fe80::/10"),
+]
+
+
+def _is_noisy_dst(dst: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(dst)
+    except ValueError:
+        return False
+    if ip.is_multicast or ip.is_unspecified:
+        return True
+    if ip.version == 4 and str(ip).endswith(".255"):
+        return True
+    return any(ip in n for n in _MCAST_NETS)
+
+
+def _run(cmd: list[str], timeout: int = 3) -> str:
+    try:
+        return subprocess.check_output(
+            cmd, stderr=subprocess.DEVNULL, text=True, timeout=timeout,
+        )
+    except Exception:
+        return ""
+
+
+def _parse_ts(line: str) -> float:
+    try:
+        return float(line.split(None, 1)[0])
+    except (ValueError, IndexError):
+        return 0.0
+
+
+def _collect_ufw_and_pivot_blocks() -> tuple[list[dict], list[dict]]:
+    out = _run([
+        "/usr/bin/journalctl", "-k", "--since", "15 minutes ago",
+        "-o", "short-unix", "--no-pager",
+    ], timeout=3)
+    return _parse_kernel_blocks(out)
+
+
+def _parse_kernel_blocks(out: str) -> tuple[list[dict], list[dict]]:
+    by_src: dict[str, dict] = {}
+    by_pivot_dst: dict[str, dict] = {}
+    for ln in out.splitlines():
+        if "[DOTFILES PIVOT BLOCK]" in ln:
+            md = _UFW_DST_RE.search(ln)
+            if not md:
+                continue
+            dst = md.group(1)
+            try:
+                dst = str(ipaddress.ip_address(dst))
+            except ValueError:
+                continue
+            mpt = _UFW_DPT_RE.search(ln)
+            dpt = int(mpt.group(1)) if mpt else 0
+            ts = _parse_ts(ln)
+            prec = by_pivot_dst.setdefault(dst, {"ip": dst, "hits": 0, "ports": set(), "last_ts": 0.0})
+            prec["hits"] += 1
+            if dpt > 0:
+                prec["ports"].add(dpt)
+            if ts > prec["last_ts"]:
+                prec["last_ts"] = ts
+            continue
+        if "[UFW BLOCK]" not in ln and "[UFW AUDIT]" not in ln:
+            continue
+        ms = _UFW_SRC_RE.search(ln)
+        if not ms:
+            continue
+        try:
+            src = str(ipaddress.ip_address(ms.group(1)))
+        except ValueError:
+            continue
+        md = _UFW_DST_RE.search(ln)
+        dst = ""
+        if md:
+            try:
+                dst = str(ipaddress.ip_address(md.group(1)))
+            except ValueError:
+                dst = ""
+        mp = _UFW_PROTO_RE.search(ln)
+        proto = mp.group(1).upper() if mp else "?"
+        mpt = _UFW_DPT_RE.search(ln)
+        dpt = int(mpt.group(1)) if mpt else 0
+
+        if dst and _is_noisy_dst(dst):
+            continue
+        if proto == "UDP" and dpt in _NOISY_UDP_DPT and (not dst or _is_noisy_dst(dst)):
+            continue
+
+        ts = _parse_ts(ln)
+        rec = by_src.setdefault(src, {"ip": src, "hits": 0, "ports": set(), "protos": set(), "last_ts": 0.0})
+        rec["hits"] += 1
+        if dpt > 0:
+            rec["ports"].add(dpt)
+        if proto:
+            rec["protos"].add(proto)
+        if ts > rec["last_ts"]:
+            rec["last_ts"] = ts
+
+    ufw_res = []
+    for rec in sorted(by_src.values(), key=lambda r: (len(r["ports"]), r["hits"]), reverse=True)[:25]:
+        ufw_res.append({
+            "ip": rec["ip"],
+            "hits": rec["hits"],
+            "ports": sorted(rec["ports"])[:20],
+            "protos": sorted(rec["protos"])[:4],
+            "last_ts": rec["last_ts"],
+        })
+    piv_res = []
+    for rec in sorted(by_pivot_dst.values(), key=lambda r: r["hits"], reverse=True)[:15]:
+        piv_res.append({
+            "ip": rec["ip"],
+            "hits": rec["hits"],
+            "ports": sorted(rec["ports"])[:12],
+            "last_ts": rec["last_ts"],
+        })
+    return ufw_res, piv_res
+
+
+_AUDIT_KEY_RE = re.compile(r'\bkey="(proc_inject|shm_exec|tmp_exec|ld_preload|ssh_persist|cred_tamper|policy_tamper|collector_tamper|seclog_tamper)"')
+_AUDIT_EVENT_RE = re.compile(r"msg=audit\((\d+)\.\d+:(\d+)\):")
+# Linux audit_string_contains_control() emits unquoted hex for any value
+# containing space (0x20), control chars, quotes, or non-ASCII bytes.
+_AUDIT_COMM_RE = re.compile(r'\bcomm=(?:"([^"]+)"|([0-9A-Fa-f]{2,}))(?=\s|$)')
+_AUDIT_EXE_RE = re.compile(r'\bexe=(?:"([^"]+)"|([0-9A-Fa-f]{2,}))(?=\s|$)')
+_AUDIT_PID_RE = re.compile(r"\bpid=(\d+)")
+_AUDIT_EUID_RE = re.compile(r"\beuid=(\d+)")
+_AUDIT_SYSCALL_RE = re.compile(r"\bsyscall=(\d+)")
+_AUDIT_PATH_NAME_RE = re.compile(r'\bname=(?:"([^"]+)"|([0-9A-Fa-f]{2,}))(?=\s|$)')
+_AUDIT_PATH_ITEM_RE = re.compile(r"\bitem=(\d+)")
+_AUDIT_PATH_DEV_RE = re.compile(r"\bdev=([0-9A-Fa-f]+):([0-9A-Fa-f]+)")
+
+
+def _decode_audit_field(m: re.Match, sanitize_ctrl: bool = False) -> str:
+    """Decode either a quoted ASCII or kernel hex-encoded auditd field."""
+    if m.group(1) is not None:
+        val = m.group(1)
+    else:
+        hx = m.group(2) or ""
+        if len(hx) >= 2 and len(hx) % 2 == 0:
+            try:
+                val = bytes.fromhex(hx).decode("utf-8", "replace")
+            except ValueError:
+                val = hx
+        else:
+            val = hx
+    if sanitize_ctrl:
+        val = "".join("?" if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in val)
+    return val
+
+_SECLOG_ROTATE_BIN = "/usr/local/lib/dotfiles/dotfiles-seclog-rotate"
+_SECLOG_ALLOWED_PATH_RE = re.compile(
+    r"^(?:/var/log/dotfiles/?|(?:/var/log/dotfiles/)?security\.log(?:\.[1-8])?)$"
+)
+
+
+def _is_verified_seclog_helper_event(ev: dict) -> bool:
+    """Strictly verify whether a `seclog_tamper` audit record (NEVER `policy_tamper`)
+    came from the dedicated zero-argument compiled ELF rotation helper
+    `/usr/local/lib/dotfiles/dotfiles-seclog-rotate`.
+
+    Never trusts user-mutable `type=PROCTITLE` under `/usr/bin/python3*`: relies
+    exclusively on kernel-verified `exe=` (`mm->exe_file`), `euid == 0`, root-owned
+    0700 regular file verification, and `PATH` confinement to `security.log*`."""
+    if ev.get("euid") != 0:
+        return False
+    exe = str(ev.get("exe") or "")
+    if exe != _SECLOG_ROTATE_BIN:
+        return False
+    paths = ev.get("paths") or []
+    # Path-based syscalls must stay strictly within /var/log/dotfiles/security.log*;
+    # fd-based ioctl (FS_IOC_SETFLAGS, syscall 16/54) has no PATH record.
+    if paths:
+        if not all(_SECLOG_ALLOWED_PATH_RE.fullmatch(p) for p in paths):
+            return False
+    elif ev.get("syscall") not in ("16", "54"):
+        return False
+    try:
+        st = os.lstat(_SECLOG_ROTATE_BIN)
+        return stat.S_ISREG(st.st_mode) and st.st_uid == 0 and (st.st_mode & 0o022) == 0
+    except OSError:
+        return False
+
+
+_TRUSTED_APPIMAGE_DIRS = ("/usr/local/bin/", "/opt/", "/usr/bin/")
+
+
+def _is_root_owned_appimage(path: str) -> bool:
+    clean = path[:-10] if path.endswith(" (deleted)") else path
+    if not clean.lower().endswith(".appimage"):
+        return False
+    if not any(clean.startswith(d) for d in _TRUSTED_APPIMAGE_DIRS):
+        return False
+    try:
+        st = os.stat(clean)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            return False
+        pst = os.stat(os.path.dirname(clean))
+        return pst.st_uid == 0 and (pst.st_mode & 0o022) == 0
+    except OSError:
+        return False
+
+
+_LINKER_HIJACK_VARS = (
+    b"LD_PRELOAD=",
+    b"LD_AUDIT=",
+    b"LD_LIBRARY_PATH=",
+    b"LD_PROFILE=",
+    b"LD_USE_LOAD_BIAS=",
+    b"LD_DYNAMIC_WEAK=",
+    b"GCONV_PATH=",
+    b"LOCPATH=",
+    b"HOSTALIASES=",
+    b"MALLOC_PRELOAD=",
+    b"BASH_ENV=",
+    b"ENV=",
+    b"NODE_OPTIONS=",
+    b"ELECTRON_RUN_AS_NODE=",
+    b"PYTHONSTARTUP=",
+    b"PYTHONPATH=",
+    b"PERL5OPT=",
+    b"RUBYOPT=",
+)
+
+_APPIMAGE_RUNTIME_CACHE: dict[tuple[str, int, int], bytes] = {}
+
+
+def _memfd_matches_appimage_runtime(pid_s: str | int, appimage_path: str) -> bool:
+    """Cryptographically/byte-identically verify that `/proc/<pid>/exe` (the
+    `/memfd:squashfuse*` ELF) is verbatim embedded inside the runtime prefix
+    (before SquashFS `hsqs`) of the root-owned `.AppImage` binary on disk."""
+    try:
+        with open(f"/proc/{pid_s}/exe", "rb") as ef:
+            memfd_bytes = ef.read(4 * 1024 * 1024 + 1)
+    except OSError:
+        return False
+    if len(memfd_bytes) < 4096 or len(memfd_bytes) > 4 * 1024 * 1024 or not memfd_bytes.startswith(b"\x7fELF"):
+        return False
+    try:
+        st = os.stat(appimage_path)
+        key = (appimage_path, st.st_mtime_ns, st.st_size)
+        prefix = _APPIMAGE_RUNTIME_CACHE.get(key)
+        if prefix is None:
+            with open(appimage_path, "rb") as af:
+                chunk = af.read(4 * 1024 * 1024)
+            sq_off = chunk.find(b"hsqs")
+            prefix = chunk[:sq_off] if sq_off > 0 else chunk
+            if len(_APPIMAGE_RUNTIME_CACHE) > 16:
+                _APPIMAGE_RUNTIME_CACHE.clear()
+            _APPIMAGE_RUNTIME_CACHE[key] = prefix
+    except OSError:
+        return False
+    return memfd_bytes in prefix
+
+_SMAPS_HDR_RE = re.compile(r"^[0-9a-f]+-[0-9a-f]+\s+(\S+)\s+\S+\s+([0-9a-f]+):([0-9a-f]+)\s+(\d+)(?:\s+(.*))?$")
+
+
+def _is_root_owned_exec_file(path_s: str) -> bool:
+    if not path_s.startswith("/") or ".." in path_s.split("/"):
+        return False
+    try:
+        real = os.path.realpath(path_s)
+        st = os.stat(real)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            return False
+        pst = os.stat(os.path.dirname(real))
+        return pst.st_uid == 0 and (pst.st_mode & 0o022) == 0
+    except OSError:
+        return False
+
+
+def _proc_runtime_compromised(pid_s: str | int, *, allow_memfd_squashfuse: bool = False) -> bool:
+    """Return True if process `pid_s` shows ANY dynamic-linker env hijack,
+    active ptrace (`TracerPid != 0`), writable/anonymous executable memory,
+    non-root executable mapping, or CoW-modified (`Private_Dirty > 0`) file-backed
+    code pages (catches `LD_AUDIT`, `LD_LIBRARY_PATH`, `PTRACE_TRACEME` + shellcode,
+    and `PTRACE_POKETEXT` even after ptrace detaches). Fail-closed on error."""
+    # 1. Environment variables (dynamic linker / glibc hijack vectors)
+    try:
+        raw_env = Path(f"/proc/{pid_s}/environ").read_bytes()
+    except OSError:
+        return True
+    for kv in raw_env.split(b"\x00"):
+        for prefix in _LINKER_HIJACK_VARS:
+            if kv.startswith(prefix) and kv.split(b"=", 1)[1].strip():
+                return True
+
+    # 2. TracerPid check (/proc/<pid>/status)
+    try:
+        status_txt = Path(f"/proc/{pid_s}/status").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return True
+    tracer_ok = False
+    for ln in status_txt.splitlines():
+        if ln.startswith("TracerPid:"):
+            val = ln.split(":", 1)[1].strip()
+            if val != "0":
+                return True
+            tracer_ok = True
+            break
+    if not tracer_ok:
+        return True
+
+    # 3. Executable memory & CoW-dirty code check (/proc/<pid>/smaps)
+    try:
+        smaps_txt = Path(f"/proc/{pid_s}/smaps").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return True
+    exe_dev_ino: tuple[int, int, int] | None = None
+    if allow_memfd_squashfuse:
+        try:
+            est = os.stat(f"/proc/{pid_s}/exe")
+            exe_dev_ino = (os.major(est.st_dev), os.minor(est.st_dev), est.st_ino)
+        except OSError:
+            return True
+    cur_hdr: tuple[str, int, int, int, str] | None = None
+    cur_pdirty = 0
+    cur_anon = 0
+    cur_swap = 0
+    saw_exec = False
+
+    def _validate_vma(
+        perms: str, dev_maj: int, dev_min: int, ino: int, path_raw: str,
+        pdirty_kb: int, anon_kb: int, swap_kb: int,
+    ) -> bool:
+        nonlocal saw_exec
+        if "x" not in perms:
+            return True
+        saw_exec = True
+        if "w" in perms:
+            return False
+        p = path_raw.strip()
+        if not p:
+            return False
+        if p in ("[vdso]", "[vsyscall]"):
+            return True
+        if p.startswith("["):
+            return False
+        was_del = p.endswith(" (deleted)")
+        clean = p[:-10] if was_del else p
+        if clean.startswith(("/memfd:squashfuse", "memfd:squashfuse")):
+            if not allow_memfd_squashfuse or exe_dev_ino is None:
+                return False
+            # Bind VMA strictly to /proc/<pid>/exe's (dev, inode) and reject any
+            # MAP_PRIVATE CoW-patched/swapped pages (Anonymous > 0 or Swap > 0).
+            if (dev_maj, dev_min, ino) != exe_dev_ino or anon_kb > 0 or swap_kb > 0:
+                return False
+            try:
+                with open(f"/proc/{pid_s}/exe", "rb") as ef:
+                    if ef.read(4) != b"\x7fELF":
+                        return False
+            except OSError:
+                return False
+            return True
+        if was_del or pdirty_kb > 0 or anon_kb > 0 or swap_kb > 0:
+            return False
+        return _is_root_owned_exec_file(clean)
+
+    for ln in smaps_txt.splitlines():
+        m = _SMAPS_HDR_RE.match(ln)
+        if m:
+            if cur_hdr is not None and not _validate_vma(
+                cur_hdr[0], cur_hdr[1], cur_hdr[2], cur_hdr[3], cur_hdr[4],
+                cur_pdirty, cur_anon, cur_swap,
+            ):
+                return True
+            cur_hdr = (m.group(1), int(m.group(2), 16), int(m.group(3), 16), int(m.group(4)), m.group(5) or "")
+            cur_pdirty = 0
+            cur_anon = 0
+            cur_swap = 0
+        elif cur_hdr is not None:
+            if ln.startswith("Private_Dirty:"):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    cur_pdirty = int(parts[1])
+            elif ln.startswith("Anonymous:"):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    cur_anon = int(parts[1])
+            elif ln.startswith("Swap:"):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    cur_swap = int(parts[1])
+    if cur_hdr is not None and not _validate_vma(
+        cur_hdr[0], cur_hdr[1], cur_hdr[2], cur_hdr[3], cur_hdr[4],
+        cur_pdirty, cur_anon, cur_swap,
+    ):
+        return True
+    return not saw_exec
+
+
+def _read_ppid(pid_s: str) -> int:
+    try:
+        txt = Path(f"/proc/{pid_s}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = txt.rfind(")")
+        if rparen < 0:
+            return 0
+        fields = txt[rparen + 2:].split()
+        return int(fields[1]) if len(fields) >= 2 else 0
+    except Exception:
+        return 0
+
+
+def _parse_mountinfo_fuse_candidates() -> dict[str, tuple[int, int, int]]:
+    """Return `{mountpoint: (dev_maj, dev_min, mount_uid)}` for active read-only
+    FUSE mounts under `/tmp/.mount_*` without calling `stat()`/`lstat()` on the
+    FUSE mountpoint (which fails with EACCES as uid=0 on user FUSE mounts)."""
+    candidates: dict[str, tuple[int, int, int]] = {}
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                if " - " not in ln:
+                    continue
+                left_s, right_s = ln.split(" - ", 1)
+                left = left_s.split()
+                right = right_s.split()
+                if len(left) < 6 or len(right) < 3:
+                    continue
+                mp = (
+                    left[4]
+                    .replace("\\040", " ")
+                    .replace("\\011", "\t")
+                    .replace("\\012", "\n")
+                    .replace("\\134", "\\")
+                )
+                if not mp.startswith("/tmp/.mount_"):
+                    continue
+                if "ro" not in left[5].split(",") or not right[0].startswith("fuse"):
+                    continue
+                dev_parts = left[2].split(":", 1)
+                if len(dev_parts) != 2 or not (dev_parts[0].isdigit() and dev_parts[1].isdigit()):
+                    continue
+                dev_maj, dev_min = int(dev_parts[0]), int(dev_parts[1])
+                if dev_maj != 0:
+                    continue
+                mount_uid: int | None = None
+                for opt in right[2].split(","):
+                    if opt.startswith("user_id="):
+                        val = opt.split("=", 1)[1]
+                        if val.isdigit():
+                            mount_uid = int(val)
+                        break
+                if mount_uid is None:
+                    continue
+                # Cross-check kernel /sys/fs/fuse/connections/<minor> ownership when present
+                conn_dir = f"/sys/fs/fuse/connections/{dev_min}"
+                if os.path.isdir(conn_dir):
+                    try:
+                        if os.stat(conn_dir).st_uid != mount_uid:
+                            continue
+                    except OSError:
+                        continue
+                candidates[mp] = (dev_maj, dev_min, mount_uid)
+    except OSError:
+        return {}
+    return candidates
+
+
+def _payload_children_bound_to_dev(
+    ppid: int,
+    daemon_pid: int,
+    mp_cand: str,
+    want_dev: tuple[int, int],
+    children_map: dict[int, list[int]],
+) -> bool:
+    """Defeat lazy-unmount + remount (`fusermount3 -u -z` + mount rogue FUSE):
+    verify that the live payload child(ren) of the `.AppImage` parent `ppid`
+    execute directly from `mp_cand + "/"` on the exact kernel FUSE device
+    `(0, minor)` shown in `/proc/self/mountinfo` (and zero direct children map
+    `mp_cand + "/"` from a different device)."""
+    direct = [c for c in children_map.get(ppid, ()) if c != daemon_pid]
+    if not direct:
+        return False
+    _SHELL_EXES = {"/usr/bin/dash", "/bin/dash", "/usr/bin/bash", "/bin/bash", "/bin/sh", "/usr/bin/sh"}
+    targets: list[int] = []
+    for c in direct:
+        targets.append(c)
+        try:
+            cexe = os.readlink(f"/proc/{c}/exe")
+            if cexe.endswith(" (deleted)"):
+                cexe = cexe[:-10]
+            if cexe in _SHELL_EXES:
+                targets.extend(children_map.get(c, ()))
+        except OSError:
+            pass
+    matched_any = False
+    prefix = mp_cand + "/"
+    for tpid in targets:
+        try:
+            maps_txt = Path(f"/proc/{tpid}/maps").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for ln in maps_txt.splitlines():
+            m = _SMAPS_HDR_RE.match(ln)
+            if not m or "x" not in m.group(1):
+                continue
+            p = (m.group(5) or "").strip()
+            if p.endswith(" (deleted)"):
+                p = p[:-10]
+            if not p.startswith(prefix):
+                continue
+            v_dev = (int(m.group(2), 16), int(m.group(3), 16))
+            if v_dev != want_dev:
+                return False
+            matched_any = True
+    return matched_any
+
+
+def _verified_appimage_state() -> tuple[dict[str, str], dict[str, list[int]], dict[str, list[int]]]:
+    """Return `(verified_mounts, verified_daemons, verified_mount_devs)` for active
+    `/tmp/.mount_*` FUSE mounts verified via /proc/self/mountinfo (`ro`, `fuse*`,
+    `0:<minor>`, `user_id=<uid>`) + a live verified AppImage FUSE daemon + live
+    payload child device binding (defeats lazy-unmount + remount and root EACCES)."""
+    candidates = _parse_mountinfo_fuse_candidates()
+    if not candidates:
+        return {}, {"ok": [], "stale": []}, {}
+
+    children_map: dict[int, list[int]] = {}
+    try:
+        for entry in os.scandir("/proc"):
+            if entry.name.isdigit():
+                c_int = int(entry.name)
+                p_int = _read_ppid(entry.name)
+                if p_int > 0:
+                    children_map.setdefault(p_int, []).append(c_int)
+    except OSError:
+        return {}, {"ok": [], "stale": []}, {}
+
+    verified_mounts: dict[str, str] = {}
+    verified_devs: dict[str, list[int]] = {}
+    daemons_ok: list[int] = []
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            pid_s = entry.name
+            has_fuse = False
+            appimage_path = ""
+            extra_high_fd = False
+            try:
+                for fd_ent in os.scandir(os.path.join(entry.path, "fd")):
+                    if not fd_ent.name.isdigit():
+                        continue
+                    fd_num = int(fd_ent.name)
+                    try:
+                        tgt = os.readlink(fd_ent.path)
+                    except OSError:
+                        continue
+                    if tgt == "/dev/fuse":
+                        has_fuse = True
+                    elif _is_root_owned_appimage(tgt):
+                        tc = tgt[:-10] if tgt.endswith(" (deleted)") else tgt
+                        if not appimage_path:
+                            appimage_path = tc
+                        elif appimage_path != tc:
+                            extra_high_fd = True
+                    elif fd_num >= 3 and not tgt.startswith(("/memfd:squashfuse", "memfd:squashfuse")):
+                        extra_high_fd = True
+            except OSError:
+                continue
+            if not (has_fuse and appimage_path):
+                continue
+
+            try:
+                raw_cmd = Path(os.path.join(entry.path, "cmdline")).read_bytes()
+                tokens = [t.decode("utf-8", "replace") for t in raw_cmd.split(b"\x00") if t]
+            except OSError:
+                continue
+
+            if extra_high_fd or not tokens:
+                continue
+            try:
+                daemon_exe = os.readlink(os.path.join(entry.path, "exe"))
+            except OSError:
+                continue
+            daemon_clean = daemon_exe[:-10] if daemon_exe.endswith(" (deleted)") else daemon_exe
+            ppid = _read_ppid(pid_s)
+            if ppid <= 1:
+                continue
+            try:
+                pexe = os.readlink(f"/proc/{ppid}/exe")
+            except OSError:
+                continue
+            pclean = pexe[:-10] if pexe.endswith(" (deleted)") else pexe
+
+            is_memfd_sq = daemon_exe.startswith(("/memfd:squashfuse", "memfd:squashfuse"))
+            is_sq_helper = False
+            if is_memfd_sq:
+                is_sq_helper = _memfd_matches_appimage_runtime(pid_s, appimage_path)
+            elif daemon_clean in ("/usr/bin/squashfuse", "/usr/bin/squashfuse_ll") and appimage_path in tokens[:-1]:
+                try:
+                    st = os.stat(daemon_clean)
+                    if stat.S_ISREG(st.st_mode) and st.st_uid == 0 and (st.st_mode & 0o022) == 0:
+                        is_sq_helper = True
+                except OSError:
+                    pass
+            if not is_sq_helper:
+                continue
+            if not (
+                pclean == appimage_path
+                and _is_root_owned_appimage(pclean)
+                and not _proc_runtime_compromised(pid_s, allow_memfd_squashfuse=is_memfd_sq)
+                and not _proc_runtime_compromised(ppid, allow_memfd_squashfuse=False)
+            ):
+                continue
+
+            mp_cand = tokens[-1]
+            cand_info = candidates.get(mp_cand)
+            if cand_info is not None:
+                dev_maj, dev_min, mount_uid = cand_info
+                try:
+                    if os.stat(entry.path).st_uid != mount_uid:
+                        continue
+                except OSError:
+                    continue
+                if not _payload_children_bound_to_dev(
+                    ppid, int(pid_s), mp_cand, (dev_maj, dev_min), children_map
+                ):
+                    continue
+                verified_mounts[mp_cand] = appimage_path
+                verified_devs[mp_cand] = [dev_maj, dev_min]
+                if is_memfd_sq:
+                    daemons_ok.append(int(pid_s))
+    except OSError:
+        pass
+    return verified_mounts, {"ok": sorted(set(daemons_ok)), "stale": []}, verified_devs
+
+
+def _parse_audit_alerts(
+    text: str,
+    now_ts: float | None = None,
+    verified_mount_devs: dict[str, list[int]] | None = None,
+) -> list[dict]:
+    now = now_ts if now_ts is not None else time.time()
+    cutoff = now - 900.0
+    vdevs: dict[str, tuple[int, int]] = {}
+    if verified_mount_devs:
+        for mp, dm in verified_mount_devs.items():
+            if isinstance(dm, (list, tuple)) and len(dm) == 2:
+                vdevs[mp] = (int(dm[0]), int(dm[1]))
+
+    # Group multiline auditd records (SYSCALL + CWD + PATH) by unique
+    # (sec, serial) event ID so type=PATH lines never emit `?[0]`.
+    events: dict[tuple[int, str], dict] = {}
+    for ln in text.splitlines():
+        mev = _AUDIT_EVENT_RE.search(ln)
+        if not mev:
+            continue
+        ts_int = int(mev.group(1))
+        if ts_int < cutoff:
+            continue
+        ev_id = (ts_int, mev.group(2))
+        ev = events.get(ev_id)
+        if ev is None:
+            ev = {
+                "ts": float(ts_int), "key": "", "comm": "", "exe": "",
+                "pid": 0, "paths": [], "path0_dev": None,
+            }
+            events[ev_id] = ev
+        mk = _AUDIT_KEY_RE.search(ln)
+        if mk and not ev["key"]:
+            ev["key"] = mk.group(1)
+        mc = _AUDIT_COMM_RE.search(ln)
+        if mc and not ev["comm"]:
+            ev["comm"] = _decode_audit_field(mc, sanitize_ctrl=True)[:24]
+        me = _AUDIT_EXE_RE.search(ln)
+        if me and not ev["exe"]:
+            ev["exe"] = _decode_audit_field(me, sanitize_ctrl=False)
+        mp = _AUDIT_PID_RE.search(ln)
+        if mp and not ev["pid"]:
+            ev["pid"] = int(mp.group(1))
+        meu = _AUDIT_EUID_RE.search(ln)
+        if meu and ev.get("euid") is None:
+            ev["euid"] = int(meu.group(1))
+        msy = _AUDIT_SYSCALL_RE.search(ln)
+        if msy and not ev.get("syscall"):
+            ev["syscall"] = msy.group(1)
+        if "type=PATH" in ln:
+            mpath = _AUDIT_PATH_NAME_RE.search(ln)
+            if mpath:
+                ev["paths"].append(_decode_audit_field(mpath, sanitize_ctrl=False))
+            mitem = _AUDIT_PATH_ITEM_RE.search(ln)
+            mdev = _AUDIT_PATH_DEV_RE.search(ln)
+            if mitem and mitem.group(1) == "0" and mdev and ev["path0_dev"] is None:
+                try:
+                    ev["path0_dev"] = (int(mdev.group(1), 16), int(mdev.group(2), 16))
+                except ValueError:
+                    pass
+
+    agg: dict[tuple[str, str], dict] = {}
+    for ev in events.values():
+        key = ev["key"]
+        if not key:
+            continue
+        if key == "seclog_tamper" and _is_verified_seclog_helper_event(ev):
+            continue
+        # Only suppress tmp_exec under a verified AppImage mount when kernel
+        # `type=PATH item=0 dev=MM:mm` matches the exact verified FUSE superblock
+        # (defeats unprivileged userns bind-mount / tmpfs shadowing over /tmp/.mount_*).
+        if key == "tmp_exec" and vdevs and ev["path0_dev"] is not None:
+            if any(ev["exe"].startswith(mp + "/") and ev["path0_dev"] == dev for mp, dev in vdevs.items()):
+                continue
+        # Fail closed: never drop a matched security audit key if comm/exe could not be parsed.
+        comm = ev["comm"] or (
+            "".join("?" if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in os.path.basename(ev["exe"]))[:24]
+            if ev["exe"] else "(unknown)"
+        )
+        if not comm:
+            comm = "(unknown)"
+        pid = ev["pid"]
+        rec = agg.setdefault((key, comm), {"key": key, "comm": comm, "pid": pid, "hits": 0, "last_ts": 0.0})
+        rec["hits"] += 1
+        if ev["ts"] >= rec["last_ts"]:
+            rec["last_ts"] = ev["ts"]
+            if pid:
+                rec["pid"] = pid
+    return sorted(agg.values(), key=lambda r: r["last_ts"], reverse=True)[:15]
+
+
+def _collect_audit_alerts(verified_mount_devs: dict[str, list[int]] | None = None) -> list[dict]:
+    """Read audit.log incrementally using a root-owned (inode, offset) cursor
+    under /run/dotfiles/audit.cursor (up to 4 MiB per poll) so a 256 KiB log
+    flood cannot evict real tamper/injection alerts between polls."""
+    p = Path("/var/log/audit/audit.log")
+    if not p.is_file():
+        return []
+    cursor_path = Path("/run/dotfiles/audit.cursor")
+    now = time.time()
+    prev_ino = -1
+    prev_off = 0
+    saved_alerts: list[dict] = []
+    if os.geteuid() == 0 and cursor_path.is_file():
+        try:
+            st_c = cursor_path.lstat()
+            if stat.S_ISREG(st_c.st_mode) and st_c.st_uid == 0:
+                cd = json.loads(cursor_path.read_text(encoding="utf-8"))
+                prev_ino = int(cd.get("inode", -1))
+                prev_off = int(cd.get("offset", 0))
+                saved_alerts = [
+                    a for a in (cd.get("alerts") or [])
+                    if isinstance(a, dict) and (now - float(a.get("last_ts", 0))) <= 900.0
+                ]
+        except Exception:
+            prev_ino, prev_off, saved_alerts = -1, 0, []
+
+    try:
+        st = p.stat()
+        size = st.st_size
+        ino = st.st_ino
+        if ino == prev_ino and 0 < prev_off <= size:
+            start_off = max(prev_off, size - 4 * 1024 * 1024)
+        else:
+            start_off = max(0, size - 512 * 1024)
+        with open(p, "rb") as fh:
+            if start_off > 0:
+                fh.seek(start_off)
+            chunk = fh.read(4 * 1024 * 1024)
+            new_off = fh.tell()
+        tail = chunk.decode("utf-8", errors="ignore")
+        fresh = _parse_audit_alerts(
+            tail,
+            now_ts=now,
+            verified_mount_devs=verified_mount_devs if verified_mount_devs is not None else _verified_appimage_state()[2],
+        )
+        merged: dict[tuple[str, str], dict] = {}
+        for a in saved_alerts + fresh:
+            k = (str(a.get("key", "")), str(a.get("comm", "")))
+            cur = merged.get(k)
+            if cur is None:
+                merged[k] = dict(a)
+            else:
+                cur["hits"] = int(cur.get("hits", 0)) + int(a.get("hits", 0)) if a in fresh else max(int(cur.get("hits", 0)), int(a.get("hits", 0)))
+                if float(a.get("last_ts", 0)) > float(cur.get("last_ts", 0)):
+                    cur["last_ts"] = a["last_ts"]
+                    cur["pid"] = a.get("pid", cur.get("pid", 0))
+        res = sorted(merged.values(), key=lambda r: float(r.get("last_ts", 0)), reverse=True)[:15]
+        if os.geteuid() == 0:
+            try:
+                cursor_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                tmp = f"{cursor_path}.tmp.{os.getpid()}"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as cf:
+                    json.dump({"inode": ino, "offset": new_off, "alerts": res}, cf)
+                os.replace(tmp, cursor_path)
+            except OSError:
+                pass
+        return res
+    except OSError:
+        return []
+
+
+def _extract_nft_block(nft_text: str, kind: str, name: str) -> str | None:
+    """Extract inner body of `<kind> <name> { ... }` via brace-depth matching."""
+    m = re.search(rf"\b{re.escape(kind)}\s+{re.escape(name)}\s*\{{", nft_text)
+    if not m:
+        return None
+    depth = 1
+    idx = m.end()
+    n = len(nft_text)
+    while idx < n and depth > 0:
+        ch = nft_text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        idx += 1
+    return nft_text[m.end():idx - 1] if depth == 0 else nft_text[m.end():]
+
+
+def _parse_nft_ip_set(
+    nft_text: str, set_name: str
+) -> tuple[bool, list[ipaddress.IPv4Network | ipaddress.IPv6Network], list[str]]:
+    """Parse `set <set_name> { ... elements = { ... } }` into collapsed IPv4/IPv6
+    networks plus any unparseable tokens (fail-closed).  Handles single IPs,
+    CIDRs, and dash-separated `start-end` intervals emitted by `flags interval` /
+    `auto-merge`."""
+    body = _extract_nft_block(nft_text, "set", set_name)
+    if body is None:
+        return (False, [], [])
+    em = re.search(r"elements\s*=\s*\{([^}]*)\}", body, flags=re.S)
+    if not em:
+        return (True, [], [])
+    v4_nets: list[ipaddress.IPv4Network] = []
+    v6_nets: list[ipaddress.IPv6Network] = []
+    bad_toks: list[str] = []
+    for raw in em.group(1).split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        try:
+            if "-" in tok:
+                lo_s, hi_s = tok.split("-", 1)
+                lo = ipaddress.ip_address(lo_s.strip())
+                hi = ipaddress.ip_address(hi_s.strip())
+                if lo.version != hi.version or int(lo) > int(hi):
+                    bad_toks.append(tok)
+                    continue
+                for net in ipaddress.summarize_address_range(lo, hi):
+                    if isinstance(net, ipaddress.IPv4Network):
+                        v4_nets.append(net)
+                    else:
+                        v6_nets.append(net)
+            else:
+                net = ipaddress.ip_network(tok, strict=False)
+                if isinstance(net, ipaddress.IPv4Network):
+                    v4_nets.append(net)
+                else:
+                    v6_nets.append(net)
+        except (ValueError, TypeError):
+            bad_toks.append(tok)
+    collapsed: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    if v4_nets:
+        collapsed.extend(ipaddress.collapse_addresses(v4_nets))
+    if v6_nets:
+        collapsed.extend(ipaddress.collapse_addresses(v6_nets))
+    return (True, collapsed, bad_toks)
+
+
+def _extract_trusted_lan(nft_text: str, set_name: str = "trusted_lan4") -> set[str]:
+    """Parse normalized IP/CIDR/interval strings inside `set <set_name> { ... }`
+    (failing closed with `INVALID:<tok>` on unparseable entries)."""
+    exists, nets, bad = _parse_nft_ip_set(nft_text, set_name)
+    if not exists:
+        return set()
+    out = {str(n) for n in nets}
+    for b in bad:
+        out.add(f"INVALID:{b}")
+    return out
+
+
+_extract_trusted_lan4 = _extract_trusted_lan
+
+
+def _parse_nft_port_set(nft_text: str, set_name: str) -> tuple[bool, set[int], list[str]]:
+    """Parse `set <set_name>` `inet_service` elements (single ports and `lo-hi`
+    intervals) into an exact set of integer port numbers."""
+    body = _extract_nft_block(nft_text, "set", set_name)
+    if body is None:
+        return (False, set(), [])
+    em = re.search(r"elements\s*=\s*\{([^}]*)\}", body, flags=re.S)
+    if not em:
+        return (True, set(), [])
+    ports: set[int] = set()
+    bad_toks: list[str] = []
+    for raw in em.group(1).split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        try:
+            if "-" in tok:
+                lo_s, hi_s = tok.split("-", 1)
+                lo_p, hi_p = int(lo_s.strip()), int(hi_s.strip())
+                if lo_p < 0 or hi_p > 65535 or lo_p > hi_p:
+                    bad_toks.append(tok)
+                    continue
+                ports.update(range(lo_p, hi_p + 1))
+            else:
+                p = int(tok)
+                if p < 0 or p > 65535:
+                    bad_toks.append(tok)
+                    continue
+                ports.add(p)
+        except ValueError:
+            bad_toks.append(tok)
+    return (True, ports, bad_toks)
+
+
+def _extract_normalized_output_chain(nft_text: str) -> list[str]:
+    """Extract and canonicalize `chain output { ... }` statements so live kernel
+    `nft list table inet dotfiles_egress` compares cleanly against sealed
+    `/etc/nftables.d/dotfiles-egress.nft` without false positives from packet
+    counters or nft canonicalization."""
+    body = _extract_nft_block(nft_text, "chain", "output")
+    if body is None:
+        return []
+    out: list[str] = []
+    for raw in body.splitlines():
+        s = raw.split("#", 1)[0].strip()
+        if not s:
+            continue
+        s = " ".join(s.split())
+        s = s.replace("priority filter;", "priority 0;")
+        s = s.replace("ct state invalid,new", "ct state new,invalid")
+        s = s.replace("ct state related,established", "ct state established,related")
+        s = re.sub(r"\bcounter packets \d+ bytes \d+\b", "counter", s)
+        s = s.replace("reject with icmp port-unreachable", "reject")
+        s = s.replace("reject with icmpv6 port-unreachable", "reject")
+        s = s.replace("reject with icmp 3", "reject")
+        s = s.replace("reject with icmpv6 4", "reject")
+        out.append(s)
+    return out
+
+
+def _nets_covered_by(
+    live_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+    disk_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> list[str]:
+    """Return any network in `live_nets` not fully covered by `disk_nets`."""
+    uncovered: list[str] = []
+    for ln in live_nets:
+        if not any(ln.version == dn.version and ln.subnet_of(dn) for dn in disk_nets):
+            uncovered.append(str(ln))
+    return uncovered
+
+
+def _egress_guard_posture(
+    *,
+    live_nft_text: str | None = None,
+    disk_nft_text: str | None = None,
+    status_on_disk: bool | None = None,
+    privileged: bool | None = None,
+) -> tuple[bool, bool, str]:
+    """Return (active, tampered, reason) by verifying the FULL live kernel
+    `table inet dotfiles_egress` (all sets + `chain output` rule sequence)
+    against sealed `/etc/nftables.d/dotfiles-egress.nft`."""
+    is_priv = (os.geteuid() == 0) if privileged is None else privileged
+    has_status = Path("/etc/dotfiles/egress-guard.status").is_file() if status_on_disk is None else status_on_disk
+    nft = "/usr/sbin/nft"
+
+    if not is_priv:
+        return (has_status, False, "")
+
+    if live_nft_text is None:
+        if os.path.isfile(nft) and os.access(nft, os.X_OK):
+            live_nft_text = _run([nft, "list", "table", "inet", "dotfiles_egress"], timeout=2)
+        else:
+            live_nft_text = ""
+
+    nft_loaded = ("chain output" in live_nft_text) and ("reject with tcp reset" in live_nft_text)
+    if has_status and not nft_loaded:
+        return (False, True, "live kernel nft table inet dotfiles_egress unloaded/altered while status=active")
+
+    if nft_loaded:
+        if disk_nft_text is None:
+            nft_p = Path("/etc/nftables.d/dotfiles-egress.nft")
+            if nft_p.is_file():
+                try:
+                    disk_nft_text = nft_p.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    disk_nft_text = None
+        if disk_nft_text is None:
+            if has_status:
+                return (True, True, "/etc/nftables.d/dotfiles-egress.nft missing while egress-guard status=active")
+            return (nft_loaded, False, "")
+
+        # 1. Verify no extra/rogue IPs or intervals in allowlisted/gateway sets
+        for sname in ("trusted_lan4", "trusted_lan6", "gateway_v4", "gateway_v6"):
+            l_ok, l_nets, l_bad = _parse_nft_ip_set(live_nft_text, sname)
+            _, d_nets, _ = _parse_nft_ip_set(disk_nft_text, sname)
+            if not l_ok:
+                return (True, True, f"live kernel @{sname} set missing from dotfiles_egress")
+            if l_bad:
+                return (True, True, f"unparseable live kernel @{sname} element(s): {', '.join(l_bad[:4])}")
+            extra = _nets_covered_by(l_nets, d_nets)
+            if extra:
+                return (True, True, f"rogue live kernel @{sname} element(s): {', '.join(extra[:6])}")
+
+        # 2. Verify blocked RFC1918/ULA ranges (@private_v4, @private_v6) were not flushed/shrunk
+        for sname in ("private_v4", "private_v6"):
+            l_ok, l_nets, l_bad = _parse_nft_ip_set(live_nft_text, sname)
+            _, d_nets, _ = _parse_nft_ip_set(disk_nft_text, sname)
+            if not l_ok or l_bad:
+                return (True, True, f"live kernel @{sname} missing or corrupt")
+            missing = _nets_covered_by(d_nets, l_nets)
+            if missing:
+                return (True, True, f"live kernel @{sname} missing blocked range(s): {', '.join(missing[:6])}")
+
+        # 3. Verify protected TCP/UDP lateral-pivot port sets were not flushed/narrowed
+        for sname in ("pivot_tcp_ports", "pivot_udp_ports"):
+            l_ok, l_ports, l_bad = _parse_nft_port_set(live_nft_text, sname)
+            _, d_ports, _ = _parse_nft_port_set(disk_nft_text, sname)
+            if not l_ok or l_bad:
+                return (True, True, f"live kernel @{sname} missing or corrupt")
+            missing_p = sorted(d_ports - l_ports)
+            if missing_p:
+                return (True, True, f"live kernel @{sname} missing port(s): {', '.join(str(x) for x in missing_p[:8])}")
+
+        # 4. Verify exact normalized `chain output` rule sequence & hook definition
+        live_chain = _extract_normalized_output_chain(live_nft_text)
+        disk_chain = _extract_normalized_output_chain(disk_nft_text)
+        if not live_chain or live_chain != disk_chain:
+            return (True, True, "live kernel chain output rules/order differ from /etc/nftables.d/dotfiles-egress.nft")
+
+    return (nft_loaded, False, "")
+
+
+def _collect_ssh_probes() -> list[dict]:
+    out = _run([
+        "/usr/bin/journalctl", "_COMM=sshd", "--since", "15 minutes ago",
+        "-o", "short-unix", "--no-pager",
+    ], timeout=3)
+    by_src: dict[str, dict] = {}
+    for ln in out.splitlines():
+        if not _SSH_EVENT_RE.search(ln):
+            continue
+        m = _SSH_FROM_RE.search(ln)
+        if not m:
+            continue
+        ip = m.group(1)
+        ts = _parse_ts(ln)
+        rec = by_src.setdefault(ip, {"ip": ip, "hits": 0, "last_ts": 0.0})
+        rec["hits"] += 1
+        if ts > rec["last_ts"]:
+            rec["last_ts"] = ts
+    return sorted(by_src.values(), key=lambda r: r["hits"], reverse=True)[:20]
+
+
+def _ufw_active() -> bool:
+    ufw = "/usr/sbin/ufw"
+    if not (os.path.isfile(ufw) and os.access(ufw, os.X_OK)):
+        return False
+    out = _run([ufw, "status"], timeout=2)
+    return "Status: active" in out
+
+
+def _ip_forward() -> bool:
+    for p in ("/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding"):
+        try:
+            if Path(p).read_text().strip() == "1":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _verify_collector_hashes(manifest_path: str = "/etc/dotfiles/collector-hashes.sha256") -> list[str]:
+    """Verify deployed user-space collector files against root-owned immutable
+    SHA-256 manifest written at `harden` time, AND detect unhashed shadowing
+    `.py` / `.pth` files planted inside watched collector directories."""
+    import hashlib
+    mp = Path(manifest_path)
+    if not mp.is_file():
+        return []
+    tampered: list[str] = []
+    hashed_paths: set[str] = set()
+    watched_dirs: set[str] = set()
+    owner_homes: set[str] = set()
+    try:
+        for raw in mp.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = raw.strip().split(None, 1)
+            if len(parts) != 2:
+                continue
+            want_sha, path_s = parts[0].lower(), parts[1].strip()
+            if len(want_sha) != 64:
+                continue
+            hashed_paths.add(path_s)
+            if path_s.endswith(".py"):
+                watched_dirs.add(os.path.dirname(path_s))
+            if "/.config/conky/" in path_s:
+                owner_homes.add(path_s.split("/.config/conky/", 1)[0])
+            try:
+                fd = os.open(path_s, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    h = hashlib.sha256()
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                    if h.hexdigest() != want_sha:
+                        tampered.append(path_s)
+                finally:
+                    os.close(fd)
+            except OSError:
+                tampered.append(f"{path_s} (missing/unreadable)")
+        # Detect unhashed shadowing `.py`, `.so`, `.pyc`, `.pyo`, `__pycache__`,
+        # or package directories planted in watched collector dirs (prevents both
+        # sys.path import hijacking AND PEP 552 `.pyc` bytecode poisoning).
+        for d in sorted(watched_dirs):
+            try:
+                for ent in os.scandir(d):
+                    if ent.is_symlink():
+                        tampered.append(f"{ent.path} (unexpected-symlink)")
+                    elif ent.is_dir(follow_symlinks=False):
+                        tag = "unexpected-bytecode-cache" if ent.name == "__pycache__" else "unexpected-pkg-dir"
+                        tampered.append(f"{ent.path} ({tag})")
+                    elif ent.name.endswith((".py", ".so", ".pyc", ".pyo")) and ent.path not in hashed_paths:
+                        tampered.append(f"{ent.path} (unhashed-shadow)")
+            except OSError:
+                pass
+        # Detect unexpected user-site `.pth` startup hooks in owner's ~/.local/lib
+        for hdir in sorted(owner_homes):
+            lib_d = Path(hdir) / ".local" / "lib"
+            if lib_d.is_dir():
+                for pth in lib_d.glob("python*/site-packages/*.pth"):
+                    tampered.append(f"{pth} (user-site-pth)")
+    except OSError:
+        return []
+    return tampered[:12]
+
+
+def _collect_allowlists_ledger() -> dict | None:
+    """When running as root, observe & verify the append-only HMAC allowlist ledger."""
+    if os.geteuid() != 0:
+        return None
+    helper = "/usr/local/lib/dotfiles/allowlist-ledgerctl"
+    if not (os.path.isfile(helper) and os.access(helper, os.X_OK)):
+        return None
+    out = _run([helper, "observe", "--json"], timeout=4)
+    if not out:
+        return None
+    try:
+        obj = json.loads(out)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+def main() -> int:
+    if len(sys.argv) > 1:
+        sys.stderr.write("net-defense-probe takes no arguments\n")
+        return 2
+    ufw_blocks, pivot_blocks = _collect_ufw_and_pivot_blocks()
+    egress_active, egress_tampered, egress_reason = _egress_guard_posture()
+    appimage_mounts, appimage_daemons, appimage_mount_devs = _verified_appimage_state()
+    payload = {
+        "privileged": os.geteuid() == 0,
+        "ufw_active": _ufw_active(),
+        "egress_guard_active": egress_active,
+        "egress_tampered": egress_tampered,
+        "egress_tamper_reason": egress_reason,
+        "ip_forward": _ip_forward(),
+        "ufw_blocks": ufw_blocks,
+        "pivot_blocks": pivot_blocks,
+        "ssh_probes": _collect_ssh_probes(),
+        "audit_alerts": _collect_audit_alerts(appimage_mount_devs),
+        "tampered_collectors": _verify_collector_hashes(),
+        "allowlists": _collect_allowlists_ledger(),
+        "verified_appimage_mounts": appimage_mounts,
+        "verified_appimage_daemons": appimage_daemons,
+        "verified_appimage_mount_devs": appimage_mount_devs,
+    }
+    sys.stdout.write(json.dumps(payload) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

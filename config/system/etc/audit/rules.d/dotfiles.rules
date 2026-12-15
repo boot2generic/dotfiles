@@ -51,6 +51,63 @@
 -a always,exit -F arch=b64 -S mount,umount2 -F auid>=1000 -F auid!=unset -k mount
 -a always,exit -F arch=b32 -S mount,umount,umount2 -F auid>=1000 -F auid!=unset -k mount
 
+# --- ld.so.preload hijacking -------------------------------------------
+# Any write/attribute change to /etc/ld.so.preload injects a shared object
+# into every dynamically-linked process on the machine.
+-w /etc/ld.so.preload -p wa -k ld_preload
+
+# --- ptrace & cross-process memory injection ---------------------------
+# Scoped to user sessions (auid>=1000): logs PTRACE_ATTACH (0x10),
+# PTRACE_SEIZE (0x4206), PTRACE_POKETEXT (0x4), PTRACE_POKEDATA (0x5),
+# and process_vm_writev so both lateral attach AND parent-child code
+# patching (e.g. PTRACE_TRACEME + POKETEXT) are captured with PID/PPID.
+-a always,exit -F arch=b64 -S ptrace -F a0=0x10   -F auid>=1000 -F auid!=unset -k proc_inject
+-a always,exit -F arch=b64 -S ptrace -F a0=0x4206 -F auid>=1000 -F auid!=unset -k proc_inject
+-a always,exit -F arch=b64 -S ptrace -F a0=0x4    -F auid>=1000 -F auid!=unset -k proc_inject
+-a always,exit -F arch=b64 -S ptrace -F a0=0x5    -F auid>=1000 -F auid!=unset -k proc_inject
+-a always,exit -F arch=b64 -S process_vm_writev   -F auid>=1000 -F auid!=unset -k proc_inject
+-a always,exit -F arch=b32 -S ptrace -F a0=0x10   -F auid>=1000 -F auid!=unset -k proc_inject
+-a always,exit -F arch=b32 -S ptrace -F a0=0x4206 -F auid>=1000 -F auid!=unset -k proc_inject
+-a always,exit -F arch=b32 -S ptrace -F a0=0x4    -F auid>=1000 -F auid!=unset -k proc_inject
+-a always,exit -F arch=b32 -S ptrace -F a0=0x5    -F auid>=1000 -F auid!=unset -k proc_inject
+-a always,exit -F arch=b32 -S process_vm_writev   -F auid>=1000 -F auid!=unset -k proc_inject
+
+# --- staging / fileless temp-dir execution -----------------------------
+# Direct binary execution from /dev/shm, /tmp, or /var/tmp is a classic
+# dropper / stager indicator and stays quiet during normal desktop use.
+-a always,exit -F arch=b64 -S execve,execveat -F dir=/dev/shm -k shm_exec
+-a always,exit -F arch=b32 -S execve,execveat -F dir=/dev/shm -k shm_exec
+-a always,exit -F arch=b64 -S execve,execveat -F dir=/tmp     -k tmp_exec
+-a always,exit -F arch=b32 -S execve,execveat -F dir=/tmp     -k tmp_exec
+-a always,exit -F arch=b64 -S execve,execveat -F dir=/var/tmp -k tmp_exec
+-a always,exit -F arch=b32 -S execve,execveat -F dir=/var/tmp -k tmp_exec
+
+# --- dotfiles security policy tamper watches ---------------------------
+# Any write or attribute change (including `chattr -i` / `chattr -a`) against
+# egress, USBGuard, PAM sudo, AppArmor viewer policy, Ed25519 seal, or logs.
+-w /etc/dotfiles -p wa -k policy_tamper
+-w /etc/dotfiles-hardened -p wa -k policy_tamper
+-w /etc/nftables.d -p wa -k policy_tamper
+-w /etc/usbguard -p wa -k policy_tamper
+-w /etc/pam.d/sudo -p wa -k policy_tamper
+-w /etc/pam.d/polkit-1 -p wa -k policy_tamper
+-w /etc/sysctl.d/90-dotfiles-hardening.conf -p wa -k policy_tamper
+-w /etc/apparmor.d/dotfiles-sandboxed-viewers -p wa -k policy_tamper
+-w /var/lib/dkms/mok.key -p rwa -k policy_tamper
+# Watch destructive / attribute-stripping operations against /var/log/dotfiles
+# without auditing every normal O_APPEND write by seclog-append / allowlist-ledgerctl.
+# Because fd-based ioctl (FS_IOC_SETFLAGS / FS_IOC_FSSETXATTR used by `chattr -a`)
+# does not take a pathname and bypasses `-F dir=`, audit those ioctl request codes
+# globally under `seclog_tamper` as well.
+-w /var/log/dotfiles -p a -k seclog_tamper
+-a always,exit -F arch=b64 -S unlink,unlinkat,rename,renameat,renameat2,truncate -F dir=/var/log/dotfiles -k seclog_tamper
+-a always,exit -F arch=b32 -S unlink,unlinkat,rename,renameat,renameat2,truncate -F dir=/var/log/dotfiles -k seclog_tamper
+-a always,exit -F arch=b64 -S ioctl -F a1=0x40086602 -k seclog_tamper
+-a always,exit -F arch=b64 -S ioctl -F a1=0x40046602 -k seclog_tamper
+-a always,exit -F arch=b32 -S ioctl -F a1=0x40046602 -k seclog_tamper
+-a always,exit -F arch=b64 -S ioctl -F a1=0x401c5820 -k seclog_tamper
+-a always,exit -F arch=b32 -S ioctl -F a1=0x401c5820 -k seclog_tamper
+
 # --- OPTIONAL: privilege escalation tracking ---------------------------
 # execve() of sudo / su.  This is high-signal for forensics BUT generates
 # a record for every single `sudo` invocation — on a desktop running

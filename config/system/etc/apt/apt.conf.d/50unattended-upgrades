@@ -9,11 +9,18 @@
 //     sudo apt-get install --reinstall -o Dpkg::Options::="--force-confmiss" \
 //          unattended-upgrades
 //
-// Why security-only?  A general "${distro_id}:${distro_codename}-updates"
-// origin would silently bump userspace packages (firefox, libc, kernel)
-// mid-day, which can disrupt a running desktop session in surprising
-// ways.  The dotfiles' opinion is: take only -security and let the user
-// pick when to run `apt-get upgrade` for everything else.
+// Why security-only + InstallOnShutdown?
+// Debian-Security regularly ships critical DSAs for `libc6`, `kwin-wayland`,
+// `libkwin6`, `qt6`, `libssl3t64`, `libfreetype6`, etc.  Replacing those
+// shared libraries LIVE underneath a running Plasma/Wayland compositor leaves
+// `kwin_wayland` executing unlinked `(deleted)` mappings (breaking KCrash/gdb
+// unwinding and risking compositor crashes when plugins/shaders reload).
+// Setting `InstallOnShutdown "true"` downloads security updates in the
+// background during the day and applies them cleanly during shutdown/reboot,
+// right before the new boot picks up the fresh libraries.
+// Note: third-party repos (Mullvad, Signal, Docker, etc.) are intentionally
+// NOT in Origins-Pattern; run `sudo apt update && sudo apt upgrade` to update
+// them along with non-security Debian point releases.
 
 Unattended-Upgrade::Origins-Pattern {
     // Debian security archive — covers debian-security suite on stable.
@@ -47,6 +54,11 @@ Unattended-Upgrade::MailReport "on-change";
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Remove-New-Unused-Dependencies "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "false";
+
+// Apply downloaded security upgrades on shutdown instead of live under
+// a running Wayland/Plasma desktop session.  Prevents `(deleted)` shared
+// library mappings in kwin_wayland, libc6, Qt6, and NVIDIA userspace.
+Unattended-Upgrade::InstallOnShutdown "true";
 
 // Reboot policy: NEVER auto-reboot.  Desktop users are present at the
 // machine and can choose when to reboot for kernel updates.  Server

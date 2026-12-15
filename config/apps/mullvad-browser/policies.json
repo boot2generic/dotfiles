@@ -10,9 +10,13 @@
     },
     "ExtensionSettings": {
       "uBlock0@raymondhill.net": {
-        "installation_mode": "force_installed",
-        "install_url": "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi",
-        "default_area": "navbar"
+        "installation_mode": "allowed"
+      },
+      "{73a6fe31-595d-460b-a920-fcc0f8843232}": {
+        "installation_mode": "allowed"
+      },
+      "{d19a89b9-76c1-4a61-bcd4-49e8de916403}": {
+        "installation_mode": "allowed"
       },
       "keepassxc-browser@keepassxc.org": {
         "installation_mode": "force_installed",

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Zathura (Sandboxed)
+Comment=View untrusted PDF documents inside an isolated sandbox
+Exec=sh -c 'if [ -x "$HOME/.local/bin/dotfiles-sandbox" ]; then f="$1"; set -- --no-net --profile=doc; if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ]; then set -- "$@" --allow-x11; fi; if [ -n "$f" ]; then exec "$HOME/.local/bin/dotfiles-sandbox" "$@" --ro-file "${f}:/tmp/doc.pdf" -- zathura /tmp/doc.pdf; else exec "$HOME/.local/bin/dotfiles-sandbox" "$@" -- zathura; fi; elif command -v bwrap >/dev/null 2>&1; then set -- "$1" --die-with-parent --new-session --unshare-pid --unshare-ipc --unshare-uts --unshare-net --cap-drop ALL --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin --ro-bind /etc /etc --dev /dev --dev-bind-try /dev/dri /dev/dri --proc /proc --tmpfs /tmp; f="$1"; shift; if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -e "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then set -- "$@" --tmpfs "$XDG_RUNTIME_DIR" --bind "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"; elif [ -d /tmp/.X11-unix ] && [ -n "${DISPLAY:-}" ]; then set -- "$@" --ro-bind /tmp/.X11-unix /tmp/.X11-unix; fi; exec bwrap "$@" --ro-bind "$f" /tmp/doc.pdf -- zathura /tmp/doc.pdf; else command -v notify-send >/dev/null 2>&1 && notify-send -u critical "Zathura Sandbox" "Refused to open PDF: bubblewrap (bwrap) not installed"; echo "REFUSED: bubblewrap (bwrap) not installed" >&2; exit 127; fi' _ %f
+Icon=org.pwmt.zathura
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+NoDisplay=false

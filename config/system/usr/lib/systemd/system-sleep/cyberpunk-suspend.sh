@@ -53,11 +53,13 @@ _snapshot_outputs() {
     # root but DBUS is reachable via the user's runtime dir).  When
     # called from root with no bus, kscreen-doctor exits non-zero and
     # prints nothing — which we treat as an empty snapshot, intentionally.
-    local active_uid runtime
+    local active_uid active_user runtime
     active_uid="$(_active_graphical_uid)"
     if [[ -n "$active_uid" ]]; then
+      active_user="$(getent passwd "$active_uid" 2>/dev/null | cut -d: -f1)"
+      [[ -n "$active_user" ]] || return 0
       runtime="/run/user/${active_uid}"
-      runuser -u "#${active_uid}" -- env \
+      runuser -u "$active_user" -- env \
         XDG_RUNTIME_DIR="$runtime" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime}/bus" \
         kscreen-doctor -j 2>/dev/null \
@@ -85,11 +87,19 @@ print("\n".join(n for n in names if n))
 # kscreen-doctor (DBUS reachability) and to restart the user-scoped
 # kscreen unit on resume.  Returns empty if no graphical session.
 _active_graphical_uid() {
-  # `loginctl list-sessions --no-legend` columns: SESSION UID USER SEAT
-  # TTY ...  We want a graphical seat (seat0) with an active state and a
-  # non-system UID.  The first hit wins — multi-seat T14s don't exist.
-  loginctl list-sessions --no-legend 2>/dev/null \
-    | awk '$4 ~ /^seat/ && $2 >= 1000 {print $2; exit}'
+  # Pick an Active=yes graphical (wayland/x11) session with uid >= 1000 so
+  # stale/closing or TTY-only sessions are never chosen.
+  local sid uid user seat _rest s_active s_type
+  while read -r sid uid user seat _rest; do
+    [[ -n "$sid" && "$uid" =~ ^[0-9]+$ && "$uid" -ge 1000 ]] || continue
+    [[ "$seat" == seat* ]] || continue
+    s_active="$(loginctl show-session "$sid" -p Active --value 2>/dev/null || true)"
+    s_type="$(loginctl show-session "$sid" -p Type --value 2>/dev/null || true)"
+    if [[ "$s_active" == "yes" && ( "$s_type" == "wayland" || "$s_type" == "x11" ) ]]; then
+      printf '%s\n' "$uid"
+      return 0
+    fi
+  done < <(loginctl list-sessions --no-legend 2>/dev/null)
 }
 
 case "$phase" in
@@ -134,17 +144,18 @@ except Exception:
     if [[ -n "${lost// }" ]]; then
       _warn "outputs disappeared across ${action}: ${lost}— restarting plasma-kscreen.service"
       uid="$(_active_graphical_uid)"
-      if [[ -n "$uid" ]]; then
+      active_user="$([[ -n "$uid" ]] && getent passwd "$uid" 2>/dev/null | cut -d: -f1 || true)"
+      if [[ -n "$uid" && -n "$active_user" ]]; then
         # systemctl --user needs DBUS_SESSION_BUS_ADDRESS and
         # XDG_RUNTIME_DIR for the target user.  Best-effort — if the
         # user isn't logged in (e.g. SDDM greeter on resume), there's no
         # user manager to talk to and that's fine.
-        runuser -u "#${uid}" -- env \
+        runuser -u "$active_user" -- env \
           XDG_RUNTIME_DIR="/run/user/${uid}" \
           DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
           systemctl --user restart plasma-kscreen.service 2>/dev/null \
-          && _log "plasma-kscreen.service restarted for uid=${uid}" \
-          || _warn "plasma-kscreen.service restart failed (uid=${uid}) — manual:  systemctl --user restart plasma-kscreen.service"
+          && _log "plasma-kscreen.service restarted for user=${active_user} (uid=${uid})" \
+          || _warn "plasma-kscreen.service restart failed (user=${active_user}, uid=${uid}) — manual:  systemctl --user restart plasma-kscreen.service"
       else
         _warn "no active graphical session — skipping kscreen restart"
       fi

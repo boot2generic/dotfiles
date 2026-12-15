@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch Plasma desktop wallpaper config to keep lockscreen wallpaper/slideshow in sync
+
+[Path]
+PathChanged=%h/.config/plasma-org.kde.plasma.desktop-appletsrc
+Unit=dotfiles-wallpaper-sync.service
+
+[Install]
+WantedBy=plasma-workspace.target

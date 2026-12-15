@@ -71,7 +71,7 @@ BASELINE_DIR="${HOME}/.config/conky"
 #      same format the baseline file uses.
 #   3. (Optional) Implement diff_<name>() if the format needs special
 #      handling — otherwise the generic line-set diff is used.
-BASELINES=(ports modules critical-files suid pins)
+BASELINES=(ports modules critical-files suid usb user-persist boot pins)
 
 # ── Argument parsing (mirrors build-bundle.sh's pattern) ───────────
 OUTPUT_JSON=0
@@ -98,13 +98,13 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Validate --refresh-baseline target up front so a typo doesn't silently
-# regenerate the wrong baseline.
-if [[ -n "$REFRESH" ]]; then
+# regenerate the wrong baseline.  "all" refreshes every file-backed baseline.
+if [[ -n "$REFRESH" && "$REFRESH" != "all" ]]; then
     found=0
     for b in "${BASELINES[@]}"; do
         [[ "$b" == "$REFRESH" ]] && found=1
     done
-    (( found )) || die "Unknown baseline: $REFRESH (one of: ${BASELINES[*]})"
+    (( found )) || die "Unknown baseline: $REFRESH (one of: ${BASELINES[*]} all)"
 fi
 
 # ── Generators: print current state in the same format as the baseline ─
@@ -173,7 +173,11 @@ gen_critical-files() {
             echo "$sum"
         fi
     done
-    if sudo -n true 2>/dev/null; then
+    # Root-only auth files via our zero-arg critfile-hashes helper (or
+    # fallback to sha256sum /etc/shadow when running unhardened).
+    if [[ -x /usr/local/lib/dotfiles/critfile-hashes ]] && sudo -n /usr/local/lib/dotfiles/critfile-hashes >/dev/null 2>&1; then
+        sudo -n /usr/local/lib/dotfiles/critfile-hashes 2>/dev/null
+    elif sudo -n true 2>/dev/null; then
         if sum="$(sudo -n sha256sum -- /etc/shadow 2>/dev/null)"; then
             echo "$sum"
         fi
@@ -268,11 +272,168 @@ gen_suid() {
 # The on-disk baselines for critical-files and suid are sorted by path
 # (the second field of sha256sum's output).  Re-pipe through sort so
 # the generators' raw output matches the baseline format.
+gen_usb() {
+    # Mirror check_usb_guard() in health.py: <vid>:<pid>|<classes_csv>|<product>
+    python3 - <<'PY'
+import os, re
+from pathlib import Path
+usb_root = Path(os.environ.get("DOTFILES_USB_SYSFS", "/sys/bus/usb/devices"))
+if not usb_root.is_dir():
+    raise SystemExit(0)
+lines = []
+for d in sorted(usb_root.iterdir()):
+    name = d.name
+    if name.startswith("usb") or ":" in name:
+        continue
+    vf, pf = d / "idVendor", d / "idProduct"
+    if not (vf.is_file() and pf.is_file()):
+        continue
+    try:
+        vid = vf.read_text().strip().lower()
+        pid = pf.read_text().strip().lower()
+    except OSError:
+        continue
+    if not (vid and pid):
+        continue
+    classes = set()
+    for iface in sorted(usb_root.glob(f"{name}:*")):
+        cf = iface / "bInterfaceClass"
+        if cf.is_file():
+            try:
+                v = cf.read_text().strip().lower()
+                if v:
+                    classes.add(v)
+            except OSError:
+                pass
+    if not classes and (d / "bDeviceClass").is_file():
+        try:
+            v = (d / "bDeviceClass").read_text().strip().lower()
+            if v and v != "00":
+                classes.add(v)
+        except OSError:
+            pass
+    prod = ""
+    for f in (d / "product", d / "manufacturer"):
+        if f.is_file():
+            try:
+                prod = f.read_text(errors="ignore").strip()
+                if prod:
+                    break
+            except OSError:
+                pass
+    prod = re.sub(r"[\r\n|]+", " ", prod).strip()[:32] or "USB Device"
+    lines.append(f"{vid}:{pid}|{','.join(sorted(classes)) or '00'}|{prod}")
+for ln in sorted(lines):
+    print(ln)
+PY
+}
+
+gen_user-persist() {
+    # Mirror check_user_persist() in health.py: "<sha256>  <path>"
+    python3 - <<'PY'
+import hashlib, os, subprocess
+from pathlib import Path
+home = Path.home()
+files = []
+for p in (home / ".zshrc", home / ".zshenv", home / ".zprofile",
+          home / ".bashrc", home / ".profile",
+          home / ".ssh" / "config", home / ".ssh" / "rc"):
+    if p.is_file() or p.is_symlink():
+        files.append(p)
+for d, pat in (
+    (home / ".config" / "autostart", "*.desktop"),
+    (home / ".config" / "environment.d", "*.conf"),
+    (home / ".config" / "plasma-workspace" / "env", "*.sh"),
+    (home / ".config" / "plasma-workspace" / "shutdown", "*.sh"),
+):
+    if d.is_dir():
+        for p in sorted(d.glob(pat)):
+            if p.name != "00-fix-home-paths.desktop":
+                files.append(p)
+su = home / ".config" / "systemd" / "user"
+if su.is_dir():
+    for ext in ("*.service", "*.timer", "*.socket", "*.path"):
+        files.extend(sorted(su.rglob(ext)))
+out = {}
+for p in sorted({str(x): x for x in files}.values()):
+    ps = str(p)
+    if p.is_symlink():
+        try:
+            tgt = os.readlink(p)
+            tgt_sha = "missing"
+            try:
+                h_t = hashlib.sha256()
+                with open(ps, "rb") as fh_t:
+                    for chunk in iter(lambda: fh_t.read(65536), b""):
+                        h_t.update(chunk)
+                tgt_sha = h_t.hexdigest()
+            except OSError:
+                pass
+            out[ps] = hashlib.sha256(
+                f"symlink:{tgt}:{tgt_sha}".encode("utf-8", "surrogateescape")
+            ).hexdigest()
+            continue
+        except OSError:
+            pass
+    try:
+        h = hashlib.sha256()
+        with open(ps, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        out[ps] = h.hexdigest()
+    except OSError:
+        pass
+try:
+    r = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2)
+    if r.returncode == 0 and r.stdout.strip():
+        out[f"crontab:{os.environ.get('USER', str(os.getuid()))}"] = hashlib.sha256(r.stdout.encode()).hexdigest()
+except Exception:
+    pass
+for p, sha in sorted(out.items()):
+    print(f"{sha}  {p}")
+PY
+}
+
+gen_boot() {
+    # Mirror check_boot_integrity() in health.py: "<sha256>  <path>"
+    python3 - <<'PY'
+import hashlib, json, os, subprocess
+from pathlib import Path
+hashes = {}
+helper = Path("/usr/local/lib/dotfiles/disk-boot-probe")
+if helper.is_file() and os.access(helper, os.X_OK):
+    try:
+        r = subprocess.run(["sudo", "-n", str(helper)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=8)
+        if r.returncode == 0 and r.stdout:
+            hashes = json.loads(r.stdout).get("boot_hashes") or {}
+    except Exception:
+        pass
+if not hashes:
+    boot = Path("/boot")
+    if boot.is_dir():
+        cands = list(sorted(boot.glob("vmlinuz-*"))) + list(sorted(boot.glob("initrd.img-*")))
+        gc = boot / "grub" / "grub.cfg"
+        if gc.is_file():
+            cands.append(gc)
+        for p in cands[:64]:
+            try:
+                h = hashlib.sha256()
+                with open(p, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        h.update(chunk)
+                hashes[str(p)] = h.hexdigest()
+            except OSError:
+                pass
+for p, sha in sorted(hashes.items()):
+    print(f"{sha}  {p}")
+PY
+}
+
 gen_current() {
     local name="$1"
     case "$name" in
-        critical-files|suid)
-            "gen_${name}" | LC_ALL=C sort -k2
+        critical-files|suid|user-persist|boot)
+            "gen_${name}" | LC_ALL=C sort -k2 -u
             ;;
         *)
             "gen_${name}"
@@ -412,9 +573,9 @@ diff_modules() {
 run_diff() {
     local name="$1" baseline="$2" current="$3"
     case "$name" in
-        critical-files|suid) diff_hashed_files "$name" "$baseline" "$current" ;;
-        modules)             diff_modules      "$name" "$baseline" "$current" ;;
-        *)                   diff_generic_set  "$name" "$baseline" "$current" ;;
+        critical-files|suid|user-persist|boot) diff_hashed_files "$name" "$baseline" "$current" ;;
+        modules)                               diff_modules      "$name" "$baseline" "$current" ;;
+        *)                                     diff_generic_set  "$name" "$baseline" "$current" ;;
     esac
 }
 
@@ -507,6 +668,11 @@ audit_one() {
         # behaviour of check_*_drift() in health.py.  Mode 0600 so the
         # baseline isn't world-readable.
         if printf '%s\n' "$current" | install -m 0600 /dev/stdin "$base_file" 2>/dev/null; then
+            # Seed Golden Install Anchor once on very first baseline creation.
+            local anchor_file="${BASELINE_DIR}/anchor-${name}.txt"
+            if [[ ! -f "$anchor_file" ]]; then
+                printf '%s\n' "$current" | install -m 0600 /dev/stdin "$anchor_file" 2>/dev/null || true
+            fi
             DIFF_STATUS="dim"
             DIFF_SUMMARY="baseline set ($(echo "$current" | grep -c '.' || true))"
         else
@@ -531,22 +697,35 @@ audit_one() {
 # the named baseline and exits 0 cleanly so cron-like callers can drive
 # it from a wrapper script.
 if [[ -n "$REFRESH" ]]; then
-    # `pins` has no on-disk baseline — refreshing it is meaningless.
-    # The correct knob is scripts/refresh-pins.sh (Agent C).  Bail with
-    # a hint rather than write an empty/garbage baseline file.
     if [[ "$REFRESH" == "pins" ]]; then
         die "'pins' has no on-disk baseline; bump pin freshness via scripts/refresh-pins.sh"
     fi
+    install -d -m 0700 "$BASELINE_DIR"
+    if [[ "$REFRESH" == "all" ]]; then
+        for _b in "${BASELINES[@]}"; do
+            [[ "$_b" == "pins" ]] && continue
+            base_file="${BASELINE_DIR}/baseline-${_b}.txt"
+            anchor_file="${BASELINE_DIR}/anchor-${_b}.txt"
+            current="$(gen_current "$_b" 2>/dev/null || true)"
+            if [[ -z "$current" ]]; then
+                warn "skipped '$_b' (no data generated)"
+                continue
+            fi
+            printf '%s\n' "$current" | install -m 0600 /dev/stdin "$base_file"
+            printf '%s\n' "$current" | install -m 0600 /dev/stdin "$anchor_file"
+            ok "baseline + anchor refreshed: $base_file ($(echo "$current" | grep -c '.' || true) lines)"
+        done
+        exit 0
+    fi
     base_file="${BASELINE_DIR}/baseline-${REFRESH}.txt"
+    anchor_file="${BASELINE_DIR}/anchor-${REFRESH}.txt"
     current="$(gen_current "$REFRESH" 2>/dev/null || true)"
     if [[ -z "$current" ]]; then
         die "Couldn't regenerate current state for '$REFRESH'."
     fi
-    # Same 0700/0600 hardening as audit_one (don't leak the system
-    # fingerprint to other local users).
-    install -d -m 0700 "$BASELINE_DIR"
     printf '%s\n' "$current" | install -m 0600 /dev/stdin "$base_file"
-    ok "baseline refreshed: $base_file ($(echo "$current" | grep -c '.' || true) lines)"
+    printf '%s\n' "$current" | install -m 0600 /dev/stdin "$anchor_file"
+    ok "baseline + anchor refreshed: $base_file ($(echo "$current" | grep -c '.' || true) lines)"
     exit 0
 fi
 

@@ -1070,6 +1070,21 @@ and a cron-mail bad row are talking about the same diff.
 
 ---
 
+## Desktop power policy (systemd sleep/logind drop-ins)
+
+On non-laptop desktops (DMI chassis not in `8|9|10|11|14|31|32` and no `/proc/acpi/button/lid/*`), `./local_setup.sh deploy` installs two systemd drop-ins via `deploy_desktop_power_policy()`:
+
+- **`/etc/systemd/sleep.conf.d/90-dotfiles-desktop-nosleep.conf`** — sets `AllowSuspend=no`, `AllowHibernation=no`, `AllowSuspendThenHibernate=no`, and `AllowHybridSleep=no`. Prevents accidental sleep whether unlocked, locked, or sitting at the SDDM/LightDM login greeter (where user PowerDevil settings are not active).
+- **`/etc/systemd/logind.conf.d/90-dotfiles-desktop-power.conf`** — sets `IdleAction=ignore` and ignores hardware sleep/hibernate keys (`HandleSuspendKey=ignore`, `HandleHibernateKey=ignore`, plus long-press variants). `systemd-logind` is reloaded safely via `SIGHUP` (never restarted mid-session).
+
+Both drop-ins are skipped during `/etc/skel` Generic-OS ISO chroot builds (so laptops installing the ISO keep full suspend) and automatically removed on laptops or whenever `~/.config/dotfiles-local/allow-desktop-sleep` exists.
+
+User-session display blanking and auto-lock are handled independently:
+- **Plasma 6:** `~/.config/plasma/configure-power.sh` (auto-lock after 15 min, displays off 10 s after lock, `AutoSuspendAction=0`; opt out via `~/.config/dotfiles-local/keep-power-settings`).
+- **i3 / X11:** `~/.config/i3/scripts/power-policy.sh` + `~/.config/lockscreen/lock.sh` (15 min `xss-lock` idle auto-lock on desktops, 10 s DPMS power-off while locked).
+
+---
+
 ## Further reading
 
 - `man pactl`, `man pavucontrol`, `man brightnessctl`

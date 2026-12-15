@@ -21,7 +21,7 @@ Column {
     // (the X11 test stack's 468 px content = 70 slots) shrink it so
     // the row never runs past the frame.
     SlotMeter { id: _meter; frameWidth: root.width }
-    property int _valueChars: Math.max(0, Math.min(68, _meter.slots - 7))
+    property int _valueChars: Math.max(0, _meter.slots - 7)
 
     SectionHeader { title: "  SYSTEM" }
 
@@ -54,6 +54,7 @@ Column {
         spacing: 0
         Cell { text: "Uptime "; chars: 7; color: PlasmaCore.Theme.disabledTextColor }
         Text {
+            textFormat: Text.PlainText
             text: sys ? sys.uptime : ""
             color: PlasmaCore.Theme.textColor
             font.family: DataConstants.font
@@ -65,6 +66,7 @@ Column {
         spacing: 0
         Cell { text: "Load   "; chars: 7; color: PlasmaCore.Theme.disabledTextColor }
         Text {
+            textFormat: Text.PlainText
             // length===3 guard: load can be [] (getloadavg OSError —
             // containers/odd kernels) and [] is JS-truthy, so the bare
             // sys.load check would call [0].toFixed on undefined and
@@ -73,6 +75,14 @@ Column {
                  ? sys.load[0].toFixed(2) + " " + sys.load[1].toFixed(2) + " " + sys.load[2].toFixed(2)
                  : ""
             color: PlasmaCore.Theme.textColor
+            font.family: DataConstants.font
+            font.pointSize: DataConstants.bodyPointSize
+        }
+        Text {
+            textFormat: Text.PlainText
+            visible: sys !== undefined && sys !== null && sys.load_spark !== undefined && sys.load_spark !== ""
+            text: visible ? "  " + sys.load_spark : ""
+            color: PlasmaCore.Theme.disabledTextColor
             font.family: DataConstants.font
             font.pointSize: DataConstants.bodyPointSize
         }
@@ -86,12 +96,29 @@ Column {
             text: "CPU°C  "; chars: 7; color: PlasmaCore.Theme.disabledTextColor
         }
         Text {
+            textFormat: Text.PlainText
             text: sys !== undefined && sys !== null && sys.cpu_temp_c !== null && sys.cpu_temp_c !== undefined
                  ? (sys.cpu_temp_c >= 0 ? "+" : "") + sys.cpu_temp_c.toFixed(1) + "°C"
                  : ""
             color: PlasmaCore.Theme.textColor
             font.family: DataConstants.font
             font.pointSize: DataConstants.bodyPointSize
+        }
+    }
+
+    Row {
+        spacing: 0
+        visible: sys !== undefined && sys !== null
+                 && sys.displays !== null && sys.displays !== undefined
+                 && sys.displays.count > 0
+
+        Cell { text: "Disp   "; chars: 7; color: PlasmaCore.Theme.disabledTextColor }
+        Cell {
+            text: sys && sys.displays ? sys.displays.text : ""
+            chars: _valueChars
+            color: sys && sys.displays && sys.displays.sev === "warn"
+                   ? PlasmaCore.Theme.neutralTextColor
+                   : PlasmaCore.Theme.textColor
         }
     }
 }

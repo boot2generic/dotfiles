@@ -1,0 +1,19 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "KPlugin": {
+        "ClassName": "Plasma::Applet",
+        "Id": "org.dotfiles.cybernotes",
+        "Name": "Cyber Notes",
+        "Description": "CyberpunkCyan plain-Markdown sticky notes synced live with ~/.local/share/dotfiles/notes/",
+        "Icon": "knotes-symbolic",
+        "Category": "Utilities",
+        "Version": "1.0",
+        "License": [ "GPL-3.0+" ],
+        "Author": "generic",
+        "Dependencies": {
+            "Plasma": "6.3",
+            "Qt": "6.5"
+        }
+    }
+}

@@ -28,22 +28,30 @@ path).
 
 ## What's here
 
-- **One-shot install** (`./local_setup.sh setup`) with **i3** (default) or
-  **Plasma 6 / Wayland** (`--plasma`); idempotent, --bypass for unattended.
-- **Application install subsystem** — 27 third-party apps installed from a
+- **One-shot install** (`./local_setup.sh setup`) across 6 named profiles:
+  **`nvidia`**, **`intel-amd`** (KDE Plasma 6 / Wayland), **`vm`/`i3`** (X11 i3),
+  **`dev-server`**, **`headless`** (zero-GUI servers), and **`minimal`** (shell-only);
+  idempotent, `--bypass` for unattended runs.
+- **Application install subsystem** — 28 third-party apps installed from a
   single `config/apps/apps.toml` manifest. Four install methods
   (`apt`, `apt-pinned-repo`, `github-release`, `direct-deb`), GPG +
   SHA-256 pinned, full freeze/unfreeze/refresh/verify/remove lifecycle. See
   [`readme/apps.md`](readme/apps.md).
-- **Opt-in hardening** (`./local_setup.sh harden`) — narrow sudo, ufw,
-  unattended security updates, auditd, DNS-over-TLS via systemd-resolved.
-  [`readme/security.md`](readme/security.md) has the threat model.
-- **Security monitoring** (conky panel on i3, securitypanel widget on
-  plasma) — always-on overlay tracks critical-file + SUID drift, sudo
-  invocations, daemon→shell parent anomalies, DoT live state,
-  periodic-reconnect beacons, suspicious listeners, supply-chain pin
-  freshness.
-- **CLI counterparts** — `scripts/{audit,dotfiles-doctor,apps-cli,verify-pins,refresh-pins,refresh-keys}.sh`
+- **Defense-in-depth hardening** (`./local_setup.sh harden` / stage 6 `security` baseline) —
+  narrow PTY-isolated `sudo`, UFW inbound deny, standalone `nftables` RFC1918 outbound
+  lateral-pivot guard (`lan-allow`), Bubblewrap `sbx` credential/persistence sandbox +
+  AppArmor 4.x viewer confinement, USBGuard kernel USB authorization (`usb-allow`),
+  hardware PAM U2F YubiKey `sudo` (`yubikey-enroll`), Secure Boot DKMS MOK signing +
+  `lockdown=integrity` (`enroll-mok`), expanded `auditd` rules, DoT, Tier-2 append-only
+  seclog, and an interactive PAM + offline-passphrase Ed25519 Policy Seal gate (`policy-key`).
+  [`readme/security.md`](readme/security.md) has the full threat model.
+- **37-check real-time security monitoring** — Plasma native `org.dotfiles.securitypanel`
+  widget, i3 Conky HUD + Polybar `security` pill + `Mod+Shift+s` `sectop` scratchpad,
+  and the `btop`-style **`sectop`** interactive terminal console over SSH / `tmux` on
+  headless servers. Tracks live inbound/outbound connections, Ed25519 Policy Seal,
+  critical-file/SUID/pkg/boot drift, reverse shells/pivots, USBGuard blocks, and `auditd` alerts.
+- **CLI counterparts** — `sectop`, `sbx` / `sbx-offline`, plus
+  `scripts/{audit,dotfiles-doctor,policy-auth,egress-lan-ctl,usbguard-ctl,yubikey-pam,secureboot-mok,apps-cli,verify-pins,refresh-pins,refresh-keys}.sh`
   for SSH + cron use.
 - **Four install paths** — local-desktop, remote-VM, remote-server,
   shell-only (incl. air-gapped via a build-bundle).
@@ -58,28 +66,39 @@ Four install paths.  The decision tree below picks the right one in 30 seconds; 
 
 ```
 Are you provisioning THIS machine (sitting at the console / SSH'd in)?
-├── Yes — full desktop with X11 + i3 + polybar + picom (the original)
-│         → Path A:  ./local_setup.sh setup
-├── Yes — full desktop with KDE Plasma 6 + Wayland + SDDM + PipeWire
+├── Yes — full desktop with KDE Plasma 6 + Wayland + SDDM + PipeWire + all apps
 │         (recommended for NVIDIA + multi-monitor + high-refresh-rate)
-│         → Path A:  ./local_setup.sh setup --plasma
-│           (see readme/plasma.md for details)
-├── Yes — and you only want the SHELL stack (zsh, tmux, nvim, starship)
+│         → Path A:  ./local_setup.sh setup --profile=nvidia       (or --profile=intel-amd)
+├── Yes — full desktop with X11 + i3 + Polybar security pill + Conky + sectop scratchpad
+│         → Path A:  ./local_setup.sh setup --profile=vm           (or --desktop=i3)
+├── Yes — headless developer server (zero GUI + dev toolchain + Nix + sectop TUI + full security)
+│         → Path A:  ./local_setup.sh setup --profile=dev-server
+├── Yes — lean headless server (zero GUI/Nix + CLI security apps + sectop TUI + full security)
+│         → Path A:  ./local_setup.sh setup --profile=headless
+├── Yes — and you only want the SHELL stack + sectop TUI (zsh, tmux, nvim, starship)
 │         → Path D:  ./scripts/install-shell.sh
 │           (also handles --offline using a pre-built bundle)
 └── No, you're on a controller box reaching a remote machine via SSH
     ├── Remote is a desktop VM (you want the full GUI on it)
     │     → Path B:  python3 vm_automation.py setup
-    └── Remote is a server (shell-only, no GUI)
+    └── Remote is a server (shell + sectop TUI, no GUI)
           → Path C:  ./scripts/provision-server.sh user@host
 ```
 
-Path A's setup pipeline is five stages: **install → deploy → apps →
-terminal → validate**. The **apps** stage (stage 3 of 5) runs the
+Path A's setup pipeline is six stages: **install → deploy → apps →
+terminal → validate → security**. The **apps** stage (stage 3 of 6) runs the
 manifest-driven application installer — see
 [`readme/apps.md`](readme/apps.md). Skip with `--no-apps`; restrict to
 specific tiers with `--apps=tier1,tier4`; walk the pipeline without
-installing with `--apps-dry-run`.
+installing with `--apps-dry-run`. During interactive `setup`, you are also
+prompted whether to install optional **AI coding tools** (**Antigravity CLI
+`agy`**, **Claude Code `claude`**, and **Herdr `herdr`** — always fetching
+the latest checksum-verified upstream release into `~/.local/bin`; defaults
+to **No** so main desktops stay clean while dev VMs can pick all or any
+subset). Automate with `--ai-tools=all` / `--ai-tools=antigravity,herdr` /
+`--no-ai-tools`, or run `./local_setup.sh ai-tools` standalone anytime.
+Stage 6 (`security`) sweeps and arms the defense-in-depth baseline
+automatically.
 
 ### Feature-parity matrix
 
@@ -116,7 +135,11 @@ What each path supports, at a glance.  Rows are capabilities; cells are `✓` (s
 | **tmux + tpm + plugins** | ✓ | ✓ | ✓ | ✓ |
 | **neovim + lazy.nvim sync** | ✓ | ✓ | ✓ (`--no-nvim` opts out) | ✓ (`--no-nvim` opts out) |
 | **Validate phase (~50 checks)** | ✓ | ✓ | – | – |
-| **Harden / unharden** (sudoers + ufw + DoT + auto-updates + auditd) | ✓ | ✓ | – | – |
+| **Harden / unharden** (narrow sudo + ufw + egress nft + AppArmor + USBGuard + lockdown + auditd + DoT) | ✓ | basic | – | – |
+| **Step-up policy auth + Ed25519 Policy Seal** (`policy-auth.sh`, `chattr +i`, `policy-key`) | ✓ | ✗ | – | – |
+| **Hardware PAM U2F YubiKey `sudo`** (`yubikey-enroll` / `yubikey-enable`) | ✓ | ✗ | – | – |
+| **Bubblewrap `sbx` sandbox + `sectop` TUI console** | ✓ | ✗ | ✓ | ✓ |
+| **Headless / dev-server profiles** (`--profile=headless`, `--profile=dev-server`) | ✓ | ✗ | ✓ | ✓ |
 | **Laptop suspend + dock hooks** (chassis-gated; T14) | ✓ | ✗ | – | – |
 | **NVIDIA Wayland session env + explicit-sync** (NVIDIA-only) | ✓ (`--plasma`) | ✗ | – | – |
 | **Per-monitor refresh / VRR / HDR baseline** (`kscreen-baseline.py`) | ✓ (`--plasma`) | ✗ | – | – |
@@ -224,6 +247,19 @@ On physical machines with a GPU, non-free is enabled via an additive
 deb822 drop-in (`/etc/apt/sources.list.d/dotfiles-non-free.sources`) —
 the base apt sources are never edited in place. See
 [`readme/system.md`](readme/system.md) for what gets installed where.
+
+Interactive `setup` first asks which **profile** you're installing
+(NVIDIA desktop / AMD-Intel desktop / VM or no-GPU X11 / shell-only), or
+pick one up front with `--profile=` (see `readme/plasma.md` → Profiles):
+
+```bash
+./local_setup.sh setup --profile=nvidia    # = --desktop=plasma --nvidia (Plasma + widget)
+./local_setup.sh setup --profile=vm        # = --desktop=i3 --no-gpu (X11 + conky)
+```
+
+Rule of thumb: conky only launches on boot on the X11 / no-GPU / i3
+profile; plasma profiles deploy the securitypanel widget and retire
+conky's desktop integration.
 
 Optional NVIDIA add-ons (physical only):
 

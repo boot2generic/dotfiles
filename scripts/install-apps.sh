@@ -105,10 +105,12 @@ print_help() {
 resolve_profile() {
   local profiles=("common")
 
-  # Laptop check — file-not-found is fine, the regex just won't match.
+  # Laptop check — DMI codes 8/9/10/11/14/31/32 or ACPI lid switch
+  # (mirrors is_laptop_chassis in local_setup.sh).
   local chassis
   chassis="$(cat /sys/class/dmi/id/chassis_type 2>/dev/null || echo)"
-  if [[ "$chassis" =~ ^(8|9|10|14)$ ]]; then
+  if [[ "$chassis" =~ ^(8|9|10|11|14|31|32)$ ]] \
+     || compgen -G "/proc/acpi/button/lid/*" >/dev/null 2>&1; then
     profiles+=("t14")
   fi
 
@@ -222,6 +224,7 @@ from pathlib import Path
 
 repo_dir = Path(sys.argv[1])
 paths = [Path(line) for line in os.environ.get("APPS_FILES", "").splitlines() if line.strip()]
+entries_by_order = []
 for p in paths:
     try:
         with open(p, "rb") as fh:
@@ -242,10 +245,43 @@ for p in paths:
     for idx, entry in enumerate(apps):
         if not isinstance(entry, dict):
             continue
-        # TSV: <path>\t<idx>\t<json>
-        sys.stdout.write(
-            f"{p}\t{idx}\t{json.dumps(entry, separators=(',', ':'))}\n"
-        )
+        entries_by_order.append((p, idx, entry))
+
+# Optional per-machine override file: ~/.config/dotfiles-local/apps.toml
+# SECURITY: Only non-code selection overrides (`enabled`, `machines`, `tier`)
+# are permitted from user-writable dotfiles-local. Never allow unvalidated
+# overrides of `install`, `pin`, `hooks`, `configs`, or `browser_extensions`.
+ALLOWED_LOCAL_KEYS = {"name", "enabled", "machines", "tier"}
+local_override = Path.home() / ".config" / "dotfiles-local" / "apps.toml"
+if local_override.is_file() and not local_override.is_symlink():
+    try:
+        st_ov = local_override.stat()
+        if (st_ov.st_mode & 0o022) != 0:
+            print(f"# WARN refusing group/world-writable local override {local_override}", file=sys.stderr)
+        else:
+            with open(local_override, "rb") as fh:
+                ov_data = tomllib.load(fh)
+            ov_apps = ov_data.get("apps")
+            if isinstance(ov_apps, list):
+                ov_map = {e["name"]: e for e in ov_apps if isinstance(e, dict) and isinstance(e.get("name"), str)}
+                for i, (p, idx, entry) in enumerate(entries_by_order):
+                    nm = entry.get("name")
+                    if nm in ov_map:
+                        merged = dict(entry)
+                        for k, v in ov_map[nm].items():
+                            if k not in ALLOWED_LOCAL_KEYS:
+                                print(f"# WARN ignoring disallowed local override key '{k}' for {nm}", file=sys.stderr)
+                                continue
+                            merged[k] = v
+                        entries_by_order[i] = (p, idx, merged)
+    except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+        print(f"# WARN unparseable local override {local_override}: {exc}", file=sys.stderr)
+
+for p, idx, entry in entries_by_order:
+    # TSV: <path>\t<idx>\t<json>
+    sys.stdout.write(
+        f"{p}\t{idx}\t{json.dumps(entry, separators=(',', ':'))}\n"
+    )
 PY
 }
 
@@ -424,7 +460,7 @@ run_verify_pins() {
   local script="${SCRIPT_DIR}/verify-pins.sh"
   [[ -x "$script" ]] || return 0
   local rc=0
-  "$script" --app "$name" || rc=$?
+  "$script" --pre-install --app "$name" || rc=$?
   case "$rc" in
     0)  return 0 ;;
     2)  err "verify-pins.sh reported signature mismatch for $name — refusing install"
@@ -545,6 +581,21 @@ if isinstance(cfg, dict):
     dst="${dst//\$\{HOME\}/$HOME}"
     dst="${dst//\$HOME/$HOME}"
 
+    # Defense-in-depth denylist: never allow app config deploys to touch
+    # authentication, privilege, loader, or security-policy files.
+    local _canon_dst
+    _canon_dst="$(realpath -m -- "$dst" 2>/dev/null || printf '%s' "$dst")"
+    case "$_canon_dst" in
+      /etc/sudoers|/etc/sudoers/*|/etc/sudoers.d|/etc/sudoers.d/*|\
+      /etc/pam.d|/etc/pam.d/*|/etc/shadow|/etc/gshadow|/etc/passwd|/etc/group|\
+      /etc/ld.so*|/etc/dotfiles|/etc/dotfiles/*|/etc/audit|/etc/audit/*|\
+      /etc/apparmor.d|/etc/apparmor.d/*|/etc/sysctl.d|/etc/sysctl.d/*|\
+      /etc/usbguard|/etc/usbguard/*|/etc/nftables.d|/etc/nftables.d/*)
+        err "${name}: REFUSED forbidden system config target: $_canon_dst"
+        return 1
+        ;;
+    esac
+
     if (( DRY_RUN )); then
       if [[ "$dst" == "$HOME"/* ]]; then
         log "config: would install -m ${mode} ${src} → ${dst}"
@@ -556,6 +607,44 @@ if isinstance(cfg, dict):
 
     # ── deploy: user-home paths need no sudo; system paths do ──
     if [[ "$dst" == "$HOME"/* ]]; then
+      # Ensure ~/.gnupg is strictly 0700 before install -D creates parents at 0755.
+      if [[ "$dst" == "${HOME}/.gnupg/"* ]]; then
+        install -d -m 0700 "${HOME}/.gnupg"
+      fi
+      # Atomic JSON key-merge for existing JSON config files (protects
+      # runtime secrets such as Signal Desktop's SQLCipher `key` /
+      # `encryptedKey` inside ~/.config/Signal/config.json!).
+      if [[ "$dst" == *.json && -f "$dst" ]]; then
+        if python3 -c '
+import json, os, sys
+src, dst, mode = sys.argv[1], sys.argv[2], int(sys.argv[3], 8)
+with open(src, "r", encoding="utf-8") as fh:
+    s_obj = json.load(fh)
+with open(dst, "r", encoding="utf-8") as fh:
+    d_obj = json.load(fh)
+if not (isinstance(s_obj, dict) and isinstance(d_obj, dict)):
+    sys.exit(2)
+merged = dict(d_obj)
+merged.update(s_obj)
+tmp = f"{dst}.tmp.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(merged, fh, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, dst)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$src" "$dst" "$mode" 2>/dev/null; then
+          log "config: merged JSON keys into ${dst} (mode ${mode})"
+          continue
+        fi
+      fi
       if ! install -D -m "$mode" "$src" "$dst"; then
         err "${name}: failed to deploy config → ${dst}"
         return 1
@@ -607,6 +696,20 @@ install_one() {
     log "skip ${name}: enabled = false"
     INSTALL_RESULT="skipped"
     return 0
+  fi
+
+  # Headless profile filter: on headless / dev-server installs (bulk runs only;
+  # explicit `--app <name>` still installs on demand), skip GUI/desktop apps and
+  # keep only CLI security, encryption, and remote-shell tools.
+  if (( HEADLESS_ONLY )) && [[ "$MODE" != "one" ]]; then
+    case " age gopass libpam-yubico mosh pass rage yubikey-manager aerc starship " in
+      *" ${name} "*) ;;
+      *)
+        log "skip ${name}: GUI/desktop app skipped on headless profile"
+        INSTALL_RESULT="skipped"
+        return 0
+        ;;
+    esac
   fi
 
   if ! entry_targets_profile "$entry_json" "$active_profiles"; then
@@ -686,11 +789,18 @@ install_one() {
   local first_profile
   first_profile="${active_profiles%% *}"
 
-  # Lockfile contract: dispatcher computes the path, adapter writes
-  # the file.  One file per app under config/apps/.locks/<name>.lock.
-  # In DRY_RUN the env var is still set (so adapters can echo "would
-  # write to ...") but adapters MUST NOT actually touch the file.
-  local lockfile_path="${REPO_DIR}/config/apps/.locks/${name}.lock"
+  # Lockfile contract: dispatcher computes the path in XDG state (outside git),
+  # adapter writes the file.  In DRY_RUN the env var is still set (so adapters
+  # can echo "would write to ...") but adapters MUST NOT actually touch the file.
+  local _locks_dir
+  if [[ -n "${DOTFILES_LOCKS_DIR:-}" ]]; then
+    _locks_dir="${DOTFILES_LOCKS_DIR}"
+  elif [[ "${HOME:-}" == "/etc/skel" || "${EUID:-$(id -u)}" -eq 0 ]]; then
+    _locks_dir="/var/lib/dotfiles/locks"
+  else
+    _locks_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/dotfiles/locks"
+  fi
+  local lockfile_path="${_locks_dir}/${name}.lock"
 
   local adapter_rc=0
   local adapter_out
@@ -743,6 +853,7 @@ install_one() {
 # ============================================================
 DRY_RUN=0
 NO_VALIDATE=0
+HEADLESS_ONLY=0
 MODE="all"
 TARGET_APP=""
 PROFILE_OVERRIDE=""
@@ -756,6 +867,7 @@ while (( $# )); do
     --all)         MODE="all";       shift ;;
     --app)         MODE="one"; TARGET_APP="${2:-}"; shift 2 ;;
     --dry-run)     DRY_RUN=1;        shift ;;
+    --headless)    HEADLESS_ONLY=1;  shift ;;
     --profile)     PROFILE_OVERRIDE="${2:-}"; shift 2 ;;
     --tier)        TIER_FILTER_SEEN=1; TIER_FILTER_RAW="${2:-}"; shift 2 ;;
     --list)        MODE="list";      shift ;;
@@ -768,6 +880,13 @@ done
 if [[ "$MODE" == "one" && -z "$TARGET_APP" ]]; then
   err "--app requires a NAME argument"
   exit 64
+fi
+
+# Auto-enable headless filtering when local_setup.sh recorded desktop=headless
+if (( ! HEADLESS_ONLY )) && [[ -r "${HOME}/.config/dotfiles-state/desktop" ]]; then
+  if [[ "$(tr -d '[:space:]' < "${HOME}/.config/dotfiles-state/desktop" 2>/dev/null)" == "headless" ]]; then
+    HEADLESS_ONLY=1
+  fi
 fi
 
 # ============================================================

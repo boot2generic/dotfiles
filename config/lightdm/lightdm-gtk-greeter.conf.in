@@ -11,9 +11,8 @@
 # ============================================================
 
 [greeter]
-# Background path is templated at deploy time so this file contains no
-# per-user path in the repo.
-background          = @HOME@/.config/wallpaper/wallpaper.png
+# System-readable wallpaper path (works even when user $HOME is mode 0700).
+background          = /usr/share/backgrounds/dotfiles-wallpaper.png
 
 theme-name          = Adwaita-dark
 icon-theme-name     = Papirus-Dark

@@ -44,7 +44,32 @@ its own state_dir so the widget and the i3 panel never share the
 netstat_bw state file.  Side effects (state write, seclog.note) stay in
 collect().
 """
-import subprocess, re, json, os, time, ipaddress, statistics
+import subprocess, re, json, os, sys, time, ipaddress, statistics
+
+sys.dont_write_bytecode = True
+sys.pycache_prefix = "/dev/null/no-pyc"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+try:
+    import proc_forensics as _pf
+except Exception:
+    _pf = None  # type: ignore
+
+# Outbound RFC1918 lateral-movement / pivot target ports & legitimate admin tools.
+PIVOT_PORTS: set[int] = {
+    22, 23, 135, 139, 389, 445, 636, 1080, 1433, 2375, 2376,
+    3306, 3389, 5432, 5900, 5985, 5986, 6379, 6443, 8006, 9050, 10250, 27017,
+}
+ADMIN_CLIENTS: set[str] = {
+    "ssh", "scp", "sftp", "remmina", "xfreerdp", "wlfreerdp",
+    "vncviewer", "psql", "mysql", "mariadb", "redis-cli",
+}
+RECENT_CLOSED_TTL = 15.0
+RECENT_CLOSED_MAX = 6
+LAN_SWEEP_THRESHOLD = 5
+LAN_SWEEP_TTL = 60.0
 
 # Bumped from 12 to 28 after the conky NEW PROCESSES + TOP PROCESSES
 # blocks were retired — CONNECTIONS now fills the bottom of the panel.
@@ -62,7 +87,7 @@ MAX_SHOW = 28
 # collapsed summaries; the "…N more" note covers the rest, and any
 # overflow on a short screen just clips at the bottom (transparent
 # backing, same as conky's overflow behaviour).
-MAX_SHOW_JSON = 64
+MAX_SHOW_JSON = 100
 
 # Anomaly thresholds.  Tunable here; not exposed as env vars yet.
 NEW_HIGHLIGHT_SECONDS = 10 * 60   # ★ marker fades after this long
@@ -85,8 +110,9 @@ BEACON_HISTORY_CAP    = 200       # hard cap on triples in state file (~50KB)
 # Any connection that is anomalous (long-lived or beaconing) still gets an
 # individual row so bad actors are not hidden behind the collapse.
 COLLAPSE_PROCS: set[str] = {
-    # Firefox family
-    "firefox", "librewolf", "waterfox", "floorp",
+    # Firefox / Zen / Gecko family
+    "zen", "zen-bin", "zen-browser",
+    "firefox", "firefox-esr", "firefox-bin", "librewolf", "waterfox", "floorp",
     # Mullvad Browser (Firefox-based; "mullvad-browser" is exactly 15 chars,
     # fitting TASK_COMM_LEN precisely — no truncation occurs)
     "mullvad-browser",
@@ -108,10 +134,7 @@ COLLAPSE_PROCS: set[str] = {
 # could read.  XDG_RUNTIME_DIR is exactly /run/user/$UID (created by
 # logind, mode 0700, wiped at logout).  Falls back to ~/.cache/conky
 # on systems without logind.
-def _state_path(state_dir: str | None = None) -> str:
-    """Resolve the byte-counter state file.  `state_dir` (the aggregator's
-    cache dir) wins; None → today's conky defaults, in the same priority
-    order as before the split.  The dir is created 0700."""
+def _base_dir(state_dir: str | None = None) -> str:
     if state_dir is not None:
         base = str(state_dir)
     else:
@@ -121,7 +144,14 @@ def _state_path(state_dir: str | None = None) -> str:
         else:
             base = os.path.join(os.path.expanduser("~/.cache"), "conky")
     os.makedirs(base, mode=0o700, exist_ok=True)
-    return os.path.join(base, "netstat_bw")
+    return base
+
+
+def _state_path(state_dir: str | None = None) -> str:
+    """Resolve the byte-counter state file.  `state_dir` (the aggregator's
+    cache dir) wins; None → today's conky defaults, in the same priority
+    order as before the split.  The dir is created 0700."""
+    return os.path.join(_base_dir(state_dir), "netstat_bw")
 
 
 def fmt_rate(bps):
@@ -131,6 +161,25 @@ def fmt_rate(bps):
         if bps >= thr:
             return f"{bps / thr:.1f}{unit}/s"
     return f"{int(bps)}B/s"
+
+
+def fmt_bytes(n):
+    n = float(n or 0)
+    if n <= 0:
+        return "0B"
+    for unit, thr in (("G", 1 << 30), ("M", 1 << 20), ("K", 1 << 10)):
+        if n >= thr:
+            return f"{n / thr:.1f}{unit}"
+    return f"{int(n)}B"
+
+
+def _is_lan_peer(addr: str) -> bool:
+    bare = re.sub(r"^::ffff:", "", addr).strip("[]").split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(bare)
+        return ip.is_private and not ip.is_loopback and not ip.is_multicast
+    except ValueError:
+        return False
 
 def short_addr(addr):
     addr = re.sub(r"^::ffff:", "", addr)
@@ -186,32 +235,106 @@ def is_private(addr: str) -> bool:
     nets = _PRIVATE_NETS_V6 if ip.version == 6 else _PRIVATE_NETS_V4
     return any(ip in n for n in nets)
 
+
+def _subnet_prefix(addr: str) -> str | None:
+    """Return canonical /24 (IPv4) or /48 (IPv6) prefix for a PUBLIC IP,
+    else None for private/invalid addresses."""
+    bare = re.sub(r"^::ffff:", "", addr).strip("[]").split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(bare)
+    except ValueError:
+        return None
+    nets = _PRIVATE_NETS_V6 if ip.version == 6 else _PRIVATE_NETS_V4
+    if any(ip in n for n in nets):
+        return None
+    plen = 48 if ip.version == 6 else 24
+    return str(ipaddress.ip_network(f"{ip}/{plen}", strict=False))
+
+
+def _is_vpn_bypass(pid: str | None, cgroup_text: str | None = None) -> bool:
+    """True when the process belongs to Mullvad's split-tunnel exclusion
+    cgroup (or vpn-exclude), meaning traffic bypasses the VPN tunnel."""
+    txt = cgroup_text
+    if txt is None:
+        if not pid or not str(pid).isdigit():
+            return False
+        try:
+            with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+        except OSError:
+            return False
+    low = txt.lower()
+    return ("mullvad-exclusions" in low
+            or "vpn-exclude" in low
+            or "0x4d6f41" in low)
+
+
+def _known_subnets_path() -> str:
+    override = os.environ.get("DOTFILES_PERSIST_DIR", "").strip()
+    base = override if override else os.path.expanduser("~/.config/conky")
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    return os.path.join(base, "known-subnets.json")
+
 _STATES   = {"ESTAB", "LISTEN", "UNCONN", "CLOSE-WAIT", "TIME-WAIT",
              "SYN-SENT", "SYN-RECV", "FIN-WAIT-1", "FIN-WAIT-2",
              "CLOSING", "LAST-ACK", "CLOSE"}
 _WILDCARD = {"*:*", "0.0.0.0:*", "[::]:*", ":::*"}
 
-def _ss_output(flags):
+def _ss_output(flags, state_dir: str | None = None):
     """Get `ss <flags> -nip` output, preferring sudo for full proc info.
-
-    Without root, `ss -p` only shows process names for sockets this user
-    owns — system-service connections (sshd, mullvad-daemon, …) come
-    back with empty user info.  Try `sudo -n` first; fall back to plain
-    `ss` if sudo isn't allowed.  /usr/bin/ss is on the install-mode
-    NOPASSWD list AND the post-harden narrow allowlist.
-    """
+    Caches sudo denial for 300s to avoid spamming auth logs."""
     base = flags + ["-nip"]
-    for cmd in (["sudo", "-n", "/usr/bin/ss", *base], ["ss", *base]):
+    deny_file = os.path.join(_base_dir(state_dir), "ss-sudo-denied")
+    denied_recently = False
+    try:
+        if os.path.exists(deny_file) and (time.time() - os.path.getmtime(deny_file)) < 300:
+            denied_recently = True
+    except OSError:
+        pass
+    if not denied_recently:
         try:
-            return subprocess.check_output(cmd, stderr=subprocess.DEVNULL,
-                                           text=True, timeout=3)
+            return subprocess.check_output(
+                ["sudo", "-n", "/usr/bin/ss", *base],
+                stderr=subprocess.DEVNULL, text=True, timeout=3,
+            )
+        except Exception:
+            try:
+                fd = os.open(deny_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.close(fd)
+            except OSError:
+                pass
+    try:
+        return subprocess.check_output(
+            ["ss", *base], stderr=subprocess.DEVNULL, text=True, timeout=3,
+        )
+    except Exception:
+        return ""
+
+
+def _listening_ports() -> set[str]:
+    """Return local port strings currently in LISTEN/UNCONN state so high
+    listening ports (e.g. 5432, 8080, 2222) are classified as inbound."""
+    ports: set[str] = set()
+    for flags in (["-tln"], ["-uln"]):
+        try:
+            raw = subprocess.check_output(
+                ["ss", *flags], stderr=subprocess.DEVNULL, text=True, timeout=2,
+            )
         except Exception:
             continue
-    return ""
+        for ln in raw.splitlines()[1:]:
+            parts = ln.split()
+            if len(parts) < 4:
+                continue
+            p = parts[3].rsplit(":", 1)[-1]
+            if p.isdigit():
+                ports.add(p)
+    return ports
 
 
-def parse_ss(flags, proto, keep_states):
-    raw = _ss_output(flags)
+def parse_ss(flags, proto, keep_states, state_dir: str | None = None,
+             listen_ports: set[str] | None = None):
+    raw = _ss_output(flags, state_dir)
     if not raw:
         return []
 
@@ -226,9 +349,15 @@ def parse_ss(flags, proto, keep_states):
 
         parts = line.split()
         if parts[0] in _STATES:
-            state, local, remote = parts[0], parts[3], parts[4] if len(parts) > 4 else ""
+            if len(parts) < 5:
+                i += 1
+                continue
+            state, local, remote = parts[0], parts[3], parts[4]
         else:
-            state, local, remote = "ESTAB", parts[2], parts[3] if len(parts) > 3 else ""
+            if len(parts) < 4:
+                i += 1
+                continue
+            state, local, remote = "ESTAB", parts[2], parts[3]
 
         if state not in keep_states or remote in _WILDCARD or not remote:
             i += 1
@@ -236,17 +365,11 @@ def parse_ss(flags, proto, keep_states):
 
         sent = recv = 0
         proc = "-"
-        # `users:(...)` lives on the SAME line as the connection in
-        # modern `ss` output (the trailing `Process` column when -p is
-        # used).  bytes_sent/bytes_received still live on the indented
-        # follow-up line that -i adds.  The previous code searched both
-        # on i+1, which is why the proc column was always "-".
-        m = re.search(r'users:\(\("([^"]+)"', line)
+        pid = None
+        m = re.search(r'users:\(\("([^"]+)"(?:,pid=(\d+))?', line)
         if m:
-            # Match listenports.py: 24 chars covers all real-world Linux
-            # comm names without prematurely cutting things like
-            # `systemd-resolve` or `NetworkManager`.
-            proc = m.group(1)[:24]
+            proc = m.group(1)[:48]
+            pid = m.group(2)
         if i + 1 < len(lines) and lines[i + 1][:1].isspace():
             stat = lines[i + 1]
             m = re.search(r"bytes_sent:(\d+)", stat)
@@ -275,14 +398,16 @@ def parse_ss(flags, proto, keep_states):
         rport = remote.rsplit(":", 1)[-1] if ":" in remote else ""
 
         try:
-            direction = "← IN " if int(lport) <= 1024 else "→ OUT"
+            is_in = (listen_ports is not None and lport in listen_ports) or int(lport) <= 1024
+            direction = "← IN " if is_in else "→ OUT"
         except ValueError:
             direction = "→ OUT"
 
         key = f"{proto}:{local}-{remote}"
         conns.append({"proto": proto, "dir": direction, "lport": lport,
-                      "raddr": short_addr(remote), "rip": rip,
-                      "rport": rport, "proc": proc,
+                      "raddr": short_addr(remote), "full_remote": remote,
+                      "local": local, "rip": rip,
+                      "rport": rport, "proc": proc, "pid": pid,
                       "sent": sent, "recv": recv, "key": key})
         i += 1
     return conns
@@ -314,9 +439,10 @@ def collect(state_dir: str | None = None) -> dict:
     state = _state_path(state_dir)
 
     now = time.time()
-    conns = parse_ss(["-ta"], "TCP", keep_states={"ESTAB"})
-    conns += parse_ss(["-ua"], "UDP", keep_states={"UNCONN", "ESTAB"})
-    conns += parse_ss(["-wa"], "ICM", keep_states={"UNCONN", "ESTAB"})
+    lports = _listening_ports()
+    conns = parse_ss(["-ta"], "TCP", keep_states={"ESTAB"}, state_dir=state_dir, listen_ports=lports)
+    conns += parse_ss(["-ua"], "UDP", keep_states={"UNCONN", "ESTAB"}, state_dir=state_dir, listen_ports=lports)
+    conns += parse_ss(["-wa"], "ICM", keep_states={"UNCONN", "ESTAB"}, state_dir=state_dir, listen_ports=lports)
 
     # Load previous snapshot.  Schema:
     #   {"time": <epoch>,
@@ -327,12 +453,16 @@ def collect(state_dir: str | None = None) -> dict:
     # doesn't lose byte-rate continuity OR force a beacon-state rebuild.
     prev = {}
     prev_history: dict[str, list[float]] = {}
+    prev_lan_targets: dict[str, dict[str, float]] = {}
+    prev_closed: list[dict] = []
     try:
         with open(state) as f:
             data = json.load(f)
-            prev         = data.get("conns", {})
-            prev_history = data.get("history", {}) or {}
-            prev_time    = data.get("time", now)
+            prev             = data.get("conns", {})
+            prev_history     = data.get("history", {}) or {}
+            prev_lan_targets = data.get("lan_targets", {}) or {}
+            prev_closed      = data.get("recent_closed", []) or []
+            prev_time        = data.get("time", now)
     except Exception:
         prev_time = now
 
@@ -356,6 +486,8 @@ def collect(state_dir: str | None = None) -> dict:
     # beacon-cadence purposes.  Without this, 8 simultaneous conns smear
     # 8 timestamps onto `now` and destroy the regularity signal.
     triples_logged_this_poll: set[str] = set()
+    mounts = _pf.get_verified_appimage_mounts() if _pf else {}
+    browser_cache: dict[str, str | None] = {}
     for c in conns:
         old = prev.get(c["key"])
         if old and len(old) >= 3:
@@ -364,20 +496,44 @@ def collect(state_dir: str | None = None) -> dict:
         else:
             first_seen = now
             is_newly_appeared = True
-        new_conns_state[c["key"]] = [c["sent"], c["recv"], first_seen]
         c["age"]        = now - first_seen
         c["is_new"]     = c["age"] < NEW_HIGHLIGHT_SECONDS
         c["is_long"]    = c["age"] >= LONG_LIVED_SECONDS
-        # Use the bare remote IP (no port, untruncated) — see parse_ss for
-        # why c["raddr"] is unsafe here.
         c["is_public"]  = not is_private(c["rip"])
+        c["is_lan"]     = _is_lan_peer(c["rip"])
+        c["_first_seen"] = first_seen
+
+        # Outbound LAN lateral-movement / pivot classification
+        proc_base = c["proc"].split()[0] if c["proc"] else c["proc"]
+        rport_i = int(c["rport"]) if str(c["rport"]).isdigit() else 0
+        is_out_lan = c["dir"].startswith("→") and c["is_lan"] and rport_i not in (53, 67, 68, 123)
+        c["is_pivot_bad"] = bool(is_out_lan and rport_i in PIVOT_PORTS and proc_base not in ADMIN_CLIENTS)
+        c["is_pivot_adm"] = bool(is_out_lan and rport_i in PIVOT_PORTS and proc_base in ADMIN_CLIENTS)
+        if is_out_lan and proc_base and proc_base != "-":
+            lt = prev_lan_targets.setdefault(proc_base, {})
+            lt[c["rip"]] = now
+
+        # Kernel-provenance verified browser classification (blocks `/tmp/zen` masquerades).
+        pid_s = c.get("pid")
+        if pid_s and _pf:
+            if pid_s not in browser_cache:
+                browser_cache[pid_s] = _pf.classify_browser_pid(pid_s, proc_base, mounts)
+            b_name = browser_cache[pid_s]
+        else:
+            b_name = proc_base if proc_base in COLLAPSE_PROCS else None
+        c["browser_group"] = b_name
+        is_std_web_browser = bool(
+            b_name and str(c["rport"]) in ("80", "443")
+            and not c.get("is_pivot_bad") and not c.get("is_lan_sweep")
+        )
+        c["_std_web_browser"] = is_std_web_browser
 
         # Dest port stays constant across a beacon's repeated callbacks,
         # but the local source port is randomized on each new socket — so
         # we MUST key on rport+rip+proc and not on c["key"].
         triple = f"{c['rip']}|{c['rport']}|{c['proc']}"
         c["triple"] = triple
-        if is_newly_appeared and triple not in triples_logged_this_poll:
+        if is_newly_appeared and not is_std_web_browser and triple not in triples_logged_this_poll:
             triples_logged_this_poll.add(triple)
             hist = new_history.setdefault(triple, [])
             hist.append(now)
@@ -423,16 +579,128 @@ def collect(state_dir: str | None = None) -> dict:
         if cv < BEACON_CV_THRESHOLD:
             beaconing.add(triple)
 
+    # Prune LAN target sweep tracker (60s rolling window) & flag sweepers (≥5 LAN IPs)
+    lan_targets: dict[str, dict[str, float]] = {}
+    sweeping_procs: set[str] = set()
+    for p_name, targets in prev_lan_targets.items():
+        if not isinstance(targets, dict):
+            continue
+        fresh = {ip: float(ts) for ip, ts in targets.items() if (now - float(ts)) < LAN_SWEEP_TTL}
+        if fresh:
+            lan_targets[p_name] = fresh
+            if len(fresh) >= LAN_SWEEP_THRESHOLD:
+                sweeping_procs.add(p_name)
+
     for c in conns:
         c["is_beacon"] = c["triple"] in beaconing
+        pb = c["proc"].split()[0] if c["proc"] else c["proc"]
+        c["is_lan_sweep"] = bool(c.get("is_lan") and pb in sweeping_procs)
 
-    snap = {"time": now, "conns": new_conns_state, "history": new_history}
+    # Tag Mullvad split-tunnel bypasses (per-PID cgroup check) & rolling 14-day
+    # first-seen public /24 (or /48) subnets for non-browser processes.
+    bypass_cache: dict[str, bool] = {}
+    ks_path = _known_subnets_path()
+    known_subnets: dict[str, float] = {}
+    ks_existed = os.path.exists(ks_path)
+    if ks_existed:
+        try:
+            with open(ks_path, encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    known_subnets = {str(k): float(v) for k, v in loaded.items()}
+        except Exception:
+            known_subnets = {}
+            ks_existed = False
+
+    SUBNET_TTL = 14 * 86400
+    known_subnets = {k: ts for k, ts in known_subnets.items() if ts == 0 or (now - ts) < SUBNET_TTL}
+    ks_changed = not ks_existed
+    for c in conns:
+        pid = c.get("pid")
+        if pid:
+            if pid not in bypass_cache:
+                bypass_cache[pid] = _is_vpn_bypass(pid)
+            c["is_bypass"] = bypass_cache[pid]
+        else:
+            c["is_bypass"] = False
+
+        c["is_new_subnet"] = False
+        pfx = _subnet_prefix(c["rip"])
+        if pfx:
+            if not ks_existed:
+                known_subnets[pfx] = 0.0
+            elif c.get("browser_group") is None:
+                if pfx not in known_subnets:
+                    known_subnets[pfx] = now
+                    ks_changed = True
+                if known_subnets[pfx] > 0 and (now - known_subnets[pfx]) < NEW_HIGHLIGHT_SECONDS:
+                    c["is_new_subnet"] = True
+
+    if len(known_subnets) > 500:
+        ordered_ks = sorted(known_subnets.items(), key=lambda kv: kv[1], reverse=True)
+        known_subnets = dict(ordered_ks[:500])
+        ks_changed = True
+    if ks_changed:
+        ktmp = f"{ks_path}.tmp.{os.getpid()}"
+        try:
+            fd = os.open(ktmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(known_subnets, f)
+            os.replace(ktmp, ks_path)
+        except Exception:
+            try:
+                os.unlink(ktmp)
+            except OSError:
+                pass
+
+    # Save enriched per-conn state so closing sockets leave a 15s trail.
+    for c in conns:
+        was_alert = bool(
+            (c["is_long"] and c["is_public"] and not c.get("_std_web_browser"))
+            or c["is_beacon"] or c.get("is_bypass")
+            or c.get("is_pivot_bad") or c.get("is_lan_sweep")
+        )
+        new_conns_state[c["key"]] = [
+            c["sent"], c["recv"], c["_first_seen"],
+            c["proto"].lower(), "<" if c["dir"].startswith("←") else ">",
+            c["lport"], c["raddr"], c.get("full_remote", c["raddr"]),
+            c["proc"], was_alert, bool(c.get("browser_group")),
+        ]
+
+    # Build recently-closed trail (TTL 15s, max 6) for sockets that vanished since last poll.
+    recent_closed: list[dict] = [
+        rc for rc in prev_closed
+        if isinstance(rc, dict) and (now - float(rc.get("closed_at", 0))) <= RECENT_CLOSED_TTL
+    ]
+    for k, old in prev.items():
+        if k in new_conns_state or not isinstance(old, list) or len(old) < 10:
+            continue
+        o_sent, o_recv, _o_fs, o_proto, o_dir, o_lport, o_raddr, o_full_rem, o_proc, o_alert = old[:10]
+        pb = str(o_proc).split()[0] if o_proc else ""
+        o_is_browser = bool(old[10]) if len(old) >= 11 else (pb in COLLAPSE_PROCS)
+        if o_is_browser and not o_alert:
+            continue
+        recent_closed.insert(0, {
+            "proto": o_proto, "dir": o_dir, "lport": o_lport,
+            "raddr": o_raddr, "full_remote": o_full_rem, "proc": o_proc,
+            "sent": o_sent, "recv": o_recv, "closed_at": now,
+            "was_alert": bool(o_alert),
+        })
+    recent_closed = recent_closed[:RECENT_CLOSED_MAX]
+
+    snap = {
+        "time": now,
+        "conns": new_conns_state,
+        "history": new_history,
+        "lan_targets": lan_targets,
+        "recent_closed": recent_closed,
+    }
     # tmp+rename, never O_TRUNC in place: the poller can SIGKILL this
     # process at its 45 s timeout mid-write; a truncated state file
     # makes the next tick re-see every connection as "newly appeared"
     # (★ storm + beacon history rebuilt).  Same dir → same filesystem
     # → os.replace is atomic.
-    tmp = state + ".tmp"
+    tmp = f"{state}.tmp.{os.getpid()}"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -444,36 +712,65 @@ def collect(state_dir: str | None = None) -> dict:
         except OSError:
             pass
 
+    # Format recently-closed rows for JSON (shown dimmed with × marker).
+    closed_json: list[dict] = []
+    for rc in recent_closed:
+        ago = max(0, int(now - float(rc.get("closed_at", now))))
+        up_tot = fmt_bytes(rc.get("sent", 0))
+        dn_tot = fmt_bytes(rc.get("recv", 0))
+        import shlex as _shlex
+        full_r = rc.get("full_remote", rc.get("raddr", ""))
+        rhost_q = _shlex.quote(str(full_r).split(":")[0])
+        closed_json.append({
+            "marker": "×",
+            "proto": rc.get("proto", "tcp"),
+            "dir": rc.get("dir", ">"),
+            "lport": rc.get("lport", ""),
+            "raddr": rc.get("raddr", ""),
+            "full_remote": re.sub(r"^::ffff:", "", str(full_r)),
+            "up_human": up_tot,
+            "down_human": dn_tot,
+            "age_str": f"-{ago}s",
+            "proc": rc.get("proc", "-"),
+            "sev": "warn" if rc.get("was_alert") else "dim",
+            "detail": f"closed {ago}s ago  remote: {full_r}  total: ↑{up_tot} ↓{dn_tot}",
+            "cmd": f"ss -tanip | grep -F {rhost_q}",
+        })
+
     if not conns:
-        return {"empty": True,
+        return {"empty": len(closed_json) == 0,
                 "summary": {"total": 0, "public": 0, "long": 0,
-                            "new": 0, "beacon": 0},
-                "rows": [], "collapsed": [], "truncated": 0,
+                            "new": 0, "beacon": 0, "bypass": 0,
+                            "new_subnet": 0, "pivot": 0},
+                "rows": [], "collapsed": [], "recent_closed": closed_json,
+                "truncated": 0,
                 "_header": "", "_row_lines": [], "_collapsed_lines": [],
                 "_empty_line": "  no active connections"}
 
     # ── Summary header: total / public / long-lived counts ─────────────
-    # Useful even when MAX_SHOW_JSON would truncate the row list — the counts
-    # always reflect ALL connections, not just the rendered subset.
     total    = len(conns)
     n_public = sum(1 for c in conns if c["is_public"])
-    n_long   = sum(1 for c in conns if c["is_long"])
+    n_long   = sum(
+        1 for c in conns
+        if c["is_long"] and not (c.get("_std_web_browser") and not c.get("is_bypass"))
+    )
     n_new    = sum(1 for c in conns if c["is_new"])
     n_beacon = sum(1 for c in conns if c["is_beacon"])
-    # Colour the public + long counts when they're non-zero, since those
-    # are the "look at this" buckets.  ${color3}=yellow, ${color5}=red.
+    n_bypass = sum(1 for c in conns if c.get("is_bypass"))
+    n_newsub = sum(1 for c in conns if c.get("is_new_subnet"))
+    n_pivot  = sum(1 for c in conns if c.get("is_pivot_bad") or c.get("is_lan_sweep"))
     pub_str  = f"${{color3}}{n_public}${{color}}→public" if n_public else f"{n_public}→public"
-    # A long-lived connection to a PUBLIC IP is the scariest case — paint
-    # the long count red specifically when there's also public traffic.
     long_col = "${color5}" if (n_long and n_public) else "${color3}" if n_long else ""
     long_str = f"{long_col}{n_long}${{color}} long" if n_long else f"{n_long} long"
     new_col  = "${color3}" if n_new else ""
     new_str  = f"{new_col}{n_new}${{color}} new" if n_new else f"{n_new} new"
-    # Beaconing count only renders when non-zero — empty space is the
-    # expected steady-state and we don't want to teach the eye to ignore it.
     header = f"  Σ {total}   {pub_str}   {long_str}   {new_str}"
     if n_beacon:
         header += f"   ${{color3}}{n_beacon}${{color}} beaconing"
+    if n_bypass:
+        header += f"   ${{color3}}{n_bypass}${{color}} bypass"
+    if n_pivot:
+        header += f"   ${{color5}}{n_pivot}${{color}} pivot!"
 
     # ── Security event log: record periodic-reconnect beacons ──────────
     # A beacon (too-regular reconnect cadence) is the canonical C2 implant
@@ -490,6 +787,15 @@ def collect(state_dir: str | None = None) -> dict:
                         f"{n_beacon} beaconing connection(s)", bdetail)
         else:
             seclog.note("netstat_beacon", "ok", "no beacons")
+        if n_pivot:
+            pdetail = {"pivots": [
+                {"remote": c.get("full_remote", c["raddr"]), "proc": c["proc"],
+                 "sweep": c.get("is_lan_sweep", False)}
+                for c in conns if c.get("is_pivot_bad") or c.get("is_lan_sweep")][:20]}
+            seclog.note("netstat_pivot", "bad",
+                        f"{n_pivot} lateral pivot/sweep connection(s)", pdetail)
+        else:
+            seclog.note("netstat_pivot", "ok", "no lateral pivots")
     except Exception:
         pass
 
@@ -505,24 +811,30 @@ def collect(state_dir: str | None = None) -> dict:
     # because periodic callbacks to a public IP is closer in severity to
     # "⚠ long-lived public" than to "∞ long-lived private".
     def _sort_key(c):
-        if   c["is_long"]   and c["is_public"]:  bucket = 0
-        elif c["is_beacon"] and c["is_public"]:  bucket = 1
-        elif c["is_long"]:                       bucket = 2
-        elif c["is_beacon"]:                     bucket = 3
-        elif c["is_new"]:                        bucket = 4
-        else:                                     bucket = 5
+        if   c.get("is_pivot_bad") or c.get("is_lan_sweep"): bucket = 0
+        elif c["is_long"]   and c["is_public"]:              bucket = 1
+        elif c["is_beacon"] and c["is_public"]:              bucket = 2
+        elif c.get("is_bypass"):                             bucket = 3
+        elif c.get("is_pivot_adm"):                          bucket = 4
+        elif c["is_long"]:                                   bucket = 5
+        elif c["is_beacon"]:                                 bucket = 6
+        elif c["is_new"] or c.get("is_new_subnet"):          bucket = 7
+        else:                                                bucket = 8
         return (bucket, -c["age"])
     conns.sort(key=_sort_key)
 
-    # Split: anomalous connections always get individual rows; normal
-    # connections from COLLAPSE_PROCS are folded into a single summary row
-    # per process so they don't consume all available display budget.
     individual: list[dict] = []
     collapsed:  dict[str, list[dict]] = {}
     for c in conns:
-        proc_base = c["proc"].split()[0] if c["proc"] else c["proc"]
-        if proc_base in COLLAPSE_PROCS and not (c["is_long"] or c["is_beacon"]):
-            collapsed.setdefault(proc_base, []).append(c)
+        b_group = c.get("browser_group")
+        is_std_web = bool(c.get("_std_web_browser"))
+        should_breakout = bool(
+            c.get("is_pivot_bad") or c.get("is_lan_sweep") or c.get("is_bypass")
+            or c["is_beacon"]
+            or (c["is_long"] and not is_std_web)
+        )
+        if b_group and not should_breakout:
+            collapsed.setdefault(b_group, []).append(c)
         else:
             individual.append(c)
 
@@ -534,6 +846,7 @@ def collect(state_dir: str | None = None) -> dict:
     rows: list[dict] = []
     row_lines: list[str] = []
     conky_used = 0
+    pf_cache: dict[int, dict] = {}
     for c in individual[:max(MAX_SHOW, MAX_SHOW_JSON)]:
         old = prev.get(c["key"])
         if old:
@@ -542,49 +855,73 @@ def collect(state_dir: str | None = None) -> dict:
         else:
             up_rate = down_rate = 0
 
-        # Row-prefix marker — single glyph, no extra column width.
-        # ⚠ long-lived to PUBLIC is the strongest signal — surface in red.
-        # ⏱ beacons sit below long-lived rows but above ★ new — they're a
-        # weaker signal than a long-running session but stronger than a
-        # one-off connection (a regular callback IS a session, just chunked).
-        if c["is_long"] and c["is_public"]:
+        if c.get("is_lan_sweep") or c.get("is_pivot_bad"):
             marker, row_color = "⚠", "${color5}"
+        elif c["is_long"] and c["is_public"]:
+            marker, row_color = "⚠", "${color5}"
+        elif c.get("is_bypass"):
+            marker, row_color = "⚡", "${color3}"
+        elif c.get("is_pivot_adm"):
+            marker, row_color = "⇄", "${color3}"
         elif c["is_long"]:
             marker, row_color = "∞", "${color3}"
         elif c["is_beacon"]:
             marker, row_color = "⏱", "${color3}"
-        elif c["is_new"]:
+        elif c["is_new"] or c.get("is_new_subnet"):
             marker, row_color = "★", "${color3}"
         else:
             marker, row_color = " ", ""    # inherit default (green) from caller
 
-        # Layout: marker + protocol + direction + local port + remote addr
-        # + ↑/↓ rates + age + process.  Process is last so a long name
-        # only clips itself, not the bandwidth/age columns.  Age is short
-        # (max 3 chars) so it slips in without widening the row.
+        proc_disp = c["proc"]
+        if c.get("is_lan_sweep"):
+            proc_disp = f"[SWEEP!]{proc_disp}"
+        elif c.get("is_pivot_bad"):
+            proc_disp = f"[PIVOT!]{proc_disp}"
+        elif c.get("is_bypass"):
+            proc_disp = f"[BYP]{proc_disp}"
+        elif c.get("is_pivot_adm"):
+            proc_disp = f"[LAN]{proc_disp}"
+        elif c.get("is_new_subnet"):
+            proc_disp = f"{proc_disp} [N/24]"
+
         age_s = fmt_age(c["age"])
-        line = (f" {marker}{c['proto']:<3} {c['dir']} :{c['lport']:<5}  "
-                f"{c['raddr']:<16}  "
-                f"↑{fmt_rate(up_rate):<8} ↓{fmt_rate(down_rate):<8} "
-                f"{age_s:<3} {c['proc']}")
+        _c_esc = _pf.conky_escape if (_pf and hasattr(_pf, "conky_escape")) else (lambda v: str(v).replace("\r", " ").replace("\n", " ").replace("$", "$$").replace("#", "\\#"))
+        line = _c_esc(
+            f" {marker}{c['proto']:<3} {c['dir']} :{c['lport']:<5}  "
+            f"{c['raddr']:<16}  "
+            f"↑{fmt_rate(up_rate):<8} ↓{fmt_rate(down_rate):<8} "
+            f"{age_s:<3} {proc_disp}"
+        )
         if conky_used < MAX_SHOW:
             row_lines.append(f"{row_color}{line}${{color}}" if row_color else line)
             conky_used += 1
         if len(rows) < MAX_SHOW_JSON:
+            import shlex as _shlex
+            pid_val = c.get("pid")
+            rip_q = _shlex.quote(str(c["rip"]))
+            extra_l = [
+                f"sock: {c.get('local', ':' + str(c['lport']))} {c['dir'].strip()} {c.get('full_remote', c['raddr'])}  (tot ↑{fmt_bytes(c['sent'])} ↓{fmt_bytes(c['recv'])})"
+            ]
+            meta = _pf.describe_pid(pid_val, pf_cache) if (_pf and pid_val) else {}
+            detail_s = _pf.format_detail(meta, extra_l) if _pf else extra_l[0]
+            cmd_s = f"ps -fp {int(pid_val)}; ss -tanip dst {rip_q}" if pid_val else f"ss -tanip dst {rip_q}"
             rows.append({
                 "marker": marker,
                 "proto": c["proto"].lower(),
                 "dir": "<" if c["dir"].startswith("←") else ">",
                 "lport": c["lport"],
                 "raddr": c["raddr"],
+                "full_remote": re.sub(r"^::ffff:", "", str(c.get("full_remote", c["raddr"]))),
                 "up_rate": up_rate,
                 "down_rate": down_rate,
                 "up_human": fmt_rate(up_rate),
                 "down_human": fmt_rate(down_rate),
                 "age_s": c["age"],
                 "age_str": age_s,
-                "proc": c["proc"],
+                "proc": proc_disp,
                 "sev": {"${color5}": "bad", "${color3}": "warn"}.get(row_color, "ok"),
+                "detail": detail_s,
+                "cmd": cmd_s,
             })
 
     # One summary row per collapsed process.  Shows connection count, public
@@ -612,7 +949,8 @@ def collect(state_dir: str | None = None) -> dict:
                 dn_tot += max(0, c["recv"] - old[1]) / dt
         pub_str = (f"  ${{color3}}{n_pub}→pub${{color}}" if n_pub else "  0→pub")
         new_str = f"  {n_new} new" if n_new else ""
-        line = (f"  [{proc_base} ×{n}{pub_str}{new_str}"
+        _c_esc2 = _pf.conky_escape if (_pf and hasattr(_pf, "conky_escape")) else (lambda v: str(v).replace("\r", " ").replace("\n", " ").replace("$", "$$").replace("#", "\\#"))
+        line = (f"  [{_c_esc2(proc_base)} ×{n}{pub_str}{new_str}"
                 f"  ↑{fmt_rate(up_tot)} ↓{fmt_rate(dn_tot)}]")
         if not conky_full:
             collapsed_lines.append(line)
@@ -638,9 +976,11 @@ def collect(state_dir: str | None = None) -> dict:
     return {
         "empty": False,
         "summary": {"total": total, "public": n_public, "long": n_long,
-                    "new": n_new, "beacon": n_beacon},
+                    "new": n_new, "beacon": n_beacon, "bypass": n_bypass,
+                    "new_subnet": n_newsub, "pivot": n_pivot},
         "rows": rows,
         "collapsed": collapsed_rows,
+        "recent_closed": closed_json,
         "truncated": truncated,
         "_header": header,
         "_row_lines": row_lines,
@@ -649,16 +989,28 @@ def collect(state_dir: str | None = None) -> dict:
 
 
 def render_conky(data: dict) -> str:
-    """Rebuild the exact stdout the original top-level script printed:
-    the Σ header followed by the individual rows, then the collapsed
-    summary rows.  `_header` / `_row_lines` / `_collapsed_lines` are the
-    verbatim strings collect() formatted, so joining them with single
-    newlines (and main() printing the result) reproduces the old per-line
-    print() byte-for-byte.  Empty state → the single "no active
-    connections" line."""
+    """Rebuild the exact stdout for Conky: Σ header, active rows, up to 4
+    recently-closed (15s × trail) dim rows, and collapsed browser rows."""
+    _ce = _pf.conky_escape if (_pf and hasattr(_pf, "conky_escape")) else (lambda v: str(v).replace("\r", " ").replace("\n", " ").replace("$", "$$").replace("#", "\\#"))
+    closed_lines: list[str] = []
+    for rc in (data.get("recent_closed") or [])[:4]:
+        proto = _ce(str(rc.get("proto", "?")).upper()[:3])
+        dstr = "→ OUT" if rc.get("dir") == ">" else ("← IN " if rc.get("dir") == "<" else "·    ")
+        lport = _ce(f":{rc.get('lport', '?')}")
+        raddr = _ce(str(rc.get("raddr", "?"))[:18])
+        up_h = _ce(str(rc.get("up_human", "0B")))
+        dn_h = _ce(str(rc.get("down_human", "0B")))
+        age_s = _ce(str(rc.get("age_str", "-0s")))
+        proc = _ce(str(rc.get("proc", "?")))
+        closed_lines.append(
+            f"${{color4}} ×{proto:<3} {dstr:<5} {lport:<6} {raddr:<18} "
+            f"↑{up_h:<7} ↓{dn_h:<7} {age_s:<4} {proc}${{color}}"
+        )
     if data["empty"]:
+        if closed_lines:
+            return "\n".join([data["_empty_line"], *closed_lines])
         return data["_empty_line"]
-    lines = [data["_header"], *data["_row_lines"], *data["_collapsed_lines"]]
+    lines = [data["_header"], *data["_row_lines"], *closed_lines, *data["_collapsed_lines"]]
     return "\n".join(lines)
 
 

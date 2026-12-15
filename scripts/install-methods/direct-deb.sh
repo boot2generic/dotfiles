@@ -144,19 +144,35 @@ if ! echo "$expected_sha  $deb_file" | sha256sum -c - >/dev/null 2>&1; then
 fi
 ok "sha256 verified"
 
-# ── Install ───────────────────────────────────────────────────────
-# Two-step pattern: dpkg -i first (so we know whether dependency
-# breakage actually happened — apt install ./file.deb would mask it).
-# On dep failure, apt-get install --fix-broken pulls deps from the
-# regular apt sources.  This works because dpkg -i has already left
-# the package in "iU" (unpacked, deps unmet) state, which fix-broken
-# recognises.
-log "dpkg -i $deb_file"
+# ── Install (root-only /run staging + root SHA-256 re-verification) ─
+# Copy the downloaded .deb into a root-owned 0700 /run directory and re-verify
+# its SHA-256 AS ROOT immediately before dpkg -i so a same-UID watcher cannot
+# swap the /tmp file between user-side verification and root dpkg execution.
+log "staging & root-verifying $deb_basename before dpkg -i"
 installed_ok=0
-if sudo dpkg -i "$deb_file" >&2; then
+if sudo bash -c '
+set -euo pipefail
+src="$1"; want_sha="$2"; bname="$3"
+d="$(mktemp -d /run/dotfiles-deb.XXXXXX)"
+trap "rm -rf \"\$d\"" EXIT
+chmod 0700 "$d"
+dst="$d/$bname"
+install -m 0600 -o root -g root "$src" "$dst"
+if ! printf "%s  %s\n" "$want_sha" "$dst" | sha256sum -c - >/dev/null 2>&1; then
+  echo "REFUSED: root-staged .deb SHA-256 mismatch (possible /tmp TOCTOU swap)" >&2
+  exit 99
+fi
+dpkg -i "$dst"
+' _ "$deb_file" "$expected_sha" "$deb_basename" >&2; then
     ok "$package installed via dpkg"
     installed_ok=1
 else
+    _dpkg_rc=$?
+    if (( _dpkg_rc == 99 )); then
+        err "root-side SHA-256 re-verification failed for $deb_file"
+        emit "installed=false skipped_reason=sha256-mismatch"
+        exit 1
+    fi
     # dpkg -i failed — most likely dependency problem.  Try fix-broken
     # exactly once (not in a loop — repeated failure indicates something
     # else and we'd rather surface that than spin).

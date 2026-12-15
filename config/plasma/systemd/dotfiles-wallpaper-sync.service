@@ -1,0 +1,8 @@
+[Unit]
+Description=Sync KDE Plasma desktop wallpaper or slideshow to kscreenlockerrc
+StartLimitIntervalSec=10
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.config/plasma/sync-lockscreen-wallpaper.py

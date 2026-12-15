@@ -3,33 +3,11 @@
 #
 # Manually rotate the GPG keyring file for ONE apt-pinned-repo app
 # when upstream rolls its signing key.  Always interactive (unless
-# --yes), single-app only (rotating multiple keyrings unattended is
-# the wrong default — each rotation is a security event that wants
-# its own out-of-band verification).
-#
-# Flow:
-#   1. Read the app's manifest; bail unless install.method = apt-pinned-repo.
-#   2. Download key_url to a mktemp dir; compute the new key's fingerprint.
-#   3. Compare to the pinned key_fingerprint:
-#        same   → "key unchanged" log + exit 0; nothing to do.
-#        differ → print BOTH fingerprints + docs_url hint, ask y/N.
-#   4. On accept:
-#        • atomic swap of config/system/etc/apt/keyrings/<keyring_file>
-#          (write to sibling .new, mv-rename).
-#        • update install.apt_pinned_repo.key_fingerprint in the TOML.
-#        • append to ~/.cache/dotfiles/key-rotations.log so we have an
-#          audit trail across cron / interactive runs.
-#   5. On decline: leave everything alone; exit 1.
-#
-# Why no --all: a rotation event should never be batched.  If two
-# vendors rotated keys on the same day, the operator should review
-# them one at a time so a typo or an MITM on one doesn't silently
-# slip through under the cover of the other.
+# --yes), single-app only.
 #
 # Usage:
 #   ./scripts/refresh-keys.sh --app NAME
-#   ./scripts/refresh-keys.sh --app NAME --yes        # scripted (must be
-#                                                       sure!) — bypasses prompt
+#   ./scripts/refresh-keys.sh --app NAME --yes
 #   ./scripts/refresh-keys.sh --help
 
 set -euo pipefail
@@ -48,7 +26,7 @@ die()  { err "$*"; exit 2; }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-APPS_DIR="${REPO_DIR}/config/apps"
+APPS_TOML="${REPO_DIR}/config/apps/apps.toml"
 KEYRINGS_DIR="${REPO_DIR}/config/system/etc/apt/keyrings"
 LOG_DIR="${HOME}/.cache/dotfiles"
 LOG_FILE="${LOG_DIR}/key-rotations.log"
@@ -69,33 +47,40 @@ done
 command -v python3 >/dev/null 2>&1 || die "python3 missing"
 command -v curl    >/dev/null 2>&1 || die "curl missing"
 command -v gpg     >/dev/null 2>&1 || die "gpg missing"
+[[ -r "$APPS_TOML" ]] || die "manifest not found: ${APPS_TOML}"
 
-TOML="${APPS_DIR}/${APP}.toml"
-[[ -r "$TOML" ]] || die "manifest not found: ${TOML}"
+# shellcheck source=lib/gpg-helpers.sh
+source "${SCRIPT_DIR}/lib/gpg-helpers.sh"
 
-# Extract just the fields we need.  Same shape as the other scripts —
-# inline rather than sourcing a lib, so the script is standalone.
-read_field() {
-    python3 - "$TOML" "$1" <<'PY'
+mapfile -t _fields < <(python3 - "$APPS_TOML" "$APP" <<'PY'
 import sys, tomllib
 with open(sys.argv[1], "rb") as fh:
-    d = tomllib.load(fh)
-keys = sys.argv[2].split(".")
-v = d
-for k in keys:
-    if not isinstance(v, dict) or k not in v:
-        v = ""
-        break
-    v = v[k]
-print(v if v is not None else "")
+    doc = tomllib.load(fh)
+app = sys.argv[2]
+for idx, entry in enumerate(doc.get("apps", [])):
+    if isinstance(entry, dict) and entry.get("name") == app:
+        inst = entry.get("install") or {}
+        apr = inst.get("apt_pinned_repo") or {}
+        for v in (
+            str(idx),
+            str(inst.get("method", "")),
+            str(apr.get("key_url", "")),
+            str(apr.get("key_fingerprint", "")),
+            str(apr.get("keyring_file", "")),
+            str(entry.get("docs_url", "")),
+        ):
+            print(v)
+        sys.exit(0)
+sys.exit(1)
 PY
-}
+) || die "no [[apps]] entry named '${APP}' in ${APPS_TOML}"
 
-INSTALL_METHOD="$(read_field install.method)"
-KEY_URL="$(read_field install.apt_pinned_repo.key_url)"
-KEY_FP_PINNED="$(read_field install.apt_pinned_repo.key_fingerprint)"
-KEYRING_FILE="$(read_field install.apt_pinned_repo.keyring_file)"
-DOCS_URL="$(read_field docs_url)"
+APP_IDX="${_fields[0]}"
+INSTALL_METHOD="${_fields[1]}"
+KEY_URL="${_fields[2]}"
+KEY_FP_PINNED="${_fields[3]}"
+KEYRING_FILE="${_fields[4]}"
+DOCS_URL="${_fields[5]}"
 
 if [[ "$INSTALL_METHOD" != "apt-pinned-repo" ]]; then
     die "${APP}: install.method is '${INSTALL_METHOD}', refresh-keys.sh only handles apt-pinned-repo"
@@ -109,42 +94,42 @@ KEYRING_PATH="${KEYRINGS_DIR}/${KEYRING_FILE}"
 TMPDIR_KEYS="$(mktemp -d -t refresh-keys.XXXXXX)"
 trap 'rm -rf "$TMPDIR_KEYS"' EXIT
 
-# Download the upstream key.  --fail makes curl exit non-zero on
-# HTTP errors so we don't silently rotate to a 404 body.  -L follows
-# redirects (some vendors put the key behind a CDN).
 log "fetching ${KEY_URL}"
 KEY_RAW="${TMPDIR_KEYS}/upstream.raw"
-if ! curl -fsSL --max-time 30 -o "$KEY_RAW" "$KEY_URL"; then
+if ! curl --proto '=https' --tlsv1.2 -fsSL --max-time 30 -o "$KEY_RAW" "$KEY_URL"; then
     die "could not download ${KEY_URL}"
 fi
 
-# The upstream key may be ASCII-armored or binary; gpg --dearmor
-# normalizes either form into a keyring file we can fingerprint.
-KEY_NEW="${TMPDIR_KEYS}/upstream.gpg"
-if ! gpg --dearmor --output "$KEY_NEW" --yes "$KEY_RAW" 2>/dev/null; then
-    # Maybe it's already binary; try copying through.
-    cp "$KEY_RAW" "$KEY_NEW"
+# Enforce single primary key (pub: count == 1) and extract fingerprint via
+# the shared gpg-helpers.sh logic.
+NEW_FP="$(fingerprint_of "$KEY_RAW" || true)"
+[[ -n "$NEW_FP" ]] || die "fetched key is invalid or contains != 1 primary key (refusing multi-key bundle)"
+
+# Produce the destination format matching KEYRING_FILE's extension:
+#   .asc → ASCII-armored public key
+#   .gpg → binary dearmored keyring
+KEY_OUT="${TMPDIR_KEYS}/upstream.out"
+if [[ "$KEYRING_FILE" == *.asc ]]; then
+    if head -c 64 "$KEY_RAW" | tr -d '\0' | grep -q '^-----BEGIN PGP'; then
+        cp "$KEY_RAW" "$KEY_OUT"
+    else
+        gpg --batch --no-default-keyring --keyring "$KEY_RAW" --armor --export > "$KEY_OUT" 2>/dev/null \
+            || die "failed to ASCII-armor fetched key for ${KEYRING_FILE}"
+    fi
+else
+    if head -c 64 "$KEY_RAW" | tr -d '\0' | grep -q '^-----BEGIN PGP'; then
+        gpg --dearmor --output "$KEY_OUT" --yes "$KEY_RAW" 2>/dev/null \
+            || die "failed to dearmor fetched key for ${KEYRING_FILE}"
+    else
+        cp "$KEY_RAW" "$KEY_OUT"
+    fi
 fi
-
-# Pull the primary key fingerprint via --with-colons (stable across
-# gpg versions; the human-formatted output is not parseable).
-fingerprint_of() {
-    gpg --batch --no-default-keyring --keyring "$1" --with-colons --fingerprint 2>/dev/null \
-        | awk -F: '$1=="fpr" {print $10; exit}'
-}
-
-NEW_FP=$(fingerprint_of "$KEY_NEW")
-[[ -n "$NEW_FP" ]] || die "could not extract fingerprint from fetched key (is the URL a real GPG key?)"
 
 if [[ -n "$KEY_FP_PINNED" && "${NEW_FP^^}" == "${KEY_FP_PINNED^^}" ]]; then
     ok "${APP}: key unchanged; no rotation needed (fingerprint ${NEW_FP})"
     exit 0
 fi
 
-# Rotation candidate.  This is the security-critical path; we print
-# both fingerprints and force a Y/N (default N) unless --yes was
-# given.  The user should verify NEW_FP out-of-band: vendor docs,
-# signed announcement, multiple trusted sources.
 cat >&2 <<EOF
 
 ${C_WARN}KEY ROTATION DETECTED${C_RST} for ${APP}
@@ -156,8 +141,7 @@ EOF
 cat >&2 <<EOF
 
 Verify the new fingerprint out-of-band (vendor docs, signed announcement,
-multiple trusted sources) BEFORE accepting.  An MITM on the key_url alone
-is enough to compromise every box this dotfiles repo installs.
+multiple trusted sources) BEFORE accepting.
 
 EOF
 
@@ -175,61 +159,33 @@ fi
 case "${answer,,}" in
     y|yes) ;;
     *)
-        warn "rotation declined; leaving keyring and TOML untouched"
+        warn "rotation declined; leaving keyring and apps.toml untouched"
         exit 1
         ;;
 esac
 
-# ── Atomic swap.  Write to sibling .new in the SAME directory so the
-# mv-rename is on one filesystem (otherwise mv falls back to a non-
-# atomic copy+unlink and a power-loss midway leaves a half-written
-# keyring).  We also create the keyrings dir if missing — first-run
-# bootstrap may not have one yet.
+python3 -c 'import tomlkit' >/dev/null 2>&1 \
+    || die "python3-tomlkit not installed (sudo apt install python3-tomlkit)"
+
 mkdir -p "$KEYRINGS_DIR"
 SIBLING="${KEYRING_PATH}.new.$$"
-cp "$KEY_NEW" "$SIBLING"
+cp "$KEY_OUT" "$SIBLING"
 chmod 0644 "$SIBLING"
 mv -f "$SIBLING" "$KEYRING_PATH"
 ok "keyring updated: ${KEYRING_PATH}"
 
-# ── TOML write — only key_fingerprint.  Reuse the same targeted
-# line-rewrite strategy as refresh-pins.sh (stay inside stdlib).
-python3 - "$TOML" "install.apt_pinned_repo" "key_fingerprint" "$NEW_FP" <<'PY'
-import sys, re, pathlib
-path, section, key, newval = sys.argv[1:5]
-text = pathlib.Path(path).read_text()
-lines = text.splitlines(keepends=True)
-want_header = f"[{section}]"
-in_section = False
-done = False
-key_re = re.compile(r'^(\s*)(' + re.escape(key) + r')(\s*=\s*)([^\n#]*?)(\s*(#.*)?)$')
-quoted = '"' + newval.replace('"', '\\"') + '"'
-for i, line in enumerate(lines):
-    stripped = line.strip()
-    if stripped.startswith("[") and stripped.endswith("]"):
-        in_section = (stripped == want_header)
-        continue
-    if not in_section:
-        continue
-    m = key_re.match(line.rstrip("\n"))
-    if m:
-        indent, k, sep, _old, tail, _cmt = m.groups()
-        nl = "\n" if line.endswith("\n") else ""
-        lines[i] = f"{indent}{k}{sep}{quoted}{tail or ''}{nl}"
-        done = True
-        break
-if not done:
-    sys.stderr.write(f"could not locate [{section}].{key} in {path}\n")
-    sys.exit(3)
-pathlib.Path(path).write_text("".join(lines))
+python3 - "$APPS_TOML" "$APP_IDX" "$NEW_FP" <<'PY'
+import pathlib, sys, tomlkit
+path = pathlib.Path(sys.argv[1])
+idx = int(sys.argv[2])
+new_fp = sys.argv[3]
+doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+entry = doc["apps"][idx]
+entry["install"]["apt_pinned_repo"]["key_fingerprint"] = new_fp
+path.write_text(tomlkit.dumps(doc), encoding="utf-8")
 PY
-ok "TOML updated: ${TOML}"
+ok "apps.toml updated: ${APPS_TOML}"
 
-# ── Audit log.  Cheap append; persists across reboots.  We deliberately
-# do NOT log key material itself — only the fingerprint and the user's
-# explicit acceptance.  Tampering with this file does not weaken the
-# repo's actual trust (the keyring is the truth), but it's evidence for
-# "who accepted what, when".
 mkdir -p "$LOG_DIR"
 {
     printf '%s\tapp=%s\told_fp=%s\tnew_fp=%s\taccepted_by=%s\tassume_yes=%d\n' \
@@ -245,7 +201,7 @@ ok "logged rotation to ${LOG_FILE}"
 cat >&2 <<EOF
 
 Next steps:
-    $ git diff config/apps/${APP}.toml config/system/etc/apt/keyrings/${KEYRING_FILE}
-    $ git add config/apps/${APP}.toml config/system/etc/apt/keyrings/${KEYRING_FILE}
+    $ git diff config/apps/apps.toml config/system/etc/apt/keyrings/${KEYRING_FILE}
+    $ git add config/apps/apps.toml config/system/etc/apt/keyrings/${KEYRING_FILE}
     $ git commit -m "refresh-keys: rotate ${APP} signing key to ${NEW_FP}"
 EOF

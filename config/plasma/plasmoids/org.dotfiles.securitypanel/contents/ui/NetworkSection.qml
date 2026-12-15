@@ -24,7 +24,7 @@ Column {
     // 75+-slot frame; narrower frames shrink it (X11 test stack:
     // 70 slots → 63) so the row never runs past the frame.
     SlotMeter { id: _meter; frameWidth: root.width }
-    property int _addrChars: Math.max(0, Math.min(68, _meter.slots - 7))
+    property int _addrChars: Math.max(0, _meter.slots - 7)
 
     SectionHeader { title: "  NETWORK"; topSpacing: 12 }
 
@@ -50,6 +50,7 @@ Column {
                 spacing: 0
                 Cell { text: "  ▲ "; chars: 4; color: PlasmaCore.Theme.disabledTextColor }
                 Text {
+                    textFormat: Text.PlainText
                     text: modelData.tx_human
                     color: PlasmaCore.Theme.positiveTextColor
                     font.family: DataConstants.font
@@ -58,8 +59,17 @@ Column {
                 Cell { text: "  "; chars: 2; color: PlasmaCore.Theme.textColor }
                 Cell { text: "▼ "; chars: 2; color: PlasmaCore.Theme.disabledTextColor }
                 Text {
+                    textFormat: Text.PlainText
                     text: modelData.rx_human
                     color: PlasmaCore.Theme.linkColor
+                    font.family: DataConstants.font
+                    font.pointSize: DataConstants.bodyPointSize
+                }
+                Text {
+                    textFormat: Text.PlainText
+                    visible: modelData.rx_spark !== undefined && modelData.rx_spark !== ""
+                    text: visible ? "  " + modelData.rx_spark : ""
+                    color: PlasmaCore.Theme.disabledTextColor
                     font.family: DataConstants.font
                     font.pointSize: DataConstants.bodyPointSize
                 }
@@ -68,6 +78,7 @@ Column {
     }
 
     Text {
+        textFormat: Text.PlainText
         width: parent.width
         visible: root.empty
         text: "(no default route)"

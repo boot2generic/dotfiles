@@ -11,8 +11,8 @@
       packages = with pkgs; [
         nodejs_20
         pnpm
-        nodePackages.typescript
-        nodePackages.typescript-language-server   # for nvim/lspconfig
+        typescript
+        typescript-language-server   # for nvim/lspconfig
         # Bun/Deno are also available as pkgs.bun / pkgs.deno if you
         # prefer them — uncomment to swap.
       ];

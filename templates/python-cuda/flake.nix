@@ -5,24 +5,20 @@
 
   outputs = { self, nixpkgs }: let
     system = "x86_64-linux";
-    # CUDA pulls non-free NVIDIA libs — must allow unfree at the
-    # nixpkgs level.
+    # Allow unfree for CUDA packages.  Do NOT set `cudaSupport = true`
+    # globally here: without the cuda-maintainers binary cache that forces
+    # multi-hour local CUDA source builds of scipy/matplotlib/etc., whereas
+    # `torch-bin` / `torchvision-bin` already ship CUDA-enabled wheels.
     pkgs = import nixpkgs {
       inherit system;
       config = {
         allowUnfree = true;
-        cudaSupport = true;       # PyTorch builds with CUDA support
       };
     };
   in {
     devShells.${system}.default = pkgs.mkShell {
       packages = with pkgs; [
-        # Use python311 (PyTorch wheels track recent CPython releases;
-        # 3.11 has the broadest binary coverage as of nixpkgs 25.05).
         python311
-
-        # `-bin` variants pull prebuilt wheels — way faster than the
-        # source build (which can take an hour on the first cold run).
         python311Packages.torch-bin
         python311Packages.torchvision-bin
         python311Packages.numpy
@@ -30,27 +26,27 @@
         python311Packages.matplotlib
         python311Packages.jupyter
         python311Packages.ipython
-
-        # CUDA toolkit + cuDNN.  PyTorch carries its own bundled
-        # versions in the -bin wheels but having the toolkit on PATH
-        # is useful for `nvcc`, `nvidia-smi`, custom CUDA kernels.
         cudaPackages.cudatoolkit
         cudaPackages.cudnn
-
         uv
         ruff
       ];
 
       shellHook = ''
-        echo ""
-        echo "Python $(python --version 2>&1 | cut -d' ' -f2) + PyTorch with CUDA"
-        python -c 'import torch; print(f"  torch={torch.__version__}, CUDA available={torch.cuda.is_available()}, device count={torch.cuda.device_count()}")' \
-          2>/dev/null \
-          || echo "  (PyTorch not yet imported — first call will be slow)"
-        echo ""
-        echo "If first build is slow, add the cuda-maintainers cache to"
-        echo "  /etc/nix/nix.conf — see <repo>/readme/nix.md for details."
-        echo ""
+        export CUDA_HOME="${pkgs.cudaPackages.cudatoolkit}"
+        # Expose ONLY the host NVIDIA driver libs (`libcuda.so*`,
+        # `libnvidia-ml.so*`) via a narrow symlink directory instead of adding
+        # `/usr/lib/x86_64-linux-gnu` to LD_LIBRARY_PATH (which breaks Nix's glibc).
+        _nv_dir="$PWD/.direnv/nvidia-driver"
+        mkdir -p "$_nv_dir"
+        for _lib in /usr/lib/x86_64-linux-gnu/libcuda.so* \
+                    /usr/lib/x86_64-linux-gnu/libnvidia-ml.so* \
+                    /usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so*; do
+          [ -e "$_lib" ] && ln -sf "$_lib" "$_nv_dir/$(basename "$_lib")"
+        done
+        export LD_LIBRARY_PATH="$_nv_dir:${pkgs.stdenv.cc.cc.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        unset _nv_dir _lib
+        echo "Python $(python --version 2>&1 | cut -d' ' -f2) + CUDA ($CUDA_HOME)"
       '';
     };
   };

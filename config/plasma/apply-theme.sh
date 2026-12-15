@@ -34,6 +34,13 @@
 
 set -u
 
+DO_RECONFIGURE=0
+for _arg in "$@"; do
+    case "$_arg" in
+        --reconfigure) DO_RECONFIGURE=1 ;;
+    esac
+done
+
 # Directory this script lives in — used to locate the bundled custom
 # desktop theme (desktoptheme/cyberpunk-glass/) next to it, whether run
 # from the repo (config/plasma/) or the deployed copy (~/.config/plasma/).
@@ -82,6 +89,10 @@ case "$PANEL_OPACITY" in
         exit 2
         ;;
 esac
+
+# Plasma uses the native org.dotfiles.securitypanel widget (not Conky).
+# Kill any stray Conky window (e.g. from KDE fallback session restore) at login.
+pkill -u "${UID:-$(id -u)}" -x conky 2>/dev/null || true
 # DEFAULT_SCALE: kscreen-doctor accepts decimal scale factors; same
 # defence-in-depth rationale — it flows into `kscreen-doctor "output.X.scale.$DEFAULT_SCALE"`
 # which is argv only (no shell), but spurious values would just fail.
@@ -91,6 +102,12 @@ if [[ ! "$DEFAULT_SCALE" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
 fi
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# Auto-apply Steam `-cef-disable-gpu` wrapper/desktop override on NVIDIA + Wayland
+# (also catches Steam installed after `local_setup.sh deploy` or on Generic-OS ISOs).
+if [[ -x "${_SELF_DIR}/configure-steam-wayland.sh" ]]; then
+    "${_SELF_DIR}/configure-steam-wayland.sh" --quiet 2>/dev/null || true
+fi
 
 # ───────────────────────────────────────────────────────────────────
 # Helper: detect that a KWin session is alive.
@@ -115,49 +132,134 @@ _kwin_running() {
 }
 
 # ───────────────────────────────────────────────────────────────────
-# Display scaling — every connected output to DEFAULT_SCALE.
-#
-# Why this exists: a fresh Plasma install on a HiDPI-ish laptop (the
-# T14's 1920×1080 14" panel reports ~157 DPI to Wayland) can be
-# auto-set to 1.05 / 1.10 by Plasma's "auto" scale heuristic.  The
-# user explicitly wants 100% on every monitor on every machine, so we
-# ENFORCE it here rather than relying on Plasma's first-run heuristic.
-#
-# kscreen-doctor accepts `output.<NAME>.scale.<FACTOR>`; we iterate
-# every output it knows about (works on the T14 with one panel and the
-# desktop with three external monitors alike — no per-machine list).
-# kscreen persists the change to ~/.local/share/kscreen/<id>/<output>.
+# Helper: detect whether the user already configured a custom wallpaper
+# (such as org.kde.slideshow or a custom Image=) in Plasma's appletsrc.
+# Used to protect existing machines (and slideshows!) from being reset
+# by either plasma-apply-lookandfeel or plasma-apply-wallpaperimage.
 # ───────────────────────────────────────────────────────────────────
-if have kscreen-doctor; then
-    # `kscreen-doctor -j` returns JSON; jq pulls every output name.
-    if have jq; then
-        outputs="$(kscreen-doctor -j 2>/dev/null \
-                   | jq -r '.outputs[] | select(.connected==true) | .name' 2>/dev/null)"
-    else
-        # Fallback parser if jq isn't in DESKTOP_PLASMA_PACKAGES yet
-        # (or apply-theme.sh runs before terminal_phase finishes).
-        # `kscreen-doctor -o` emits ANSI colour escapes even on a non-
-        # tty (it doesn't honour NO_COLOR / isatty), so strip them
-        # FIRST, then grep `Output: N <name>` lines.  Without the
-        # ANSI strip the regex never matches and we silently skip
-        # the scale enforcement entirely (the symptom that originally
-        # left the user at 105% scaling on a fresh T14 install).
-        outputs="$(kscreen-doctor -o 2>/dev/null \
-                   | sed 's/\x1b\[[0-9;]*m//g' \
-                   | sed -n 's/^Output:[[:space:]]\+[0-9]\+[[:space:]]\+\([^[:space:]]\+\).*/\1/p')"
-    fi
+_user_has_custom_wallpaper() {
+    local appletsrc="${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc"
+    [[ -f "$appletsrc" ]] || return 1
+    if have python3; then
+        APPLET_RC="$appletsrc" DEFAULT_WP="$WALLPAPER" python3 - <<'PYEOF'
+import os, re, sys
+path = os.environ["APPLET_RC"]
+default_wp = os.environ.get("DEFAULT_WP", "")
+try:
+    lines = open(path, encoding="utf-8", errors="ignore").read().splitlines()
+except OSError:
+    sys.exit(1)
 
-    if [[ -n "${outputs:-}" ]]; then
-        while IFS= read -r out; do
-            [[ -z "$out" ]] && continue
-            if kscreen-doctor "output.${out}.scale.${DEFAULT_SCALE}" >/dev/null 2>&1; then
-                echo "[ok] scale ${DEFAULT_SCALE}× → ${out}"
-            else
-                echo "[!]  kscreen-doctor failed to set scale on ${out}"
-            fi
-        done <<< "$outputs"
+section = ""
+# Track containment plugins so we only inspect desktop containments (folder/desktop)
+# or any Wallpaper subsection.
+cont_plugin = {}
+cont_wp = {}
+for raw in lines:
+    s = raw.strip()
+    if s.startswith("["):
+        section = s
+        if "[Wallpaper][org.kde.slideshow]" in s:
+            sys.exit(0)
+        continue
+    m = re.match(r"^\[Containments\]\[(\d+)\]$", section)
+    if m and "=" in s:
+        cid = m.group(1)
+        k, v = s.split("=", 1)
+        if k == "plugin":
+            cont_plugin[cid] = v
+        elif k == "wallpaperplugin":
+            cont_wp[cid] = v
+    elif "[Wallpaper][org.kde.image][General]" in section and s.startswith("Image="):
+        img = s.split("=", 1)[1].strip()
+        img_clean = img[7:] if img.startswith("file://") else img
+        if not img_clean:
+            continue
+        if img_clean.startswith("/usr/share/wallpapers/Next"):
+            continue
+        if img_clean.startswith("/etc/skel/"):
+            continue
+        if default_wp and img_clean == default_wp:
+            continue
+        # Any other explicit user image path → custom wallpaper
+        sys.exit(0)
+
+for cid, wp in cont_wp.items():
+    plug = cont_plugin.get(cid, "")
+    if plug in ("org.kde.plasma.folder", "org.kde.desktopcontainment") and wp and wp != "org.kde.image":
+        sys.exit(0)
+sys.exit(1)
+PYEOF
+        return $?
+    fi
+    grep -q 'wallpaperplugin=org\.kde\.slideshow' "$appletsrc" 2>/dev/null && return 0
+    grep -q '\[Wallpaper\]\[org\.kde\.slideshow\]' "$appletsrc" 2>/dev/null && return 0
+    return 1
+}
+
+# ───────────────────────────────────────────────────────────────────
+# Display scaling — one-shot default scale on virgin setups only.
+#
+# Preserves any existing multi-monitor / per-monitor KScreen layout
+# (e.g. 2x 1440p@240Hz + 1x 4K OLED@144Hz with custom per-monitor
+# scaling) so logins never trigger redundant DSC modesets or flicker.
+# Override explicitly with FORCE_DEFAULT_SCALE=1 if desired.
+# ───────────────────────────────────────────────────────────────────
+SCALE_MARKER="${HOME}/.local/state/dotfiles/scale-managed"
+if have kscreen-doctor; then
+    if [[ "${FORCE_DEFAULT_SCALE:-0}" != "1" ]] \
+       && { [[ -e "$SCALE_MARKER" ]] \
+            || [[ -e "${HOME}/.local/state/dotfiles/display-preserved" ]] \
+            || [[ -f "${HOME}/.config/dotfiles-local/keep-display-settings" ]] \
+            || [[ -s "${HOME}/.config/kwinoutputconfig.json" ]] \
+            || { [[ -d "${HOME}/.local/share/kscreen" ]] \
+                 && [[ -n "$(ls -A "${HOME}/.local/share/kscreen" 2>/dev/null)" ]]; }; }; then
+        if [[ ! -e "$SCALE_MARKER" ]]; then
+            mkdir -p "$(dirname "$SCALE_MARKER")"
+            : > "$SCALE_MARKER"
+        fi
+        echo "[*]  display scaling already managed / KScreen config present — leaving monitor config untouched"
     else
-        echo "[*]  no outputs reported by kscreen-doctor — skipping scale enforcement"
+        # Batch only outputs whose current scale differs into ONE atomic
+        # kscreen-doctor call (avoids N sequential DRM modesets).
+        scale_args=()
+        if have python3; then
+            mapfile -t scale_args < <(kscreen-doctor -j 2>/dev/null | python3 -c '
+import json, sys
+want = float(sys.argv[1])
+want_str = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for o in d.get("outputs", []):
+    if not o.get("connected"):
+        continue
+    name = o.get("name")
+    cur = o.get("scale", 1)
+    try:
+        if name and abs(float(cur) - want) > 1e-3:
+            print(f"output.{name}.scale.{want_str}")
+    except (TypeError, ValueError):
+        pass
+' "$DEFAULT_SCALE" 2>/dev/null)
+        elif have jq; then
+            mapfile -t scale_args < <(kscreen-doctor -j 2>/dev/null \
+                | jq -r --arg s "$DEFAULT_SCALE" '.outputs[] | select(.connected==true and ((.scale // 1) != ($s | tonumber))) | "output.\(.name).scale.\($s)"' 2>/dev/null)
+        fi
+        if (( ${#scale_args[@]} > 0 )); then
+            if kscreen-doctor "${scale_args[@]}" >/dev/null 2>&1; then
+                mkdir -p "$(dirname "$SCALE_MARKER")"
+                : > "$SCALE_MARKER"
+                echo "[ok] scale ${DEFAULT_SCALE}× applied atomically (${scale_args[*]})"
+            else
+                echo "[!]  kscreen-doctor failed to set scale (${scale_args[*]})"
+            fi
+        else
+            mkdir -p "$(dirname "$SCALE_MARKER")"
+            : > "$SCALE_MARKER"
+            echo "[ok] all connected outputs already at scale ${DEFAULT_SCALE}×"
+        fi
     fi
 fi
 
@@ -185,7 +287,13 @@ fi
 # ───────────────────────────────────────────────────────────────────
 KSCREEN_BASELINE="${HOME}/.config/plasma/kscreen-baseline.py"
 if [[ -x "$KSCREEN_BASELINE" ]] && have python3 && have kscreen-doctor; then
-    python3 "$KSCREEN_BASELINE" apply || true
+    if [[ ! -f "${HOME}/.config/dotfiles-local/keep-display-settings" ]]; then
+        if [[ -e "${HOME}/.local/state/dotfiles/display-autoconfig-armed" ]] \
+           && [[ ! -e "${HOME}/.local/state/dotfiles/display-preserved" ]]; then
+            python3 "$KSCREEN_BASELINE" --autoconfigure --if-unconfigured || true
+        fi
+        python3 "$KSCREEN_BASELINE" apply || true
+    fi
 fi
 
 # ───────────────────────────────────────────────────────────────────
@@ -283,6 +391,43 @@ except Exception:
     fi
 fi
 
+# ───────────────────────────────────────────────────────────────────
+# Look-and-feel package — MUST run FIRST and ONE-SHOT ONLY.
+#
+# plasma-apply-lookandfeel -a org.kde.breezedark.desktop resets
+# ColorScheme, Icons, DesktopTheme, AND every desktop containment's
+# wallpaperplugin back to org.kde.image ("Next") — which previously
+# wiped user wallpaper slideshows on every reboot!  We therefore:
+#   1. Run it BEFORE CyberpunkCyan / wallpaper / cyberpunk-glass / Papirus.
+#   2. Skip -a completely if already managed, if a wallpaper marker exists,
+#      if LookAndFeelPackage is already breeze-dark, or if appletsrc
+#      already has a custom wallpaper / slideshow — ensuring non-destructive
+#      keys via kwriteconfig6 instead.
+# ───────────────────────────────────────────────────────────────────
+WALLPAPER_MARKER="${HOME}/.local/state/dotfiles/wallpaper-managed"
+LAF_MARKER="${HOME}/.local/state/dotfiles/lookandfeel-managed"
+_cur_laf=""
+if have kreadconfig6; then
+    _cur_laf="$(kreadconfig6 --file kdeglobals --group KDE --key LookAndFeelPackage 2>/dev/null || echo)"
+fi
+if [[ -e "$LAF_MARKER" || -e "$WALLPAPER_MARKER" ]] \
+   || [[ "$_cur_laf" == "org.kde.breezedark.desktop" ]] \
+   || _user_has_custom_wallpaper; then
+    mkdir -p "$(dirname "$LAF_MARKER")"
+    : > "$LAF_MARKER"
+    if have kwriteconfig6; then
+        kwriteconfig6 --file kdeglobals --group KDE --key LookAndFeelPackage org.kde.breezedark.desktop
+        kwriteconfig6 --file kcminputrc --group Mouse --key cursorTheme breeze_cursors
+    fi
+    echo "[*]  look-and-feel already managed or custom wallpaper present — skipping destructive lookandfeel -a"
+elif have plasma-apply-lookandfeel; then
+    if plasma-apply-lookandfeel -a org.kde.breezedark.desktop >/dev/null 2>&1; then
+        mkdir -p "$(dirname "$LAF_MARKER")"
+        : > "$LAF_MARKER"
+        echo "[ok] look-and-feel initialized once: org.kde.breezedark.desktop"
+    fi
+fi
+
 # plasma-apply-colorscheme writes the active scheme to kdeglobals + live-
 # reloads if plasmashell is running.  It silently no-ops on a tty if
 # DISPLAY/WAYLAND_DISPLAY are unset, so this is safe in deploy_phase even
@@ -293,47 +438,39 @@ if have plasma-apply-colorscheme; then
         || echo "[!]  plasma-apply-colorscheme returned non-zero (plasma not running yet?)"
 fi
 
-# NOTE: the [WM] section enforcement happens at the BOTTOM of this
-# script, AFTER plasma-apply-lookandfeel — see comment there for why
-# (lookandfeel rewrites [WM] from breeze-dark and would clobber any
-# kwriteconfig6 we did up here).
-
-# Wallpaper: only meaningful when plasmashell is running.  Outside a
-# session, kscreenlockerrc still points at the same PNG (templated at
-# deploy time), so the lock screen + first-login default wallpaper both
-# already use it.
+# Wallpaper: applied ONCE on virgin installs only — NEVER overrides a user
+# slideshow or custom System Settings wallpaper (including on an existing
+# machine running the new dotfiles for the first time).
 if have plasma-apply-wallpaperimage && [[ -f "$WALLPAPER" ]]; then
-    if pgrep -x plasmashell >/dev/null 2>&1; then
-        plasma-apply-wallpaperimage "$WALLPAPER" >/dev/null 2>&1 \
-            && echo "[ok] wallpaper set: $WALLPAPER" \
-            || echo "[!]  plasma-apply-wallpaperimage failed"
+    if [[ -e "$WALLPAPER_MARKER" ]]; then
+        echo "[*]  wallpaper already managed — leaving your System Settings choice in place (delete $WALLPAPER_MARKER to re-apply)"
+    elif _user_has_custom_wallpaper; then
+        mkdir -p "$(dirname "$WALLPAPER_MARKER")"
+        : > "$WALLPAPER_MARKER"
+        echo "[*]  custom/slideshow wallpaper detected in appletsrc — preserving user preference"
+    elif pgrep -x plasmashell >/dev/null 2>&1; then
+        if plasma-apply-wallpaperimage "$WALLPAPER" >/dev/null 2>&1; then
+            mkdir -p "$(dirname "$WALLPAPER_MARKER")"
+            : > "$WALLPAPER_MARKER"
+            echo "[ok] wallpaper set: $WALLPAPER (once; delete $WALLPAPER_MARKER to re-apply)"
+        else
+            echo "[!]  plasma-apply-wallpaperimage failed"
+        fi
     else
         echo "[*]  plasmashell not running — wallpaper will take effect on next login"
     fi
 fi
 
-# Lock-screen wallpaper: a blurred + slightly-darkened variant of the
-# desktop wallpaper, so the lock greeter reads as a focused frosted scene
-# (the breezedark clock floats over it).  Generated best-effort with
-# ImageMagick; we only point kscreenlockerrc at it AFTER it exists, so a
-# box without `convert` simply keeps the plain wallpaper (the static
-# kscreenlockerrc default) — never a broken/black lock background.
-LOCK_WALLPAPER="${HOME}/.config/wallpaper/wallpaper-lock.png"
-if have convert && [[ -f "$WALLPAPER" ]]; then
-    if convert "$WALLPAPER" -blur 0x8 -modulate 88 "$LOCK_WALLPAPER" 2>/dev/null \
-       && [[ -s "$LOCK_WALLPAPER" ]]; then
-        if have kwriteconfig6; then
-            kwriteconfig6 --file kscreenlockerrc \
-                --group Greeter --group Wallpaper \
-                --group org.kde.image --group General \
-                --key Image "$LOCK_WALLPAPER"
-            kwriteconfig6 --file kscreenlockerrc \
-                --group Greeter --group Wallpaper \
-                --group org.kde.image --group General \
-                --key PreviewImage "$LOCK_WALLPAPER"
-        fi
-        echo "[ok] lock-screen wallpaper blurred → $LOCK_WALLPAPER"
-    fi
+# Keep lockscreen wallpaper / slideshow identical to the user's desktop
+# wallpaper / slideshow (supports org.kde.image, org.kde.slideshow, etc.).
+if [[ -x "${_SELF_DIR}/sync-lockscreen-wallpaper.py" ]] && have python3; then
+    python3 "${_SELF_DIR}/sync-lockscreen-wallpaper.py" || true
+fi
+
+# Chassis-aware power & lockscreen policy: desktops never sleep, auto-lock at
+# 15m, and turn off displays 10s after locking (laptops keep mobile sleep).
+if [[ -x "${_SELF_DIR}/configure-power.sh" ]]; then
+    "${_SELF_DIR}/configure-power.sh" || true
 fi
 
 # Plasma desktop theme (panel/tray styling).  We ship a custom theme,
@@ -408,63 +545,39 @@ fi
 # warning, not a failure.
 # ───────────────────────────────────────────────────────────────────
 if have papirus-folders; then
-    papirus-folders --color cyan --theme Papirus-Dark >/dev/null 2>&1 \
-        && echo "[ok] Papirus folder icons: cyan" \
-        || echo "[!]  papirus-folders failed — folder icons use Papirus defaults"
+    _pf_target=""
+    if [[ -w "${HOME}/.local/share/icons/Papirus-Dark" ]]; then
+        _pf_target="${HOME}/.local/share/icons/Papirus-Dark"
+    elif [[ -w "/usr/share/icons/Papirus-Dark" ]]; then
+        _pf_target="/usr/share/icons/Papirus-Dark"
+    fi
+    if [[ -n "$_pf_target" ]]; then
+        papirus-folders --color cyan --theme "$_pf_target" </dev/null >/dev/null 2>&1 \
+            && echo "[ok] Papirus folder icons: cyan" \
+            || echo "[!]  papirus-folders failed — folder icons use Papirus defaults"
+    elif [[ "$(readlink /usr/share/icons/Papirus-Dark/48x48/places/folder.svg 2>/dev/null || true)" == *cyan* ]]; then
+        echo "[ok] Papirus folder icons: cyan (system theme already recolored)"
+    else
+        echo "[*]  Papirus-Dark is system-owned (root required for papirus-folders) — skipping at login"
+    fi
+    unset _pf_target
 else
     echo "[*]  papirus-folders not installed — run install_papirus_folders() or"
     echo "     \`sudo apt install papirus-folders\` (Trixie+) for cyan folder icons"
 fi
 
-# Look-and-feel package — pulls in breeze-dark globally (window
-# decoration + splash + lockscreen styling).  No-op if already set.
-#
-# CAVEAT: plasma-apply-lookandfeel rewrites kdeglobals [WM] with the
-# breeze-dark grey/white values, undoing whatever the .colors file or
-# previous plasma-apply-colorscheme set.  This is why the [WM]
-# enforcement block below runs LAST — anything between it and the
-# kwriteconfig6 calls below would clobber our cyan accent.
-if have plasma-apply-lookandfeel; then
-    plasma-apply-lookandfeel -a org.kde.breezedark.desktop >/dev/null 2>&1 || true
-fi
-
 # ───────────────────────────────────────────────────────────────────
-# Force-write the [WM] section ourselves — MUST be after lookandfeel.
-#
-# Why this is necessary even after plasma-apply-colorscheme +
-# plasma-apply-lookandfeel:
-#   1. ASYNC WRITE — plasma-apply-* commands return immediately, but
-#      their actual writes to ~/.config/kdeglobals happen
-#      asynchronously through kded6 over D-Bus.  A 1.5 s sleep is
-#      enough for the deferred writes to settle on every machine
-#      tested (T14 + 3-monitor desktop); shorter values race.
-#   2. lookandfeel CLOBBER — plasma-apply-lookandfeel
-#      org.kde.breezedark.desktop rewrites [WM] from breeze-dark's
-#      values (grey 39,44,49 / white 252,252,252).  We MUST run after
-#      it, not before, or the cyan accent silently reverts to
-#      Breeze's default greyscale.
-#   3. CACHE BYPASS — if the colour scheme is already active,
-#      plasma-apply-colorscheme prints "already set" and skips
-#      re-reading the .colors file, so an updated CyberpunkCyan.colors
-#      never propagates by itself.  Direct kwriteconfig6 sidesteps
-#      that cache too.
-#
-# The .colors file remains the source of truth for the rest of the
-# scheme (button / view / selection / window colours); this block
-# only owns [WM] (window-decoration title-bar colours).  Values mirror
-# config/plasma/color-schemes/CyberpunkCyan.colors [WM] verbatim;
-# updating one without the other is a bug — see the comment in
-# CyberpunkCyan.colors [WM] for the contract.
+# Force-write the [WM] section ourselves so CyberpunkCyan window borders
+# and titlebars stay synced even when plasma-apply-colorscheme cache-skips.
 # ───────────────────────────────────────────────────────────────────
 if have kwriteconfig6; then
-    sleep 1.5
     kwriteconfig6 --file ~/.config/kdeglobals --group WM --key activeBackground   "13,13,26"
     kwriteconfig6 --file ~/.config/kdeglobals --group WM --key activeBlend        "0,229,255"
     kwriteconfig6 --file ~/.config/kdeglobals --group WM --key activeForeground   "0,229,255"
     kwriteconfig6 --file ~/.config/kdeglobals --group WM --key inactiveBackground "18,18,31"
     kwriteconfig6 --file ~/.config/kdeglobals --group WM --key inactiveBlend      "85,85,170"
     kwriteconfig6 --file ~/.config/kdeglobals --group WM --key inactiveForeground "136,136,204"
-    echo "[ok] [WM] cyan accent enforced in kdeglobals (after lookandfeel)"
+    echo "[ok] [WM] cyan accent enforced in kdeglobals"
 fi
 
 # ───────────────────────────────────────────────────────────────────
@@ -516,15 +629,28 @@ if pgrep -x plasmashell >/dev/null 2>&1; then
         # Opacity → Translucent (one-time, can't be scripted).
         #
         # Verified live on plasmashell 6.3.6 (Wayland).
+        # Filter curated dock launchers to desktop files actually installed on
+        # this box (avoids broken blank icons for optional tiers) and pin
+        # Alacritty rather than Konsole.
+        _dock_js=""
+        for _df in firefox-esr.desktop zen-browser.desktop mullvad-browser.desktop \
+                   org.kde.dolphin.desktop org.keepassxc.KeePassXC.desktop Alacritty.desktop; do
+            if [[ -f "/usr/share/applications/${_df}" \
+                  || -f "/usr/local/share/applications/${_df}" \
+                  || -f "${HOME}/.local/share/applications/${_df}" ]]; then
+                _dock_js="${_dock_js:+$_dock_js, }\"applications:${_df}\""
+            fi
+        done
         script="$(cat <<EOF
-// Curated dock launchers — desktop-file ids verified present on the box.
-var DOCK = [
-    "applications:firefox-esr.desktop",
-    "applications:zen-browser.desktop",
-    "applications:mullvad-browser.desktop",
-    "applications:org.kde.dolphin.desktop",
-    "applications:org.keepassxc.KeePassXC.desktop",
-    "applications:org.kde.konsole.desktop"
+var DOCK = [${_dock_js}];
+var WANT_TYPES = [
+    "org.kde.plasma.kickoff",
+    "org.kde.plasma.panelspacer",
+    "org.kde.plasma.icontasks",
+    "org.kde.plasma.panelspacer",
+    "org.kde.plasma.systemmonitor",
+    "org.kde.plasma.systemtray",
+    "org.kde.plasma.digitalclock"
 ];
 
 var allPanels = panels();
@@ -537,6 +663,18 @@ for (var i = 0; i < allPanels.length; ++i) {
     p.height = ${PANEL_HEIGHT};
     p.hiding = "${PANEL_HIDING}";
     p.floating = ${PANEL_FLOATING};
+
+    // Non-destructive check: if the panel ALREADY has our exact widget sequence,
+    // leave every widget (especially live systemtray) intact so logins never
+    // tear down plasma-nm / systray or wipe user tray/pin tweaks.
+    var curWidgets = p.widgets();
+    var matches = (curWidgets.length === WANT_TYPES.length);
+    if (matches) {
+        for (var k = 0; k < WANT_TYPES.length; ++k) {
+            if (curWidgets[k].type !== WANT_TYPES[k]) { matches = false; break; }
+        }
+    }
+    if (matches) { continue; }
 
     // ── clean slate: remove every widget, re-add in visual order ──
     var ids = p.widgetIds;
@@ -657,6 +795,7 @@ if [[ -f "$psrc" ]] && have kwriteconfig6; then
                     --group "Panel ${_id}" --group Defaults --key panelOpacity "$PANEL_OPACITY"
             done
             if (( _restart )); then
+                systemctl --user reset-failed plasma-plasmashell.service 2>/dev/null || true
                 systemctl --user start plasma-plasmashell.service 2>/dev/null || true
                 echo "[ok] panel opacity → ${PANEL_OPACITY} (plasmashell restarted to apply)"
             else
@@ -667,15 +806,11 @@ if [[ -f "$psrc" ]] && have kwriteconfig6; then
 fi
 
 # ───────────────────────────────────────────────────────────────────
-# (Helper `_kwin_running` is defined near the top of this file —
-# moved up so the D8 output-count mismatch block can call it before
-# the panel-geometry section reaches here.  Original docs there.)
+# Live-reload KWin only on explicit --reconfigure (from local_setup.sh
+# deploy), NOT on every autostart login where KWin already loaded kwinrc
+# and reloading effects/QML scenes mid-startup stresses multi-monitor DRM.
 # ───────────────────────────────────────────────────────────────────
-
-# ───────────────────────────────────────────────────────────────────
-# Live-reload KWin so [Desktops] Number=4 takes effect immediately.
-# ───────────────────────────────────────────────────────────────────
-if have qdbus6 && _kwin_running; then
+if (( DO_RECONFIGURE == 1 )) && have qdbus6 && _kwin_running; then
     qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
 fi
 
@@ -730,6 +865,7 @@ if _kwin_running; then
         QT_CTRL=$((0x04000000))
         QT_ALT=$((0x08000000))
         QT_META=$((0x10000000))
+        QT_KEY_TAB=$((0x01000001))
         QT_KEY_RETURN=$((0x01000004))
         QT_KEY_F1=$((0x01000030))
         QT_KEY_LEFT=$((0x01000012))
@@ -738,6 +874,8 @@ if _kwin_running; then
         QT_KEY_PERIOD=0x2e
         QT_KEY_SLASH=0x2f
         QT_KEY_Q=0x51
+        QT_KEY_T=0x54
+        QT_KEY_W=0x57
 
         _kga_set() {
             local keys_arg
@@ -758,12 +896,12 @@ if _kwin_running; then
         done
         _kga_set plasmashell "manage activities" plasmashell "Show Activity Switcher" 0 0
         _kga_set org.kde.plasma.emojier.desktop _launch "Emoji Selector" "Emoji Selector" 0
+        _kga_set org.kde.konsole.desktop _launch "Konsole" "Konsole" 0
 
         for n in 1 2 3 4; do
             primary=$(( QT_META | (0x30 + n) ))
-            secondary=$(( QT_CTRL | (QT_KEY_F1 - 1 + n) ))
             _kga_set kwin "Switch to Desktop $n" KWin "Switch to Desktop $n" \
-                     "$primary" "$secondary"
+                     "$primary"
         done
         for n in 1 2 3 4; do
             primary=$(( QT_META | QT_SHIFT | (0x30 + n) ))
@@ -774,10 +912,12 @@ if _kwin_running; then
                  $(( QT_META | QT_KEY_COMMA ))  $(( QT_META | QT_CTRL | QT_KEY_LEFT ))
         _kga_set kwin "Switch One Desktop to the Right" KWin "Switch One Desktop to the Right" \
                  $(( QT_META | QT_KEY_PERIOD )) $(( QT_META | QT_CTRL | QT_KEY_RIGHT ))
+        _kga_set kwin "Overview" KWin "Toggle Overview" \
+                 $(( QT_META | QT_KEY_TAB )) $(( QT_META | QT_KEY_W ))
         _kga_set kwin "Window Close" KWin "Close Window" \
                  $(( QT_META | QT_KEY_Q )) $(( QT_ALT | (QT_KEY_F1 + 3) ))
         _kga_set Alacritty.desktop _launch Alacritty Alacritty \
-                 $(( QT_META | QT_KEY_RETURN ))
+                 $(( QT_META | QT_KEY_RETURN )) $(( QT_CTRL | QT_ALT | QT_KEY_T ))
         _kga_set cyberpunk-cheatsheet.desktop _launch \
                  "Cyberpunk hotkey cheatsheet" "Cyberpunk hotkey cheatsheet" \
                  $(( QT_META | QT_KEY_SLASH ))

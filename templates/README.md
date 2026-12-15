@@ -19,6 +19,10 @@ gone from your PATH.
 cp -r ~/dotfiles/templates/python/. /path/to/your-project/
 cd /path/to/your-project
 
+# Inside a git repo, nix flakes only see tracked files — stage flake.nix
+# with intent-to-add first if it's untracked:
+git add -N flake.nix 2>/dev/null || true
+
 # Once per project: tell direnv it's OK to load this .envrc.
 direnv allow
 
@@ -32,8 +36,8 @@ python -c 'import sys; print(sys.version)'
 To pin a different Python version, swap the package name in `flake.nix`:
 
 ```nix
-# python 3.12 → python 3.13
-packages = with pkgs; [ python313 python313Packages.uv ];
+# python 3.12 → python 3.13 (`uv` is top-level pkgs.uv, not python313Packages.uv)
+packages = with pkgs; [ python313 uv ];
 ```
 
 The first time you change the flake, direnv will re-evaluate (slower).

@@ -93,6 +93,20 @@ pin_mode="$(jq -r '.pin.mode // "track-latest"' "$manifest_json")"
 # doesn't need network.  The exact "Status: install ok installed" line
 # is the canonical marker; "deinstall ok config-files" etc. don't count.
 if dpkg -s "$package" 2>/dev/null | grep -q '^Status: install ok installed'; then
+    if [[ -n "$LOCKFILE_PATH" && ! -f "$LOCKFILE_PATH" && "$DRY_RUN" != "1" ]]; then
+        installed_version="$(dpkg-query -W -f='${Version}' "$package" 2>/dev/null || true)"
+        if source "${REPO_DIR}/scripts/lib/lockfile.sh" 2>/dev/null; then
+            lockfile_write \
+                --path         "$LOCKFILE_PATH" \
+                --name         "$app_name" \
+                --method       "apt" \
+                --version      "$installed_version" \
+                --sha256       "" \
+                --install-path "" \
+                --verified-by  "apt-archive" \
+                --pin-mode     "$pin_mode" || true
+        fi
+    fi
     ok "$package already installed"
     emit "installed=false skipped_reason=already-installed"
     exit 0

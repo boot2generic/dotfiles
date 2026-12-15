@@ -8,37 +8,43 @@ left to the user.
 
 ## Threat model
 
-These dotfiles target a **single-user development workstation** —
-laptop or VM — running on Debian 12+. The model assumes:
+These dotfiles target a **single-admin workstation or server** — laptop,
+desktop, KVM VM, or headless/developer server (`--profile=headless` /
+`--profile=dev-server`) — running on Debian 12+. The model assumes:
 
 - The user is the only human with shell access.
 - Local processes running as the user are *not* fully trusted (browser
-  exploits, malicious npm/pip packages, supply-chain attacks).
-- Network adversaries can MITM unencrypted traffic.
+  exploits, malicious npm/pip packages, supply-chain attacks, untrusted
+  documents, or rogue AI/automation agents).
+- Network adversaries can MITM unencrypted traffic or probe the host from
+  a compromised LAN peer.
 - **Disk encryption (LUKS) is configured at OS install time.** See the
-  next section — this is a hard prerequisite for the laptop, not an
-  optional extra.
-- Multi-user shared boxes and servers are **not** the target — some
-  defaults (broad sudo NOPASSWD during install) would be wrong there.
+  next section — this is a hard prerequisite for laptops, not an optional extra.
+- Multi-user shared boxes where multiple untrusted humans share one host
+  are **not** the target.
 
-**Not in scope:**
-- Hardening the kernel or systemd unit defaults.
-- Container/sandbox isolation (Firejail, bubblewrap, etc.).
-
-**Partially in scope:**
+**In scope (defense-in-depth layers shipped in this repo):**
+- **Kernel & boot integrity** — Secure Boot custom DKMS MOK signing +
+  Linux Kernel Lockdown (`lockdown=integrity`, with an automatic unsigned-DKMS
+  safety gate for NVIDIA 3080 Ti hosts so upgrades never black-screen).
+- **Application sandboxing & LSM confinement** — Bubblewrap (`sbx` /
+  `sbx-offline` / `dotfiles-sandbox`) masking `~/.ssh`, `~/.gnupg`, cloud
+  tokens, keyrings, and histories while mounting persistence paths read-only,
+  paired with an AppArmor 4.x viewer policy (`dotfiles-sandboxed-viewers`).
+- **Outbound lateral-pivot containment** — standalone `nftables`
+  `table inet dotfiles_egress` blocking unprivileged RFC1918 SYNs to
+  SSH/SMB/RDP/WinRM/VNC ports while logging `[DOTFILES PIVOT BLOCK]`.
+- **USBGuard & hardware PAM U2F `sudo`** — kernel USB peripheral allowlisting
+  with zero-lockout HID guard (`scripts/usbguard-ctl.sh`) and physical-touch
+  YubiKey/FIDO2 `sudo` enforcement (`scripts/yubikey-pam.sh`).
+- **Step-up Policy Authorization & Offline Ed25519 Policy Seal** —
+  `scripts/policy-auth.sh` enforces interactive `/dev/tty` PAM (+ YubiKey)
+  authentication even when called as `uid=0` (`root`), locks policy files
+  immutable (`chattr +i`), and optionally signs all 7 security policy files
+  with an AES-256-encrypted offline-passphrase Ed25519 key (`./local_setup.sh policy-key`).
 - **Browser fingerprint resistance** — the apps subsystem ships
-  **Mullvad Browser** (fingerprint-resistant Firefox fork) alongside
-  Firefox ESR with a policies-driven privacy posture (telemetry off,
-  six force-installed add-ons: uBlock Origin, KeePassXC-Browser,
-  Privacy Badger, ClearURLs, LocalCDN, Multi-Account Containers).
-  Full arkenfox-grade fingerprint surface reduction on Firefox is
-  still on the user — see "Browser hardening" below.
-- **USB device control / YubiKey enforcement** — `libpam-yubico` and
-  `yubikey-manager` ship as tier-1 apt installs, but no PAM file is
-  edited (the daemon-side install is a hygiene-tier opt-in that
-  routes through a future `harden --yubikey` flow). `usbguard` is
-  similarly opt-in via the same hygiene tier — not installed by
-  default; see [`readme/apps.md`](apps.md) → tier 5.
+  **Mullvad Browser** alongside Firefox ESR / LibreWolf with policies-driven
+  privacy settings. Full arkenfox-grade tuning on Firefox remains on the user.
 
 ---
 
@@ -278,21 +284,26 @@ Replaces `/etc/sudoers.d/<user>` from `<user> ALL=(ALL) NOPASSWD: ALL`
 with a `Cmnd_Alias` allowlist:
 
 ```
-DOTFILES_VPN → wg-quick up/down *, wg show, systemctl wg-quick@*
+DOTFILES_VPN → wg show, systemctl start/stop/restart wg-quick@*
                ls /etc/wireguard
 DOTFILES_APT → apt-get update, apt-get clean, apt-get autoclean
 DOTFILES_SVC → systemctl restart polybar / picom / lightdm
 DOTFILES_NET → ss -nlp / -nip / -tl-nlp / -ul-nlp / -ta-nip / -ua-nip
-               / -wa-nip
+               / -wa-nip, /usr/local/lib/dotfiles/critfile-hashes,
+               /usr/local/lib/dotfiles/disk-boot-probe,
+               /usr/local/lib/dotfiles/net-defense-probe
+DOTFILES_AUD → ausearch --input-logs -i -k integrity -ts recent
 ```
 
-> **Important**: in earlier revisions the allowlist included
-> `apt-get -y install *` and `apt-get -y upgrade *`.  Those have been
-> removed because `sudo apt-get -y install ./malicious.deb` would have
-> let any user-level process gain root via a `postinst` script — the
-> wildcard in sudoers was a near-complete escape.  After the fix,
-> `sudo apt install <package>` requires your password.
->
+> **Important**: `wg-quick up/down *` and `ausearch *` wildcards were
+> removed because `wg-quick up /tmp/evil.conf` executes arbitrary
+> `PreUp`/`PostUp` shell commands as root, and arbitrary `ausearch -if`
+> paths weaken least privilege. WireGuard activation uses fixed
+> `systemctl start/stop/restart wg-quick@*` units (reading only
+> `/etc/wireguard/*.conf`), integrity hashing uses the zero-arg
+> `/usr/local/lib/dotfiles/critfile-hashes` helper, and `ausearch` is
+> pinned to exact arguments. Earlier `apt-get -y install *` wildcards were
+> also removed so `sudo apt install <package>` always requires a password.
 > If you need to re-run `setup` (which uses apt freely), `unharden`
 > first and `harden` again afterwards.
 
@@ -504,54 +515,229 @@ rule in `dotfiles.rules` (it's shipped commented under `-k privesc`)
 and `sudo augenrules --load`. Verbose — only worth it if you're
 actively chasing an incident.
 
-### USB / device control
-Hygiene-tier opt-in. `libpam-yubico` and `yubikey-manager` are
-installed as tier-1 apt packages by the apps subsystem, but no PAM
-file is edited — the daemon-side wiring is the user's call (see the
-recommended steps under "Browser hardening" / "Sensitive command
-audit" for the same pattern). For full USB lockdown look at
-[`usbguard`](https://github.com/USBGuard/usbguard).
+### USB / hardware key control
+- **USBGuard (`scripts/usbguard-ctl.sh`):** armed automatically on installed
+  systems by `./local_setup.sh harden` (deliberately kept disabled on live
+  Generic-OS USB boots so unknown hardware never locks out keyboards).
+  Generates `/etc/usbguard/rules.conf` (`0600 root:root`, `chattr +i`) from
+  attached peripherals, refuses activation if any connected HID keyboard lacks
+  an explicit `allow` rule, preserves existing policy across `harden` re-runs,
+  and gates new device approvals (`./local_setup.sh usb-allow <id|vid:pid>`)
+  through `scripts/policy-auth.sh`.
+- **Hardware PAM U2F / YubiKey `sudo` (`scripts/yubikey-pam.sh`):**
+  opt-in via `./local_setup.sh yubikey-enroll` + `./local_setup.sh yubikey-enable`.
+  Stores enrolled FIDO2 keys root-owned and immutable (`0644 root:root`, `+i`)
+  at `/etc/dotfiles/u2f_keys` and requires physical touch before password auth
+  in `/etc/pam.d/sudo`.
+
+---
+
+## Step-Up Policy Authorization, Ed25519 Policy Seal & Root-Tamper Boundaries
+
+What stops a threat actor who reads this repository and gains code execution
+from running `./local_setup.sh lan-allow`, `./local_setup.sh usb-allow`, or
+`./local_setup.sh unharden`?
+
+### 1. Eliminating unprivileged (UID 1000) allowlist poisoning
+User-writable allowlists (`~/.config/dotfiles-local/trusted-lan.txt` and
+`~/.config/dotfiles-local/usb-allowlist.txt`) and environment overrides
+(`DOTFILES_USB_ALLOWLIST`) are **refused and ignored** across
+`egress-lan-ctl.sh`, `usbguard-ctl.sh`, `health.py`, and `auto_baseline.py`.
+Authoritative allowlists live exclusively in root-owned, non-group/world-writable,
+`chattr +i` immutable files: `/etc/dotfiles/trusted-lan.conf`,
+`/etc/dotfiles/usb-allowlist.conf`, and `/etc/usbguard/rules.conf`.
+
+### 2. Closing cached `sudo` tickets and the `uid=0` (`root`) `sudo` bypass
+- Hardened sudoers installs `/etc/sudoers.d/dotfiles-hardening-defaults`:
+  `Defaults:<user> timestamp_timeout=1, tty_tickets, use_pty, passwd_tries=3`
+  (1-minute per-TTY isolated PTY ticket; `use_pty` blocks `TIOCSTI` injection).
+- Every policy-relaxing command (`lan-allow`, `usb-allow`, `unharden`,
+  `yubikey-disable`, `egress-lan-ctl.sh --disable`, `usbguard-ctl.sh disable|regenerate`,
+  `secureboot-mok.sh disable-lockdown`) routes through
+  **[`scripts/policy-auth.sh`](../scripts/policy-auth.sh)**:
+  1. **Interactive `/dev/tty` required:** headless, cron, daemon, or agent RCE
+     fails immediately.
+  2. **Ticket wipe:** executes `sudo -k` both **before** and **after** the action.
+  3. **Direct `libpam.so.0` verification even for `uid=0` (`root`):** normally
+     `/usr/bin/sudo` skips PAM completely when `EUID == 0` (or `NOPASSWD: ALL`).
+     `policy-auth.sh` invokes `libpam.so.0` (`pam_start("sudo", owner_user)`)
+     directly over `/dev/tty`. Because `/etc/pam.d/sudo` has no `pam_rootok.so`,
+     **even `root` must enter the human owner's password AND physically touch
+     the enrolled YubiKey (`pam_u2f.so`)** to run those commands.
+
+### 3. Offline-passphrase Ed25519 Policy Seal (`./local_setup.sh policy-key`)
+Enroll a dedicated offline **Policy Passphrase** (separate from your Linux
+login password and never stored in `/etc/shadow`):
+
+```bash
+./local_setup.sh policy-key      # creates AES-256-encrypted /etc/dotfiles/policy.key.enc
+./local_setup.sh policy-verify   # zero-prompt live Ed25519 verification
+```
+
+- The encrypted Ed25519 private key (`/etc/dotfiles/policy.key.enc`, `0600 +i`)
+  is decrypted only in RAM via an anonymous file-descriptor pipe (`-passin fd:<r>`,
+  never on CLI argv or disk) to sign a canonical 8-file SHA-256 manifest
+  (`/etc/dotfiles/policy.sig`) covering:
+  `dotfiles.rules`, `allowlist-anchor.state`, `trusted-lan.conf`, `u2f_keys`,
+  `usb-allowlist.conf`, `dotfiles-egress.nft`, `/etc/pam.d/sudo`, and
+  `/etc/usbguard/rules.conf` (missing files serialize as `ABSENT`, so deleting
+  a file also breaks the seal).
+- The public-key SHA-256 fingerprint is pinned in
+  `~/.local/state/dotfiles/policy-pubkey.fpr` and logged to Tier-2 seclog.
+- Every 5 seconds, `health.py` (`policy seal` check) verifies `/etc/dotfiles/policy.sig`
+  against live hashes from `critfile-hashes` with zero user prompts.
+
+### 4. Honest single-kernel boundary when an attacker has unconstrained `root`
+Inside a single Linux kernel, a fully unconstrained `uid=0` attacker holding
+`CAP_NET_ADMIN` + `CAP_LINUX_IMMUTABLE` is not forced to call `./local_setup.sh` —
+they can run `chattr -i`, edit files, or talk directly to netlink/sysfs (`nft`,
+`systemctl stop usbguard`). No user-space script password can physically stop
+unconstrained kernel-capable `root` from issuing syscalls. Instead, four
+overlapping layers **constrain and expose** direct root tampering immediately:
+
+1. **Capability-bounded root blocked by `chattr +i`:** containerized or
+   systemd-sandboxed root exploits without `CAP_LINUX_IMMUTABLE` receive `EPERM`.
+2. **Unforgeable cryptographic alert:** full `root` cannot forge
+   `/etc/dotfiles/policy.sig` without knowing the offline Policy Passphrase, and
+   replacing `policy.pub` trips the pinned fingerprint → instant RED `BAD` in
+   `policy seal`.
+3. **Live kernel state verification + `auditd`:** `net-defense-probe` inspects
+   the live kernel `nft list table inet dotfiles_egress` ruleset and compares
+   live `@trusted_lan4` elements against `/etc/nftables.d/dotfiles-egress.nft`,
+   `health.py` checks `usbguard.service` against `/etc/dotfiles-hardened`, and
+   `auditd` (`-k policy_tamper`) logs writes/attribute changes to `/etc/dotfiles`,
+   `/etc/nftables.d`, `/etc/usbguard`, `/etc/pam.d/sudo`, and AppArmor policies.
+4. **Kernel & external perimeter:** `lockdown=integrity` + Secure Boot blocks
+   `uid=0` from loading unsigned kernel rootkits or patching kernel memory; for
+   hard lateral-movement isolation that survives full local `root` compromise,
+   enforce VLAN/egress firewall rules on an upstream router/switch outside the host.
+
+### 5. Tamper-Proof Allowlist Ledger & Live Desktop Visibility (`ALLOWLISTS`)
+- **`/var/log/dotfiles/allowlist-ledger.jsonl`** (`0640 root:<grp>`, `chattr +a`,
+  never rotated) records every authorized (`policy-auth.sh`) and unauthorized
+  (`net-defense-probe` live observer) change to LAN egress & USBGuard allowlists,
+  chained with a root-only 256-bit HMAC secret (`/etc/dotfiles/ledger.hmac`, `0600 +i`)
+  and anchored in `/etc/dotfiles/allowlist-anchor.state` (sealed inside the offline
+  Ed25519 `policy.sig`).
+- **Hit-and-run transient add+remove detection:** if a threat actor temporarily
+  adds an IP or USB device and removes it seconds later to restore the original
+  files, `allowlist-ledgerctl observe` permanently seals both the unauthorized
+  `+add` and `-remove` records and latches a RED `TRANSIENT ADD+DEL` alert in
+  `ALLOWLISTS (LAN & USB)` (Plasma widget, i3 Conky, `sectop`), `allowlist log`,
+  and desktop notifications until the human investigates and runs
+  `./local_setup.sh allowlist-ack` (gated by PAM/YubiKey + Policy Passphrase).
+
+---
+
+## Actual Security vs. Security Theater (Kerckhoffs Review)
+
+Assuming an adversary has `git clone`d this entire repository and knows every
+path, regex, and script:
+
+| Category | Controls | Honest Assessment |
+|---|---|---|
+| **Actual Security** (kernel / hardware / cryptographic) | LUKS FDE; Secure Boot + MOK-signed DKMS + `lockdown=integrity`; UFW inbound deny + `nftables` `dotfiles_egress` RFC1918 block; USBGuard kernel authorization; hardware PAM U2F YubiKey + `libpam.so.0` `/dev/tty` step-up (`policy-auth.sh`); zero-wildcard regex-anchored sudoers (`^...$`) + `use_pty`/`tty_tickets`; hardened Bubblewrap `sbx` (`--new-session`, `--ro-bind $HOME`, no D-Bus/X11, fail-closed) + AppArmor 4.x; offline-passphrase Ed25519 `policy.sig`; root-owned `+a` HMAC-chained `allowlist-ledger.jsonl` & rate-limited `seclog-append`; SHA-256 + GPG `VALIDSIG` pin verification; kernel `auditd` | Holds even against a repo-aware attacker: bypass requires breaking cryptography, stealing physical hardware/offline passphrase, or a kernel/VFS exploit. |
+| **Telemetry & Tripwires** (visibility, not hard prevention) | Plasma `org.dotfiles.securitypanel`, i3 Conky, `sectop`, `net-defense-probe`, `critfile-hashes`, `collector-hashes.sha256`, `DNSOverTLS=opportunistic` | Strong detection & root-verified tamper evidence, **but** UI processes run as UID 1000 (an *unconfined* UID-1000 attacker outside `sbx`/AppArmor shares your graphical session), opportunistic DoT degrades if an active MITM blocks port 853, and unconstrained `uid=0` can still talk directly to netlink/sysfs (exposed within seconds, not prevented at the router). |
+| **Commodity-Only / Partial Obscurity** | Honeytoken sentinels (`~/.aws/credentials.bak`, `~/.ssh/id_rsa_old`, `~/Documents/passwords.txt` in `integrity.py`); Tier-1 unhardened user seclog (`~/.local/state/dotfiles/security.log`); `/proc` process-name blacklists (`chisel`, `frpc`) | Catches blind/automated commodity malware (honeytokens work *only* with `auditd` armed, since `O_NOATIME` bypasses the `atime` check). Does **not** stop a repo-aware targeted attacker who knows the public default sentinel paths or renames a binary — rely on `sbx`, `nftables` egress blocking, `fd→socket` reverse-shell detection, and Tier-2 root logs instead. |
 
 ---
 
 ## Security monitoring (always-on, top-right of screen)
 
-The three security-oriented panels run continuously while you're
-logged in — as the conky HEALTH panel on the i3 path and as the
-`org.dotfiles.securitypanel` desktop widget on the plasma path (see
-[`readme/plasma.md`](plasma.md) → "Security panel widget"). Same
-checks, same helper scripts — still under `~/.config/conky/`, the
-directory name is retained so both desktops and the poller service
-share one data layer — and the same state files. They're not a
-replacement for proper EDR — they're cheap visual indicators that
-complement auditd's forensic log, and the same checks are also
-available from the CLI via `scripts/audit.sh` and
-`scripts/dotfiles-doctor.sh` (see [`readme/system.md`](system.md) →
-"Drift monitoring" and "Security monitoring").
+The three security-oriented surfaces run continuously while you're
+logged in — the native `org.dotfiles.securitypanel` widget on Plasma, the
+Conky HUD + Polybar `security` pill + `$mod+Shift+s` `sectop` scratchpad on i3,
+and the `btop`-style **`sectop`** (`secpanel`) interactive terminal console over
+SSH / `tmux` on headless and developer servers (with `--once` / `--json` snapshot
+modes and OSC 52 clipboard copy). Same checks, same helper scripts — still under
+`~/.config/conky/` so every profile shares one data layer — and the same state
+files. They're not a replacement for proper EDR — they're cheap visual indicators
+that complement auditd's forensic log, and the same checks are also available
+from the CLI via `scripts/audit.sh` and `scripts/dotfiles-doctor.sh` (see
+[`readme/system.md`](system.md) → "Drift monitoring" and "Security monitoring").
 
 ### HEALTH panel — `~/.config/conky/health.py`
 
-Twenty-five checks total (the `CHECKS` list in `health.py`), of which
-these four are the security stack:
+Thirty-eight checks total (the `CHECKS` list in `health.py`), including
+the full defense-in-depth security stack:
 
 | Check | What it tracks | Conky label |
 |---|---|---|
-| `check_critical_file_drift` | sha256 of `/etc/passwd`, `/etc/shadow`, `/etc/sudoers`, every file under `/etc/sudoers.d/`, `~/.ssh/authorized_keys`, systemd unit files, `/etc/cron.d/` against a stored baseline. Any change is BAD. | `critical files` |
+| `check_policy_seal` | Verifies the offline-passphrase Ed25519 signature (`/etc/dotfiles/policy.sig`) over live `critfile-hashes` of all 8 security policy/anchor files and checks `/etc/dotfiles/policy.pub` against `~/.local/state/dotfiles/policy-pubkey.fpr`. Flags unauthorized root edits or file deletions immediately as BAD. | `policy seal` |
+| `check_allowlist_ledger` | Verifies the root-owned append-only (`chattr +a`) HMAC-chained LAN & USB allowlist ledger (`/var/log/dotfiles/allowlist-ledger.jsonl`) and user high-water mirror; flags hit-and-run transient add+remove edits or rollbacks as BAD until `./local_setup.sh allowlist-ack`. | `allowlist log` |
+| `check_critical_file_drift` | sha256 of `/etc/passwd`, `/etc/shadow`, `/etc/sudoers`, every file under `/etc/sudoers.d/`, `/etc/pam.d/sudo`, `/etc/dotfiles/*`, `/etc/nftables.d/dotfiles-egress.nft`, `/etc/usbguard/rules.conf`, `~/.ssh/authorized_keys`, systemd unit files, `/etc/cron.d/` against a stored baseline. Any change is BAD. | `critical files` |
 | `check_recent_sudo_invocations` | Successful `sudo` invocations in the last 24 h (from auth.log / journal). Pure visibility — high count isn't BAD by itself, but a spike when you weren't sudo'ing is. Distinct from the existing `failed sudo 24h` counter (which tracks **failed** sudo attempts, the brute-force indicator). | `sudo ok 24h` |
 | `check_suid_drift` | Full-rootfs SUID/SGID inventory. New SUID binary appearing between runs is BAD. Cached for 23 h to avoid re-`find /` every poll cycle (the scan is ~seconds even with hot cache). | `suid drift` |
 | `check_parent_anomaly` | Walks the process tree looking for interactive shells whose parent is a long-running daemon (`sshd`, `cron`, `apache2`, etc.) — the canonical post-exploit reverse-shell pattern. | `parent anomaly` |
+| `check_runtime_integrity` | Flags `/etc/ld.so.preload`, unexpected per-process `LD_PRELOAD`, unexpected `TracerPid` ptrace attaches, `AF_PACKET` `ETH_P_ALL` / `IFF_PROMISC` sniffers, unprivileged BPF (`sysctl=0`), and live `auditd` `proc_inject`/`shm_exec`/`tmp_exec`/`ld_preload`/`ssh_persist`/`cred_tamper`/`policy_tamper` alerts. | `runtime guard` |
+| `check_user_persist` | SHA-256 baseline of `~/.config/autostart`, `~/.config/systemd/user`, `~/.config/environment.d`, `~/.zshrc`/`~/.bashrc`, `~/.ssh/{config,rc}`, and user crontab. Auto-refreshed on `./local_setup.sh deploy`. | `user persist` |
+| `check_usb_guard` | Baselines physical USB devices (`vid:pid` + interface classes), detects kernel-deauthorized (`authorized==0`) BadUSB blocks, alerts if `usbguard.service` stops while armed, and honors ONLY root-owned immutable `/etc/dotfiles/usb-allowlist.conf` (managed via `./local_setup.sh usb-allow <id\|vid:pid>`). | `USB guard` |
+| `check_dma_iommu` | Checks `/sys/kernel/iommu_groups` and Thunderbolt DMA security (quietly `dim` in guest VMs without vIOMMU). | `DMA / IOMMU` |
+| `check_boot_integrity` & `check_storage_health` | Uses the zero-arg `/usr/local/lib/dotfiles/disk-boot-probe` helper to baseline `/boot` kernels, initrd, `grub.cfg`, and EFI binaries + report Secure Boot and physical NVMe/SATA SMART health (quiet `dim` on virtual disks). | `boot integrity`, `disk SMART` |
+| `check_pkg_integrity` | Verifies critical system binaries, PAM/auth libraries, and systemd units against `/var/lib/dpkg/info/*.md5sums` (cached 6 h). Catches pre-baseline package tampering before any baseline exists. | `pkg integrity` |
+| `check_pivot_and_exec` | Detects live shell/interpreter reverse shells (stdin/stdout pointing at a socket), lateral pivot/tunnel tools (`chisel`, `ligolo`, `frpc`, `ngrok`, `socat`, `ssh -D/-R/-L`, `masscan`), and unexpected IPv4 forwarding. | `pivot / shells` |
+| `check_egress_guard` | Tracks the live kernel `nftables` `table inet dotfiles_egress` RFC1918 lateral-pivot guard (`scripts/egress-lan-ctl.sh`), flags live table unloading or rogue `@trusted_lan4` kernel-memory edits as BAD, and alerts on `[DOTFILES PIVOT BLOCK]` attempts. Add trusted LAN hosts via `./local_setup.sh lan-allow <ip\|cidr>`. | `LAN egress` |
+| `check_app_sandbox` | Verifies Bubblewrap (`bwrap`), `~/.local/bin/sbx` (`scripts/sandbox-run.sh` masking `~/.ssh`/`~/.gnupg`/histories and locking persistence paths read-only), and the AppArmor 4.x document-viewer profile (`dotfiles-sandboxed-viewers`). | `app sandbox` |
+| `check_kernel_lockdown` | Tracks Linux Kernel Lockdown (`/sys/kernel/security/lockdown`) and DKMS MOK signing (`scripts/secureboot-mok.sh`). Automatically stages MOK signing instead of prematurely enforcing `lockdown=integrity` when unsigned NVIDIA DKMS modules are loaded (`./local_setup.sh enroll-mok`). | `lockdown / SB` |
+
+Additional `harden` & opt-in hardware layers:
+- **Hardware-touch PAM U2F `sudo` (`scripts/yubikey-pam.sh`):** stores enrolled FIDO2/U2F keys root-owned and immutable at `/etc/dotfiles/u2f_keys` (`0644 +i`). Zero-lockout guards refuse activation unless a valid key is enrolled and a hardware token is present. Enroll with `./local_setup.sh yubikey-enroll` and arm with `./local_setup.sh yubikey-enable` (disabling is gated by `policy-auth.sh`).
+- **USBGuard daemon enforcement (`scripts/usbguard-ctl.sh`):** generates immutable `/etc/usbguard/rules.conf` (`0600 +i`) from connected peripherals (with a zero-lockout HID keyboard guard), blocks newly inserted unapproved HID/RNDIS devices at the kernel layer, and surfaces any `authorized=0` blocked device or stopped daemon immediately in `USB guard`. Approve a trusted device with `./local_setup.sh usb-allow <id|vid:pid>` (gated by `policy-auth.sh`).
+- **Expanded `auditd` execution/injection/tamper rules (`dotfiles.rules`):** logs `/etc/ld.so.preload` writes (`ld_preload`), `PTRACE_ATTACH`/`PTRACE_SEIZE` (`proc_inject`), direct `/dev/shm` & `/tmp` execution (`shm_exec`/`tmp_exec`), `~/.ssh/authorized_keys` / private-key tampering (`ssh_persist`/`cred_tamper`), and writes/attribute changes to `/etc/dotfiles`, `/etc/nftables.d`, `/etc/usbguard`, `/etc/pam.d/sudo`, and AppArmor policies (`policy_tamper`), correlated live into `runtime guard`.
 
 The baselines live next to the conky configs:
-`~/.config/conky/baseline-{critical-files,suid,ports,modules}.txt`.
-Refresh after a legitimate change (e.g. installing a new SUID
-binary):
+`~/.config/conky/baseline-{critical-files,suid,ports,modules,usb,user-persist,boot}.txt`,
+paired with immutable Golden Anchors (`anchor-<name>.txt`, mode `0600`) written on
+explicit human refresh:
 
 ```bash
 ./scripts/audit.sh --refresh-baseline critical-files
-./scripts/audit.sh --refresh-baseline suid
+./scripts/audit.sh --refresh-baseline all
 ```
 
-### Beacon detection — `~/.config/conky/netstat.py`
+### Provenance-verified reboot auto-baselining (`auto_baseline.py`)
+
+At login (`dotfiles-auto-baseline.service`, running once per kernel `boot_id`
+before `dotfiles-security-panel.service`), `auto_baseline.py --boot` reconciles
+expected OS/dotfiles drift **without blindly washing compromises into the baseline**:
+
+- **Accepted automatically:** files matching `/var/lib/dpkg/info/*.md5sums`,
+  generated `initrd.img`/`grub.cfg` rebuilt inside a `/var/log/dpkg.log*`
+  kernel/grub/nvidia trigger window, `/etc` or user persistence files matching
+  the local dotfiles repo / `~/.config/dotfiles-local/`, in-tree or signed
+  NVIDIA kernel modules, and loopback-only (`127.0.0.1`/`::1`) listeners.
+- **Refused (kept red in HEALTH + logged to `seclog`):** unverified `/etc` or
+  binary modifications, rogue SUID binaries, non-anchored wildcard listeners,
+  unverified autostart/systemd/shell persistence, and unanchored HID (`03`) USB
+  devices.
+
+### Inbound defense (`INBOUND DEFENSE`) — `~/.config/conky/inbound_data.py`
+
+Combines the zero-arg `/usr/local/lib/dotfiles/net-defense-probe` helper
+(15-minute `[UFW BLOCK]` port-scan aggregation + `sshd` auth/banner probes +
+UFW/forwarding posture) with live unprivileged `ip neigh` ARP-spoof / gateway-MAC
+flip checks and `/proc/net/tcp*` `TCP_SYN_RECV` half-open probe counts. Flags
+RFC1918 LAN attackers (`[LAN!]`) and attaches a 1-click `sudo ufw insert 1 deny
+from <ip>` command in the widget's forensic drawer.
+
+### Live capture spy (`CAPTURE`) — `~/.config/conky/capture_data.py`
+
+Queries PipeWire (`pw-dump`) plus `/proc/*/fd` (`/dev/video*` and ALSA capture
+`/dev/snd/pcmC*D*c`) every 2 s (plus sub-second inotify wakeups on `/dev/video*`).
+Stays dim when idle, lights amber when a microphone is live, and turns red with
+the exact app name, PID, and clickable process forensic tree whenever a camera
+or Wayland screencast portal is actively capturing.
+
+### Beacon, LAN pivot, VPN bypass & recently-closed trail — `~/.config/conky/netstat.py`
+
+In addition to periodic-reconnect beacon detection (`⏱`), `netstat.py` tags
+processes in Mullvad's split-tunnel exclusion cgroup with `⚡` / `[BYP]` (never
+hidden inside collapsed browser rows), tags first-seen public `/24` (or `/48`)
+subnets for non-browser processes with `[N/24]` against a rolling 14-day
+`~/.config/conky/known-subnets.json` cache, flags outbound RFC1918 lateral pivot
+connections (`[PIVOT!]` / `[SWEEP!]` when a process probes ≥5 LAN hosts in 60 s),
+and retains a 15-second recently-closed socket trail (`×` with total `↑`/`↓`
+bytes) so short-lived probes remain visible.
 
 Persistent JSON state under `$XDG_RUNTIME_DIR/conky/` records every
 *newly appearing* `(ip, port, proc)` triple's timestamp. When the same
@@ -1024,16 +1210,31 @@ ssh -o BatchMode=yes generic@<vm-host> true && echo "key auth OK"
 grep -E '"branch"\s*=\s*"(master|0\.1\.x)"' ~/.config/nvim/init.lua \
     && echo "WARNING: still on rolling branches" \
     || echo "tags only — good"
+
+# 11. Defense-in-depth layers & Policy Seal
+sudo nft list table inet dotfiles_egress        # RFC1918 lateral-pivot guard
+./scripts/usbguard-ctl.sh status                # USBGuard daemon & blocked devices
+./scripts/yubikey-pam.sh status                 # hardware PAM U2F sudo status
+./scripts/secureboot-mok.sh status              # kernel lockdown & DKMS MOK status
+./local_setup.sh policy-verify                  # Ed25519 Policy Seal verification
+sbx --selftest                                  # Bubblewrap credential/persistence sandbox
+lsattr /etc/dotfiles/trusted-lan.conf /etc/nftables.d/dotfiles-egress.nft 2>/dev/null
 ```
 
 ---
 
 ## Reverting
 
-`./local_setup.sh unharden` (or `python3 vm_automation.py unharden`)
-flips every step back. Specifically:
+`./local_setup.sh unharden` (gated by `scripts/policy-auth.sh`: requires an
+interactive `/dev/tty`, fresh PAM password + YubiKey touch even as `root`, and
+your offline Policy Passphrase if `policy-key` is enrolled) flips every step back.
+Specifically:
 
-- `/etc/sudoers.d/<user>` → broad NOPASSWD ALL.
+- `/etc/sudoers.d/<user>` → broad NOPASSWD ALL (or restored pre-baseline backup)
+  and `/etc/sudoers.d/dotfiles-hardening-defaults` removed.
+- Immutable flags (`chattr -i`) cleared on dotfiles policy files; `table inet dotfiles_egress`,
+  AppArmor viewer profile, `usbguard.service`, GRUB `90-dotfiles-lockdown.cfg`,
+  and PAM U2F `/etc/pam.d/sudo` lines cleanly disabled.
 - `ufw --force disable`.
 - `/etc/apt/apt.conf.d/20auto-upgrades` → both periodicities to "0",
   `/etc/apt/apt.conf.d/51unattended-upgrades-mail` removed,
@@ -1084,6 +1285,103 @@ again), and only narrow once your installation has stabilised.
 
 Use `unharden` when you need to re-run `setup` (broad sudo makes the
 install pipeline frictionless) and re-`harden` afterwards.
+
+---
+
+## Security-by-Design Architecture & Audit Proofing
+
+Rather than relying on security-by-obscurity, hiding configurations, or trying to
+conceal how the OS works from human or AI code auditors, this repository enforces
+**verifiable Security-by-Design invariants** so an adversary with complete read
+access to every file in `dotfiles` and `Generic-OS` still cannot bypass the
+trust boundaries.
+
+### Automated Invariant Gate (`./local_setup.sh security-audit`)
+
+Run `./local_setup.sh security-audit` (or `./scripts/security-audit.sh --ci` in
+GitHub Actions) before pushing any change. It fails closed across 7 classes of
+structural guarantees:
+
+1. **PII, Secret & Artifact Hygiene:** zero private keys, tokens, real hardware
+   MACs (only IANA RFC 7042 documentation MACs), host report dumps, or tracked
+   runtime `.locks/*.lock` state inside Git.
+2. **Privilege-Boundary Static Invariants:**
+   - Every root helper under `/usr/local/lib/dotfiles/` executes with
+     `#!/usr/bin/python3 -I` (ignoring `PYTHONPATH`, user site-packages, and
+     CWD imports) and an explicit sanitized `PATH`.
+   - `forensic-scan.sh` root probes import libraries exclusively from root-owned
+     `/usr/local/lib/dotfiles/forensics/` verified `uid == 0` & `go-w`.
+   - Zero `QML_XHR_ALLOW_FILE_READ=1` in `plasmashell` (removed globally; the
+     security HUD reads per-cell QML components directly via `Loader` with
+     `.qmlc` pruning and `Text.PlainText` enforced on every `Text {}` element).
+   - Every Conky renderer sanitizes untrusted telemetry (`comm`, `cmdline`,
+     device names, clipboard snippets) through `conky_escape()` (`$` → `$$`,
+     `#` → `\#`, control chars stripped) and `shlex.quote()` on clipboard `cmd`
+     strings.
+   - Every `--internal-unlocked` policy relaxation verifies a root-owned
+     one-time gate token under `/run/dotfiles-gate/` minted exclusively by
+     `policy-auth.sh gate` after interactive `/dev/tty` PAM + Ed25519
+     passphrase verification, with `EXIT/INT/TERM/HUP` re-lock traps.
+3. **Cryptographic & Policy-Seal Parity:**
+   - All 15 critical policy surfaces (`/etc/sudoers`, `SUDOERS_D:/etc/sudoers.d`
+     aggregate digest, `/etc/pam.d/{common-auth,polkit-1,sudo}`,
+     `/etc/sysctl.d/90-dotfiles-hardening.conf`, `/etc/apparmor.d/...`,
+     `/etc/audit/rules.d/dotfiles.rules`, `/etc/nftables.d/dotfiles-egress.nft`,
+     `/etc/usbguard/{rules,usbguard-daemon}.conf`, and `/etc/dotfiles/*`) are
+     identically enumerated across `policy-auth.sh`, `critfile-hashes`, and
+     `health.py`.
+   - The offline-passphrase Ed25519 Policy Key uses PKCS#8 AES-256-CBC with
+     **`scrypt`** KDF (existing legacy PBKDF2 keys transparently upgrade on next
+     reseal), and `health.py` never TOFU-trusts a missing fingerprint pin.
+   - `gpg-helpers.sh` requires a committed keyring + `rc == 0` + `VALIDSIG`
+     matching the pinned 40-hex fingerprint (zero `NO_PUBKEY`/`ERRSIG` fallback).
+   - DKMS MOK certificates carry the Linux kernel-module-only EKU OID
+     `1.3.6.1.4.1.2312.16.1.2` (`CA:FALSE`, `digitalSignature`), preventing a
+     stolen DKMS key from signing UEFI bootloaders.
+4. **Supply-Chain & Archive Extraction Invariants:**
+   - Every binary app in `config/apps/apps.toml` is version- and SHA-256-pinned
+     (no floating `"latest"`), tarballs extract via Python `tarfile(...,
+     filter="data")` rejecting symlinks/hardlinks/devices with `realpath`
+     containment checks, Nix installs from Debian 13's GPG-signed
+     `nix-setup-systemd` package, `protontricks` installs hash-pinned wheels,
+     and GitHub Actions workflows pin actions to 40-hex commit SHAs with
+     `permissions: { contents: read }`.
+5. **Least-Privilege Network, Kernel & Sandbox Defaults:**
+   - Inbound UFW denies all traffic including SSH on local desktops/laptops
+     unless `headless`, active `$SSH_CONNECTION`, or `/etc/dotfiles/allow-inbound-ssh`.
+   - Outbound `dotfiles_egress` covers IPv4 RFC1918/APIPA/CGNAT and IPv6
+     ULA/link-local/NAT64 on `ct state new,invalid` across TCP/UDP lateral-movement
+     ports while preserving web/Proxmox (`80, 443, 8006`) and host `virbr*` KVM bridges.
+   - `/etc/sysctl.d/90-dotfiles-hardening.conf` enforces `kptr_restrict=2`,
+     `dmesg_restrict=1`, `yama.ptrace_scope=2`, `unprivileged_bpf_disabled=1`,
+     `protected_hardlinks/symlinks/fifos/regular`, and network anti-spoofing.
+   - `dotfiles-sandbox` (`sbx`) isolates PID/IPC/UTS/cgroup, drops all Linux
+     capabilities (`--cap-drop ALL`), defaults `--profile=doc` to `--unshare-net`,
+     gates audio behind `--allow-audio`, masks browser/AI/notes/messenger secrets,
+     protects `.git/hooks`, `.git/config`, and `.envrc`, and blocks new RC files
+     even under `--rw-home`.
+6. **Filesystem Permission & Submodule Parity:** zero `go-w` files and zero
+   drift between `dotfiles/` and `Generic-OS/dotfiles/`.
+
+### Honest Threat-Model Boundaries & Host ↔ Dev-VM Isolation
+
+- **What userspace & root controls CANNOT stop alone:** if an attacker achieves
+  unrestricted kernel execution (Ring 0) or live `root` access while you are
+  typing into an interactive TTY, local verification scripts and memory can be
+  subverted. True tamper-resistance therefore pairs these controls with:
+  1. **UEFI Secure Boot + `lockdown=integrity`** (enrolled per-machine MOK),
+  2. **Hardware FIDO2/U2F (`yubikey-enroll`)** on both `sudo` and `polkit-1`,
+  3. **LUKS2 full-disk encryption** + `0600` initramfs (`UMASK=0077`), and
+  4. **Off-box verification / log shipping** (recording your Ed25519 public-key
+     fingerprint off-host).
+- **Host ↔ Dev-VM Trust Boundary (`virtiofs` / shared folders):** if a host
+  mounts a folder read-write into a development VM (where AI agents or untrusted
+  build scripts run), executing `./local_setup.sh` on the physical host directly
+  out of that shared folder lets a compromised VM modify scripts before host
+  `sudo` runs them. `local_setup.sh` detects shared/group-writable repo paths on
+  physical hosts and warns you: always pull into a host-local `0700` clone
+  (e.g. `~/.local/src/dotfiles`), inspect `git diff`, run
+  `./local_setup.sh security-audit`, and only then run `deploy` / `harden`.
 
 ---
 

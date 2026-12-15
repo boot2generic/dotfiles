@@ -6,3 +6,12 @@
 # palette" (frosted glass, centered) rather than a bar glued to the top.
 [General]
 FreeFloating=true
+
+[Plugins]
+# Disable KRunner's "Get <App>…" Discover/AppStream installer suggestions:
+#   1. Prevents searches/typos (e.g. "notes") from launching
+#      `plasma-discover appstream://…`, avoiding Discover's startup-close
+#      use-after-free crash (KDE Bug #466619).
+#   2. Keeps software installation aligned with our supply-chain-pinned
+#      apps.toml / apt workflow rather than unpinned GUI store clicks.
+krunner_appstreamEnabled=false

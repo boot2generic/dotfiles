@@ -38,6 +38,7 @@ Item {
         frameWidth > 0 && charW > 0 ? Math.floor(frameWidth / charW) : 0
 
     Text {
+        textFormat: Text.PlainText
         visible: false
         text: "0"
         font.family: DataConstants.font

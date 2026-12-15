@@ -13,4 +13,4 @@
 # invocation path (conky calls `sh ~/.config/conky/clipboard-status.sh`,
 # so $0 is the full path and the sibling sits alongside it).
 
-exec python3 "$(dirname "$0")/clipboard_data.py" "$@"
+exec /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc "$(dirname "$0")/clipboard_data.py" "$@"

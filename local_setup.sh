@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
 # local_setup.sh                              ── Install Path A ──
 #
-# Provisions the *current* machine with the full desktop stack — runs
-# locally, no SSH, no pexpect.  Two desktop paths:
+# Provisions the *current* machine with the full desktop or server stack —
+# runs locally, no SSH, no pexpect.  Three stack paths (plus named --profile=):
 #
-#   • --desktop=i3   (default: VMs) — X11 + i3 + polybar + picom + rofi
-#                         + dunst + lightdm + pulseaudio.  The
-#                         original cyberpunk stack; behaviour is
-#                         byte-identical to pre-Plasma versions of
-#                         this script.
-#   • --desktop=plasma (default: HW) — KDE Plasma 6 on Wayland + KWin
-#                         + sddm + pipewire + konsole + dolphin +
-#                         kde-config-screenlocker.  Recommended on
-#                         physical desktops with NVIDIA + multi-
-#                         monitor / high-refresh-rate panels.
+#   • --desktop=plasma (default: HW) — KDE Plasma 6 on Wayland + KWin + SDDM
+#                         + PipeWire + org.dotfiles.securitypanel widget + sectop.
+#   • --desktop=i3     (default: VM) — X11 + i3 + polybar (with security pill)
+#                         + conky + picom + rofi + dunst + lightdm + sectop scratchpad.
+#   • --desktop=headless (servers)   — Zero GUI + CLI security apps + full
+#                         hardening + `sectop` btop-style TUI console over SSH/tmux.
+#
+# Named presets (`--profile=`): nvidia, intel-amd, vm|i3, dev-server, headless, minimal.
 #
 # All non-WM configs (alacritty, nvim, tmux, conky, wallpaper, zsh
 # stack) deploy identically on both paths, but the conky *window*
@@ -89,10 +87,11 @@
 #   ./local_setup.sh deploy           # deploy ./config → ~/.config
 #   ./local_setup.sh terminal         # tmux/nvim/zsh stack only
 #   ./local_setup.sh validate         # post-install checks
-#   ./local_setup.sh harden           # OPT-IN: narrow sudo, ufw, auto security
-#                                     #          updates, auditd rules,
-#                                     #          systemd-resolved + DoT (Quad9)
-#   ./local_setup.sh unharden         # revert harden (re-broaden sudoers etc.)
+#   ./local_setup.sh harden           # OPT-IN: narrow sudo (PTY+1m timeout), ufw,
+#                                     #          RFC1918 egress pivot guard, AppArmor,
+#                                     #          USBGuard, kernel lockdown/MOK, auditd,
+#                                     #          unattended-upgrades, DoT, Tier-2 seclog
+#   ./local_setup.sh unharden         # revert harden (gated by policy-auth.sh PAM/key)
 #   ./local_setup.sh baseline         # sweep existing security features,
 #                                     # apply the harden baseline to what's
 #                                     # missing (foreign files backed up),
@@ -101,6 +100,23 @@
 #                                     # re-checking an installed system.
 #   ./local_setup.sh status           # read-only security/health dashboard:
 #                                     #   hardened mode, LUKS, pins, drift, alerts
+#   ./local_setup.sh ai-tools         # interactive prompt (or --ai-tools=...) to
+#                                     #   install/update Antigravity CLI (agy),
+#                                     #   Claude Code (claude), and Herdr (herdr)
+#   ./local_setup.sh lan-allow <ip>   # allow trusted LAN IP/CIDR for outbound SSH/SMB
+#                                     #   (gated by policy-auth.sh PAM/YubiKey + seal)
+#   ./local_setup.sh usb-allow <arg>  # allow USBGuard device-id or vid:pid (e.g. 1050:0407)
+#                                     #   (gated by policy-auth.sh PAM/YubiKey + seal)
+#   ./local_setup.sh yubikey-enroll   # enroll hardware FIDO2/U2F key → /etc/dotfiles/u2f_keys
+#   ./local_setup.sh yubikey-enable   # require physical YubiKey touch for `sudo`
+#   ./local_setup.sh yubikey-disable  # remove PAM U2F from /etc/pam.d/sudo (auth-gated)
+#   ./local_setup.sh enroll-mok       # stage DKMS MOK cert for UEFI Secure Boot + NVIDIA
+#   ./local_setup.sh policy-key       # enroll offline-passphrase Ed25519 Policy Seal key
+#   ./local_setup.sh policy-verify    # verify live Ed25519 Policy Seal over 8 policy files
+#   ./local_setup.sh policy-disable   # remove Policy Seal keypair (PAM + passphrase gated)
+#   ./local_setup.sh allowlist-ack    # acknowledge allowlist ledger alert (PAM + seal gated)
+#   ./local_setup.sh sudo-ack         # acknowledge reviewed 24h failed-sudo typos (PAM-gated)
+#   ./local_setup.sh forensic-scan    # 12-vector rootkit/implant & alert-triage forensic scan
 #   ./local_setup.sh --show-overrides # list per-host overrides currently in
 #                                     # effect under ~/.config/dotfiles-local/
 #
@@ -144,11 +160,41 @@
 #                                         + modprobe.d + systemd
 #                                         pieces for Wayland-safe
 #                                         suspend/resume.
+#   --profile=nvidia | --profile=intel-amd | --profile=vm | --profile=minimal
+#                                     Pick a named profile instead of
+#                                     composing the flags yourself (a
+#                                     numbered menu offers these on an
+#                                     interactive `setup`).  Mutually
+#                                     exclusive with the desktop/GPU
+#                                     flags below.  Profiles:
+#                                       - nvidia     = --desktop=plasma
+#                                         --nvidia — GPU Wayland
+#                                         desktop; securitypanel widget
+#                                         replaces conky
+#                                       - intel-amd  = --desktop=plasma,
+#                                         GPU auto-detected; widget
+#                                       - vm|no-gpu  = --desktop=i3
+#                                         --no-gpu — X11 box/VM; conky
+#                                         dashboard (no widget)
+#                                       - minimal    = terminal stack
+#                                         only (no desktop at all)
+#                                     Rule of thumb: conky launches on
+#                                     boot only on the i3/X11 profile;
+#                                     plasma profiles deploy the
+#                                     securitypanel widget and retire
+#                                     conky's desktop integration.
 #   --no-nix                          Skip the Nix package manager
 #                                     install.  Default is to install
 #                                     Nix in multi-user (daemon) mode +
 #                                     direnv + nix-direnv for per-
 #                                     project flake-based dev shells.
+#   --ai-tools=all|antigravity,claude-code,herdr|none
+#                                     Opt-in AI coding tools (fetches latest
+#                                     upstream releases + checksums into
+#                                     ~/.local/bin).  Interactive `setup`
+#                                     prompts for these (default: No for
+#                                     main desktops; pick all/subset on VMs).
+#   --no-ai-tools                     Skip the AI coding tools prompt & install.
 #                                     Apt remains the system PM either
 #                                     way.
 #   --no-apps                         Skip the apps stage entirely.
@@ -244,8 +290,31 @@ have() { command -v "$1" >/dev/null 2>&1; }
 if [[ $EUID -eq 0 ]]; then
   die "Run as a regular user — sudo will be invoked where needed."
 fi
+# Never trust a caller-spoofed USER env var when writing sudoers/ownership/audit rules.
+USER="$(id -un)"
+[[ "$USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "Invalid username from id -un: $USER"
+export USER
 command -v apt-get >/dev/null 2>&1 || die "apt-get not found — Debian only."
 command -v sudo    >/dev/null 2>&1 || die "sudo not installed."
+
+check_repo_trust_boundary() {
+  [[ "${VIRT_TYPE:-}" == "physical" ]] || return 0
+  local fstype="" mode=""
+  fstype="$(findmnt -no FSTYPE -T "$SCRIPT_DIR" 2>/dev/null || true)"
+  mode="$(stat -c '%a' "$SCRIPT_DIR" 2>/dev/null || true)"
+  local is_shared=0 is_gw=0
+  case "$fstype" in
+    virtiofs|9p|fuse*|nfs*|cifs|smb3|vboxsf) is_shared=1 ;;
+  esac
+  if [[ -n "$mode" ]] && (( (8#${mode} & 0022) != 0 )); then
+    is_gw=1
+  fi
+  if (( is_shared || is_gw )); then
+    warn "HOST↔VM TRUST BOUNDARY: running on physical host from ${SCRIPT_DIR} (fs=${fstype:-local}, mode=${mode:-?})."
+    warn "  If this directory is shared RW with a guest VM, prefer running host deploy/harden"
+    warn "  from a local 0700 clone (e.g. ~/.local/src/dotfiles) after reviewing git diff."
+  fi
+}
 
 # Distro guard: Debian 12+ only. Reading /etc/os-release is canonical.
 if [[ -r /etc/os-release ]]; then
@@ -264,6 +333,10 @@ fi
 log "Debian ${VERSION_ID:-?} (${VERSION_CODENAME:-?}) detected"
 
 ensure_sudo() {
+  # Reuse an already-running keepalive loop from an earlier stage.
+  if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]] && kill -0 "$SUDO_KEEPALIVE_PID" 2>/dev/null; then
+    return 0
+  fi
   # Fast path: NOPASSWD already grants access — no TTY, no keepalive needed.
   if sudo -n true 2>/dev/null; then
     return 0
@@ -275,28 +348,30 @@ ensure_sudo() {
   # BOUNDED + PARENT-DEATH keepalive:
   #   • Bounded: SUDO_KEEPALIVE_MINUTES (default 90) caps the worst-case
   #     duration even if every signal-trap fails.
+  #   • 25-second cadence: safely refreshes before hardened `timestamp_timeout=1`
+  #     (60 s) + `tty_tickets` expires during long apt/app/nvim stages.
   #   • Parent-death: each iteration probes the parent PID with `kill -0`
-  #     and exits immediately if the parent has died — so SIGKILL of the
-  #     parent (which the EXIT/HUP/INT/TERM trap below CANNOT catch)
-  #     still ends the keepalive within ~60s instead of running for the
-  #     full SUDO_KEEPALIVE_MINUTES timeout.  Captures PPID before the
-  #     fork so the subshell sees the dotfiles process, not its own PID.
+  #     and exits immediately if the parent has died.
   local minutes="${SUDO_KEEPALIVE_MINUTES:-90}"
+  local ticks=$(( minutes * 2 + 2 ))
   local _parent_pid=$$
-  ( for _ in $(seq 1 "$minutes"); do
-        # If parent died (incl. via SIGKILL), bail.  `kill -0 PID`
-        # returns 0 if the process still exists for OUR uid; non-zero
-        # otherwise (ESRCH or EPERM).  Neither leaks sudo's timestamp.
+  ( for _ in $(seq 1 "$ticks"); do
         kill -0 "$_parent_pid" 2>/dev/null || exit 0
-        sudo -n true 2>/dev/null || exit 0
-        sleep 60
+        { sudo -n -v </dev/tty >/dev/null 2>&1 || sudo -n true 2>/dev/null; } || exit 0
+        sleep 25
     done ) &
   SUDO_KEEPALIVE_PID=$!
-  # Trap HUP/INT/TERM in addition to EXIT so common kill paths (Ctrl-C,
-  # `kill <pid>`, ssh disconnect → SIGHUP) reap the child immediately.
-  # SIGKILL is uncatchable but the kill -0 probe above limits the
-  # blast radius to ≤60 s of stale sudo-timestamp keepalive.
-  trap '[[ -n "${SUDO_KEEPALIVE_PID:-}" ]] && kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT HUP INT TERM
+  # Trap HUP/INT/TERM in addition to EXIT so common kill paths reap the child
+  # immediately and (on hardened hosts) revoke the cached sudo ticket on exit.
+  trap '[[ -n "${SUDO_KEEPALIVE_PID:-}" ]] && kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true; [[ -f /etc/dotfiles-hardened ]] && sudo -k 2>/dev/null || true' EXIT HUP INT TERM
+}
+
+drop_sudo_ticket() {
+  if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]]; then
+    kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    SUDO_KEEPALIVE_PID=""
+  fi
+  sudo -k 2>/dev/null || true
 }
 
 # ============================================================
@@ -499,18 +574,14 @@ BASE_PACKAGES=(
   nodejs npm
   # Shell tools
   rsync curl wget git htop fastfetch
-  # Pretty CLI — conky-all stays in common: the i3 path runs the conky
-  # panel, and the python helpers under ~/.config/conky/ are also the
-  # data layer of the plasma security-panel widget (the poller's
-  # aggregator imports its siblings from there — a partial deploy
-  # breaks every poller tick).  The conky *binary* itself is unused
-  # on the plasma path; keeping the package in common means a
-  # --desktop=i3 re-run needs no package surgery.  Documented in
-  # readme/plasma.md ("Conky" section).
+  # Pretty CLI — conky-all is intentionally NOT in BASE_PACKAGES: it is
+  # i3-only (DESKTOP_I3_PACKAGES).  Plasma uses the native securitypanel
+  # widget, while the repo's pure-Python telemetry modules under
+  # ~/.config/conky/ still deploy everywhere with zero conky binary needed.
   # eza: modern ls (icons + git status), aliased in .zshrc when present.
   # imagemagick: `convert` generates the blurred lock-screen wallpaper
   # (apply-theme.sh) and the i3 lock overlay.
-  bat grc net-tools lm-sensors conky-all iproute2 eza imagemagick
+  bat grc net-tools lm-sensors iproute2 eza imagemagick
   # jq — required by every scripts/install-methods/*.sh adapter to
   # parse the manifest JSON the dispatcher hands them.  Must land
   # before the apps stage runs (stage 3 of 5) — that's why it's in
@@ -525,11 +596,13 @@ BASE_PACKAGES=(
   # the user's call whether to actually apply pending updates.  Tiny
   # package, harmless in a VM.
   fwupd
-  # Storage health monitoring.  Both packages are tiny and become
-  # essential the moment the user has more than one drive.
+  # Storage health monitoring & real-time defense utilities:
   #   smartmontools — `smartctl -a /dev/sdX` reports SMART attributes.
   #   nvme-cli      — `nvme list`, `nvme smart-log /dev/nvmeXn1`.
-  smartmontools nvme-cli
+  #   pipewire-bin  — `pw-dump` for the live CAPTURE mic/cam/screen spy row.
+  #   debsums       — deep Debian package binary verification follow-up.
+  #   libnotify-bin — `notify-send` for edge-triggered fullscreen OSD alerts.
+  smartmontools nvme-cli pipewire-bin debsums libnotify-bin
   # direnv — auto-loads a per-directory environment when you `cd` into
   # a project.  Paired with `nix-direnv` (installed by install_nix
   # later) this turns `flake.nix` files into transparent dev shells.
@@ -539,7 +612,37 @@ BASE_PACKAGES=(
   # X11 utilities — useful as diagnostics under Plasma too (xprop /
   # xwininfo work against Xwayland clients).
   x11-utils
+  # FUSE 2 runtime for AppImages (e.g. Obsidian) on Debian 13 (trixie).
+  libfuse2t64
   python3-tomlkit  # for scripts/refresh-pins.sh format-preserving TOML edits
+  # Layered OS/hardware defense-in-depth stack:
+  #   bubblewrap + apparmor(-utils) — unprivileged app sandbox & MAC profiles
+  #   nftables                      — standalone RFC1918 lateral-pivot guard
+  #   usbguard                      — kernel USB authorization (BadUSB defense)
+  #   libpam-u2f + pamu2fcfg        — hardware-touch YubiKey sudo enforcement
+  #   mokutil + sbsigntool + openssl — Secure Boot MOK signing + kernel lockdown
+  bubblewrap apparmor apparmor-utils nftables usbguard
+  libpam-u2f pamu2fcfg mokutil sbsigntool openssl
+)
+
+# HEADLESS_PACKAGES — installed on --profile=headless / --profile=dev-server
+# (--desktop=headless). Full shell + security telemetry + storage/pkg audit
+# stack with ZERO X11, Wayland, browser, or GUI desktop bloat.
+HEADLESS_PACKAGES=(
+  tmux neovim zsh fzf ripgrep fd-find bat grc eza jq
+  btop htop fastfetch rsync curl wget git unzip
+  iproute2 net-tools lm-sensors pciutils dmidecode
+  smartmontools nvme-cli debsums wireguard-tools
+  direnv python3-tomlkit
+  bubblewrap apparmor apparmor-utils nftables usbguard
+  libpam-u2f pamu2fcfg mokutil sbsigntool openssl
+)
+
+# DEV_SERVER_PACKAGES — layered on top of HEADLESS_PACKAGES for
+# --profile=dev-server (compilers, language runtimes, debugging tools).
+DEV_SERVER_PACKAGES=(
+  build-essential nodejs npm python3-venv python3-pip
+  gdb strace lsof
 )
 
 # DESKTOP_I3_PACKAGES — installed only when DESKTOP=i3.
@@ -550,8 +653,8 @@ BASE_PACKAGES=(
 DESKTOP_I3_PACKAGES=(
   # X server + display infrastructure
   xorg xserver-xorg x11-xserver-utils xinit xvfb dbus-x11
-  # WM + compositor + bar + launcher (all X11-only)
-  i3 polybar picom rofi
+  # WM + compositor + bar + launcher + X11 telemetry overlay (all i3/X11-only)
+  i3 polybar picom rofi conky-all
   # Notifications
   dunst libnotify-bin
   # Display manager
@@ -566,7 +669,7 @@ DESKTOP_I3_PACKAGES=(
   pulseaudio pavucontrol
   # X11-only utilities + lockscreen
   numlockx arandr xclip xdotool
-  i3lock imagemagick python3-pil
+  i3lock xss-lock imagemagick python3-pil
   # WM diagnostics
   wmctrl
 )
@@ -608,7 +711,7 @@ DESKTOP_PLASMA_PACKAGES=(
   #                    plasmax11.desktop is listed in SDDM but launching
   #                    it fails (no compositor).  Small download, big UX
   #                    payoff for VM users.
-  plasma-desktop plasma-workspace plasma-workspace-data
+  plasma-desktop plasma-workspace plasma-workspace-data plasma-widgets-addons
   kwin-wayland kwin-x11 kwin-style-breeze
   # Display manager (replaces lightdm)
   sddm sddm-theme-breeze
@@ -743,8 +846,11 @@ DESKTOP_PLASMA_PACKAGES=(
 #
 # In addition, on physical NVIDIA boxes we install a gaming + workstation
 # userland (NVIDIA_PACKAGES_GAMING) — see comments on that array.
-NVIDIA_PACKAGES_OPEN=(nvidia-open-kernel-dkms nvidia-driver-libs nvidia-settings)
-NVIDIA_PACKAGES_PROP=(nvidia-driver nvidia-settings)
+NVIDIA_PACKAGES_OPEN=(
+  nvidia-open-kernel-dkms nvidia-driver-libs nvidia-settings
+  nvidia-smi nvidia-suspend-common libnvidia-egl-wayland1
+)
+NVIDIA_PACKAGES_PROP=(nvidia-driver nvidia-settings nvidia-suspend-common libnvidia-egl-wayland1)
 
 # Gaming + workstation userland for NVIDIA on physical hardware.
 # Requires i386 multiarch (enable_i386_arch); driver_packages_for()
@@ -775,6 +881,8 @@ NVIDIA_PACKAGES_PROP=(nvidia-driver nvidia-settings)
 #                                  --steam (you may prefer Flatpak).
 NVIDIA_PACKAGES_GAMING=(
   nvidia-driver-libs:i386
+  nvidia-vulkan-icd nvidia-vulkan-icd:i386
+  libnvidia-allocator1:i386
   libvulkan1 libvulkan1:i386
   mesa-vulkan-drivers mesa-vulkan-drivers:i386
   libgl1-mesa-dri:i386
@@ -885,73 +993,73 @@ enable_i386_arch() {
     || { warn "dpkg --add-architecture i386 failed"; return 1; }
 }
 
+reconcile_apt_sources() {
+  # Reconcile /etc/apt/sources.list.d/ without editing /etc/apt/sources.list
+  # or debian.sources in place:
+  #   • ensure-nonfree — adds ONLY missing contrib/non-free/non-free-firmware
+  #                      components to dotfiles-non-free.sources (or deletes it
+  #                      when base sources already cover them) + deduplicates
+  #                      redundant legacy .list / extrepo_*.sources files.
+  #   • dedupe-only    — heals any overlapping dotfiles-non-free.sources and
+  #                      retires duplicate legacy .list files without adding
+  #                      new repositories.
+  # Runs an unprivileged --check first (/etc/apt sources are 0644) so an
+  # already-clean host needs zero sudo calls.
+  local mode="${1:-dedupe-only}"
+  local reconciler="${SCRIPTS_DIR}/lib/apt-sources-reconcile.py"
+  if [[ ! -f "$reconciler" ]]; then
+    warn "apt-sources-reconcile.py missing at ${reconciler}"
+    return 1
+  fi
+
+  local codename="${VERSION_CODENAME:-}"
+  if [[ -z "$codename" ]]; then
+    codename="$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-}")"
+  fi
+  if [[ "$mode" == "ensure-nonfree" && -z "$codename" ]]; then
+    warn "could not determine Debian codename; refusing to write apt drop-in"
+    return 1
+  fi
+
+  local check_rc=0
+  /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc \
+    "$reconciler" --mode="$mode" --codename="$codename" --check >/dev/null 2>&1 \
+    || check_rc=$?
+  if (( check_rc == 0 )); then
+    if [[ "$mode" == "ensure-nonfree" ]]; then
+      ok "apt sources verified (non-free reconciled, zero duplicates)"
+    else
+      ok "apt sources verified (zero duplicate entries)"
+    fi
+    return 0
+  elif (( check_rc != 10 )); then
+    warn "apt source reconciliation check failed (rc=${check_rc})"
+    return 1
+  fi
+
+  log "Reconciling /etc/apt/sources.list.d/ (${mode}) …"
+  sudo /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc \
+    "$reconciler" --mode="$mode" --codename="$codename"
+}
+
 enable_nonfree() {
-  # Enable contrib + non-free + non-free-firmware as an additive
+  # Enable contrib + non-free + non-free-firmware as an additive, zero-overlap
   # deb822-format drop-in at /etc/apt/sources.list.d/dotfiles-non-free.sources.
   # Required for nvidia-driver and some firmware blobs.
   #
   # Why a drop-in instead of editing /etc/apt/sources.list in place:
   #   • Debian 13's installer can produce either legacy `.list` or modern
-  #     `.sources` (deb822) base files; the previous in-place sed only
-  #     handled both via two branches and was easy to break.
-  #   • A single drop-in is purely additive — apt reads sources.list AND
-  #     every *.sources file in sources.list.d/, so we never touch the
-  #     base config.  Removing the drop-in fully reverses the change.
-  #   • A typo can't wedge `apt update` for the base sources.
-  #
-  # SECURITY: the drop-in is owned by root (via sudo install) and is the
-  # only file we add.  No backups required since we never modify any
-  # existing apt source; a partial failure leaves the system in its
-  # original state.  Auto-prune of old *.bak.* (created by the previous
-  # in-place edit) keeps things tidy after upgrade.
+  #     `.sources` (deb822) base files; computing only the missing per-suite
+  #     components avoids `W: Target ... is configured multiple times` across
+  #     both http:// and https:// mirrors while never modifying base config.
+  #   • If base sources already provide contrib + non-free + non-free-firmware
+  #     for every suite, any stale dotfiles-non-free.sources is removed.
+  #   • Auto-prune of old *.bak.* (created by the previous in-place edit)
+  #     keeps things tidy after upgrade.
   sudo find /etc/apt -maxdepth 2 -name '*.bak.*' -mtime +30 -delete \
     2>/dev/null || true
 
-  local drop=/etc/apt/sources.list.d/dotfiles-non-free.sources
-  if [[ -f "$drop" ]] \
-     && grep -q 'non-free-firmware' "$drop" 2>/dev/null \
-     && grep -q 'non-free' "$drop" 2>/dev/null \
-     && grep -q 'contrib' "$drop" 2>/dev/null; then
-    ok "non-free drop-in already present at $drop"
-    return 0
-  fi
-
-  local codename
-  codename="${VERSION_CODENAME:-}"
-  if [[ -z "$codename" ]]; then
-    codename="$(. /etc/os-release && echo "${VERSION_CODENAME:-}")"
-  fi
-  if [[ -z "$codename" ]]; then
-    warn "could not determine Debian codename; refusing to write apt drop-in"
-    return 1
-  fi
-
-  log "Adding contrib/non-free/non-free-firmware drop-in: ${drop}"
-  # URIs use https://.  apt's signing (Signed-By:) already protects
-  # against tampering; https additionally hides which Debian packages
-  # you're installing from passive on-path observers (ISP, captive
-  # portal, coffee-shop wifi, etc.).  deb.debian.org and
-  # security.debian.org both have valid HTTPS certs.
-  sudo tee "$drop" >/dev/null <<EOF
-# Managed by local_setup.sh (enable_nonfree).
-# Adds contrib + non-free + non-free-firmware components additively, so
-# the base /etc/apt/sources.list (or /etc/apt/sources.list.d/debian.sources)
-# is never modified.  Remove this file to disable:
-#   sudo rm /etc/apt/sources.list.d/dotfiles-non-free.sources && sudo apt update
-Types: deb
-URIs: https://deb.debian.org/debian
-Suites: ${codename} ${codename}-updates
-Components: contrib non-free non-free-firmware
-Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
-
-Types: deb
-URIs: https://security.debian.org/debian-security
-Suites: ${codename}-security
-Components: contrib non-free non-free-firmware
-Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
-EOF
-  sudo chmod 0644 "$drop"
-  ok "non-free drop-in installed at $drop"
+  reconcile_apt_sources ensure-nonfree
 }
 
 driver_packages_for() {
@@ -960,6 +1068,22 @@ driver_packages_for() {
 
   case "$GPU_VENDOR" in
     nvidia)
+      # Ensure kernel headers for BOTH the latest kernel (linux-headers-amd64)
+      # and the currently running kernel (if still in apt) are installed so
+      # DKMS builds NVIDIA modules for every installed kernel before reboot.
+      local hdr_meta=""
+      case "$(uname -m)" in
+        x86_64|amd64)  hdr_meta="linux-headers-amd64" ;;
+        aarch64|arm64) hdr_meta="linux-headers-arm64" ;;
+      esac
+      if [[ -n "$hdr_meta" ]] && apt-cache show "$hdr_meta" >/dev/null 2>&1; then
+        pkgs+=("$hdr_meta")
+      fi
+      local run_hdr="linux-headers-$(uname -r)"
+      if ! dpkg -s "$run_hdr" >/dev/null 2>&1 && apt-cache show "$run_hdr" >/dev/null 2>&1; then
+        pkgs+=("$run_hdr")
+      fi
+
       local gen; gen="$(classify_nvidia_gen)"
       # On Turing+ we want the open-kernel module, but the package name
       # has churned across Debian releases.  If the apt index doesn't
@@ -1081,32 +1205,29 @@ install_mullvad() {
   dpkg -l mullvad-vpn     2>/dev/null | grep -q '^ii' || _need+=(mullvad-vpn)
   dpkg -l mullvad-browser 2>/dev/null | grep -q '^ii' || _need+=(mullvad-browser)
   if [[ ${#_need[@]} -eq 0 ]]; then
+    if [[ -f /etc/apt/sources.list.d/mullvad.list && -f /etc/apt/sources.list.d/mullvad.sources ]]; then
+      reconcile_apt_sources dedupe-only || true
+    fi
     ok "mullvad-vpn + mullvad-browser already installed"
     return 0
   fi
   log "Installing ${_need[*]} (Mullvad apt repo) …"
-  sudo install -d -m 0755 /etc/apt/keyrings
-  if ! sudo curl -fsSL https://repository.mullvad.net/deb/mullvad-keyring.asc \
-       -o /etc/apt/keyrings/mullvad-keyring.asc; then
+  local tmp_key
+  tmp_key="$(mktemp -t mullvad-keyring.XXXXXX.asc)"
+  # shellcheck disable=SC2064
+  trap "rm -f '$tmp_key'; trap - RETURN" RETURN
+  if ! curl --proto '=https' --tlsv1.2 -fsSL https://repository.mullvad.net/deb/mullvad-keyring.asc \
+       -o "$tmp_key"; then
     warn "could not fetch Mullvad keyring — skipping"
     return 1
   fi
 
-  # Verify fingerprint.  Use --with-colons so the format is stable
-  # across GPG versions.
-  #
-  # SECURITY: we require the keyring to contain EXACTLY ONE PRIMARY key
-  # matching our pin.  A multi-primary keyring during a rotation
-  # transition would otherwise let an attacker prepend a benign key
-  # with the expected fingerprint and append a second, malicious one.
-  #
-  # gpg --with-colons emits a `pub:` line per primary public-key block
-  # and `sub:` lines for subkeys (Mullvad's keyring legitimately has
-  # one primary + 2 subkeys), each followed by its own `fpr:` line.
-  # We track the most-recent block type and only collect `fpr:` lines
-  # that follow a `pub:`.
+  # Verify fingerprint BEFORE touching /etc/apt/keyrings/ (never write an
+  # unverified key live into /etc/apt/keyrings/).  Require EXACTLY ONE PRIMARY
+  # key matching our pin, then re-verify inside a root-only 0700 /run dir to
+  # close same-UID /tmp TOCTOU before atomically installing.
   local fps nkeys
-  fps="$(gpg --show-keys --with-colons /etc/apt/keyrings/mullvad-keyring.asc \
+  fps="$(gpg --show-keys --with-colons "$tmp_key" \
           2>/dev/null \
         | awk -F: '
               /^pub:/ {p=1; next}
@@ -1131,7 +1252,21 @@ install_mullvad() {
     err "  3. If Mullvad has NOT rotated, treat the mismatch as a"
     err "     compromise indicator: do not install, retry from a"
     err "     different network, and consider reporting to Mullvad."
-    sudo rm -f /etc/apt/keyrings/mullvad-keyring.asc
+    return 1
+  fi
+  if ! sudo bash -c '
+set -euo pipefail
+src="$1"; want="$2"
+d="$(mktemp -d /run/dotfiles-keyring.XXXXXX)"
+trap "rm -rf \"\$d\"" EXIT
+chmod 0700 "$d"
+cp -- "$src" "$d/keyring"
+fps="$(gpg --show-keys --with-colons "$d/keyring" 2>/dev/null | awk -F: "/^pub:/ {p=1; next} /^sub:/ {p=0} /^fpr:/ && p {print \$10; p=0}")"
+nkeys="$(printf "%s\n" "$fps" | grep -c .)"
+[[ "$nkeys" -eq 1 && "$fps" == "$want" ]]
+install -D -m 0644 -o root -g root "$d/keyring" /etc/apt/keyrings/mullvad-keyring.asc
+' _ "$tmp_key" "$MULLVAD_KEY_FINGERPRINT"; then
+    err "Mullvad keyring root staging/fingerprint check failed — refusing to install."
     return 1
   fi
   ok "Mullvad keyring verified (1 key, fingerprint $MULLVAD_KEY_FINGERPRINT)"
@@ -1139,8 +1274,19 @@ install_mullvad() {
   local arch codename
   arch="$(dpkg --print-architecture)"
   codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
-  echo "deb [signed-by=/etc/apt/keyrings/mullvad-keyring.asc arch=${arch}] https://repository.mullvad.net/deb/stable ${codename} main" \
-    | sudo tee /etc/apt/sources.list.d/mullvad.list > /dev/null
+  # Use deb822 .sources and drop any legacy .list so apt never sees
+  # duplicate Mullvad repo entries.
+  sudo rm -f /etc/apt/sources.list.d/mullvad.list
+  cat <<EOF | sudo tee /etc/apt/sources.list.d/mullvad.sources > /dev/null
+Types: deb
+URIs: https://repository.mullvad.net/deb/stable
+Suites: ${codename}
+Components: main
+Architectures: ${arch}
+Signed-By: /etc/apt/keyrings/mullvad-keyring.asc
+EOF
+  sudo chmod 0644 /etc/apt/sources.list.d/mullvad.sources
+  reconcile_apt_sources dedupe-only || true
   sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq \
        >"${LOG_DIR}/apt_mullvad_update.log" 2>&1 \
     || { warn "apt update failed after adding Mullvad repo"; return 1; }
@@ -1164,7 +1310,7 @@ install_mullvad() {
 # Update this constant when LibreWolf rotates their key.
 # Override at runtime:
 #   LIBREWOLF_KEY_FINGERPRINT=<new-fp> ./local_setup.sh install
-LIBREWOLF_KEY_FINGERPRINT="${LIBREWOLF_KEY_FINGERPRINT:-662E3CDD6FE329002E5A38F18EF6A6B8C61F4A09}"
+LIBREWOLF_KEY_FINGERPRINT="${LIBREWOLF_KEY_FINGERPRINT:-662E3CDD6FE329002D0CA5BB40339DD82B12EF16}"
 LIBREWOLF_KEY_URL_DOC="https://librewolf.net/installation/debian/"
 
 install_papirus_folders() {
@@ -1195,7 +1341,7 @@ install_papirus_folders() {
   local tmp
   tmp="$(mktemp -t papirus-folders.XXXXXX.sh)"   # mktemp -t = no predictable name
   # shellcheck disable=SC2064  # intentional early-binding of $tmp
-  trap "rm -f '$tmp'" RETURN
+  trap "rm -f '$tmp'; trap - RETURN" RETURN
   if ! curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tmp"; then
     warn "could not fetch papirus-folders from GitHub — skipping"
     return 1
@@ -1212,7 +1358,22 @@ install_papirus_folders() {
     err "  in the same commit; do NOT just bump sha256."
     return 1
   fi
-  sudo install -m 755 "$tmp" /usr/local/bin/papirus-folders
+  # Stage into a root-only 0700 /run directory and re-verify the pinned SHA-256
+  # as root before installing into /usr/local/bin (closes same-UID /tmp TOCTOU).
+  if ! sudo bash -c '
+set -euo pipefail
+src="$1"
+want_sha="$2"
+d="$(mktemp -d /run/dotfiles-papirus.XXXXXX)"
+trap "rm -rf \"\$d\"" EXIT
+chmod 0700 "$d"
+cp -- "$src" "$d/papirus-folders"
+printf "%s  %s\n" "$want_sha" "$d/papirus-folders" | sha256sum --check --quiet >/dev/null
+install -m 0755 -o root -g root "$d/papirus-folders" /usr/local/bin/papirus-folders
+' _ "$tmp" "$sha256"; then
+    err "papirus-folders root staging/checksum verification failed — refusing to install."
+    return 1
+  fi
   if have papirus-folders; then
     ok "papirus-folders installed (/usr/local/bin)"
   else
@@ -1230,19 +1391,25 @@ install_librewolf() {
   # - signed-by= scoping limits apt trust to this repo only.
   # - Mismatch aborts with NO state written.
   if dpkg -l librewolf 2>/dev/null | grep -q '^ii'; then
+    if [[ -f /etc/apt/sources.list.d/librewolf.list ]]; then
+      reconcile_apt_sources dedupe-only || true
+    fi
     ok "librewolf already installed"
     return 0
   fi
   log "Installing LibreWolf (apt repo) …"
-  sudo install -d -m 0755 /etc/apt/keyrings
-  if ! sudo curl -fsSL https://deb.librewolf.net/keyring.gpg \
-       -o /etc/apt/keyrings/librewolf.gpg; then
+  local tmp_key
+  tmp_key="$(mktemp -t librewolf-keyring.XXXXXX.gpg)"
+  # shellcheck disable=SC2064
+  trap "rm -f '$tmp_key'; trap - RETURN" RETURN
+  if ! curl --proto '=https' --tlsv1.2 -fsSL https://repo.librewolf.net/keyring.gpg \
+       -o "$tmp_key"; then
     warn "could not fetch LibreWolf keyring — skipping"
     return 1
   fi
 
   local fps nkeys
-  fps="$(gpg --show-keys --with-colons /etc/apt/keyrings/librewolf.gpg \
+  fps="$(gpg --show-keys --with-colons "$tmp_key" \
           2>/dev/null \
         | awk -F: '
               /^pub:/ {p=1; next}
@@ -1265,16 +1432,40 @@ install_librewolf() {
     err "     in local_setup.sh (or set the env var) and re-run."
     err "  3. If LibreWolf has NOT rotated, treat the mismatch as suspicious"
     err "     and retry from a different network before bypassing."
-    sudo rm -f /etc/apt/keyrings/librewolf.gpg
+    return 1
+  fi
+  if ! sudo bash -c '
+set -euo pipefail
+src="$1"; want="$2"
+d="$(mktemp -d /run/dotfiles-keyring.XXXXXX)"
+trap "rm -rf \"\$d\"" EXIT
+chmod 0700 "$d"
+cp -- "$src" "$d/keyring"
+fps="$(gpg --show-keys --with-colons "$d/keyring" 2>/dev/null | awk -F: "/^pub:/ {p=1; next} /^sub:/ {p=0} /^fpr:/ && p {print \$10; p=0}")"
+nkeys="$(printf "%s\n" "$fps" | grep -c .)"
+[[ "$nkeys" -eq 1 && "$fps" == "$want" ]]
+install -D -m 0644 -o root -g root "$d/keyring" /etc/apt/keyrings/librewolf.gpg
+' _ "$tmp_key" "$LIBREWOLF_KEY_FINGERPRINT"; then
+    err "LibreWolf keyring root staging/fingerprint check failed — refusing to install."
     return 1
   fi
   ok "LibreWolf keyring verified (1 key, fingerprint $LIBREWOLF_KEY_FINGERPRINT)"
 
-  local arch codename
+  local arch
   arch="$(dpkg --print-architecture)"
-  codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
-  echo "deb [arch=${arch} signed-by=/etc/apt/keyrings/librewolf.gpg] https://deb.librewolf.net ${codename} main" \
-    | sudo tee /etc/apt/sources.list.d/librewolf.list > /dev/null
+  # Use deb822 .sources and drop any legacy .list so apt never sees
+  # duplicate LibreWolf repo entries (including alongside extrepo_librewolf.sources).
+  sudo rm -f /etc/apt/sources.list.d/librewolf.list
+  cat <<EOF | sudo tee /etc/apt/sources.list.d/librewolf.sources > /dev/null
+Types: deb
+URIs: https://repo.librewolf.net
+Suites: librewolf
+Components: main
+Architectures: ${arch}
+Signed-By: /etc/apt/keyrings/librewolf.gpg
+EOF
+  sudo chmod 0644 /etc/apt/sources.list.d/librewolf.sources
+  reconcile_apt_sources dedupe-only || true
   sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq \
        >"${LOG_DIR}/apt_librewolf_update.log" 2>&1 \
     || { warn "apt update failed after adding LibreWolf repo"; return 1; }
@@ -1309,6 +1500,19 @@ add_nvidia_modeset() {
   if [[ ! -f "$grub" ]]; then
     warn "$grub not found — skipping nvidia-drm.modeset=1"
     return 0
+  fi
+  # Also write /etc/modprobe.d/nvidia-modeset.conf covering all Debian
+  # NVIDIA DRM module aliases so modeset=1 + fbdev=1 apply reliably even
+  # when GRUB cmdline wasn't regenerated or uses aliased module names.
+  local mconf=/etc/modprobe.d/nvidia-modeset.conf
+  if ! sudo test -f "$mconf" \
+     || ! sudo grep -q 'nvidia-current-open-drm.*fbdev=1' "$mconf" 2>/dev/null; then
+    cat <<'EOF' | sudo install -m 0644 /dev/stdin "$mconf"
+options nvidia_drm modeset=1 fbdev=1
+options nvidia-current-drm modeset=1 fbdev=1
+options nvidia-current-open-drm modeset=1 fbdev=1
+EOF
+    ok "wrote $mconf (modeset=1 fbdev=1 across nvidia DRM module aliases)"
   fi
   if sudo grep -q 'nvidia-drm\.modeset=1' "$grub"; then
     ok "nvidia-drm.modeset=1 already present in $grub"
@@ -1376,7 +1580,24 @@ add_nvidia_early_kms() {
     warn "$mods not found — skipping early-KMS"
     return 0
   fi
-  local want=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)
+  # Debian 13's initramfs-tools delegates module copying to dracut-install -o -m,
+  # which matches real `.ko` filenames.  Match the active module flavor in
+  # /etc/modprobe.d/nvidia.conf when present so we never probe both conflicting
+  # flavors (`nvidia-current` + `nvidia-current-open`) during early KMS.
+  local want=()
+  if [[ -r /etc/modprobe.d/nvidia.conf ]] \
+     && grep -q 'nvidia-current-open' /etc/modprobe.d/nvidia.conf 2>/dev/null; then
+    want=(nvidia-current-open nvidia-current-open-modeset nvidia-current-open-uvm nvidia-current-open-drm)
+  elif [[ -r /etc/modprobe.d/nvidia.conf ]] \
+       && grep -q 'nvidia-current' /etc/modprobe.d/nvidia.conf 2>/dev/null; then
+    want=(nvidia-current nvidia-current-modeset nvidia-current-uvm nvidia-current-drm)
+  else
+    want=(
+      nvidia-current-open nvidia-current-open-modeset nvidia-current-open-uvm nvidia-current-open-drm
+      nvidia-current nvidia-current-modeset nvidia-current-uvm nvidia-current-drm
+      nvidia nvidia_modeset nvidia_uvm nvidia_drm
+    )
+  fi
   local missing=() m
   for m in "${want[@]}"; do
     if ! sudo grep -qE "^[[:space:]]*${m}([[:space:]]|$)" "$mods"; then
@@ -1403,23 +1624,42 @@ add_nvidia_early_kms() {
 
 add_nvidia_pm_options() {
   # Drop a modprobe.d file telling the nvidia kernel module to preserve
-  # video memory across suspend/resume.  Without this, Wayland sessions
-  # often resume with corrupted textures or fail to repaint.  Then
-  # enable Debian's three companion systemd units (shipped by the
-  # nvidia-driver package but not enabled by default) that wire into
-  # systemd-suspend to do the actual save/restore.  Plasma-only gate.
+  # video memory across suspend/resume, backed by /var/tmp instead of
+  # /tmp (tmpfs) so high-VRAM cards (e.g. 12 GB RTX 3080 Ti) never OOM
+  # tmpfs during suspend.  Cover all Debian module names (`nvidia`,
+  # `nvidia-current`, `nvidia-current-open`).
   local conf=/etc/modprobe.d/nvidia-power-management.conf
   if sudo test -f "$conf" \
-     && sudo grep -q 'NVreg_PreserveVideoMemoryAllocations=1' "$conf"; then
-    ok "nvidia PreserveVideoMemoryAllocations already set in $conf"
+     && sudo grep -q 'NVreg_PreserveVideoMemoryAllocations=1' "$conf" \
+     && sudo grep -q 'NVreg_TemporaryFilePath=/var/tmp' "$conf" \
+     && sudo grep -q 'nvidia-current-open' "$conf"; then
+    ok "nvidia PreserveVideoMemoryAllocations + /var/tmp already set in $conf"
   else
     log "Writing $conf"
-    printf 'options nvidia NVreg_PreserveVideoMemoryAllocations=1\n' \
-      | sudo install -m 0644 /dev/stdin "$conf"
+    cat <<'EOF' | sudo install -m 0644 /dev/stdin "$conf"
+options nvidia NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp
+options nvidia-current NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp
+options nvidia-current-open NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp
+EOF
     ok "wrote $conf — reboot required to take effect"
     sudo update-initramfs -u >"${LOG_DIR}/update-initramfs-pm.log" 2>&1 \
       || warn "update-initramfs failed — see ${LOG_DIR}/update-initramfs-pm.log"
   fi
+  # Debian 13 (systemd 257) freezes user sessions by default during sleep,
+  # which deadlocks NVIDIA's PreserveVideoMemoryAllocations VRAM dump on
+  # Wayland.  Disable session freezing on the sleep units.
+  local su
+  for su in systemd-suspend.service systemd-hibernate.service \
+            systemd-suspend-then-hibernate.service systemd-hybrid-sleep.service; do
+    local drop="/etc/systemd/system/${su}.d/nvidia-no-freeze.conf"
+    if ! sudo test -f "$drop" 2>/dev/null; then
+      sudo install -d -m 0755 "$(dirname "$drop")"
+      printf '[Service]\nEnvironment=SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=false\n' \
+        | sudo install -m 0644 /dev/stdin "$drop"
+    fi
+  done
+  sudo systemctl daemon-reload >/dev/null 2>&1 || true
+  ok "systemd sleep units configured (SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=false)"
   # Enable the three nvidia suspend/resume/hibernate units that pair
   # with the PreserveVideoMemoryAllocations option.  Each is independent
   # and silently absent on older driver packages; tolerate missing units.
@@ -1517,6 +1757,17 @@ enable_plasma_explicit_sync() {
     return 1
   fi
   local f="${HOME}/.config/kwinrc"
+  # NVIDIA added Wayland explicit-sync (linux-drm-syncobj-v1) in driver 555.
+  # On 550.xx drivers, omit/delete EnableExplicitSync rather than writing true.
+  if [[ -r /proc/driver/nvidia/version ]]; then
+    local nv_major
+    nv_major="$(grep -oE 'Kernel Module[[:space:]]+[0-9]+' /proc/driver/nvidia/version | awk '{print $NF}' | head -n1 || true)"
+    if [[ -n "$nv_major" ]] && (( nv_major < 555 )); then
+      kwriteconfig6 --file "$f" --group Wayland --key EnableExplicitSync --delete 2>/dev/null || true
+      log "NVIDIA driver ${nv_major} (< 555) — skipping EnableExplicitSync"
+      return 0
+    fi
+  fi
   # Guarded (not bare): called under `|| warn`, which suppresses set -e —
   # an unguarded failure would fall through and print ok for a key that
   # was never written.
@@ -1529,8 +1780,49 @@ enable_plasma_explicit_sync() {
   fi
 }
 
+install_nvidia_open_dkms_compat() {
+  # Deploy DKMS build-dir compatibility shim for Debian 13 Linux 6.12.100+
+  # (`6.12.117+deb13`, `6.12.121+deb13`, …) where `pci_resize_resource()` took
+  # a 4th `exclude_bars` parameter while `nvidia-open-kernel-dkms` 550.163.01-2
+  # calls it with 3 arguments.  Runs BEFORE `apt_install` so any half-configured
+  # `nvidia-open-kernel-dkms` package from an earlier failed run heals cleanly.
+  local compat_src="${DOTFILES_DIR}/system/usr/local/lib/dotfiles/nvidia-open-dkms-compat.sh"
+  local dkms_src="${DOTFILES_DIR}/system/etc/dkms/nvidia-current-open.conf"
+  if [[ -f "$compat_src" && -f "$dkms_src" ]]; then
+    sudo install -D -m 0755 -o root -g root "$compat_src" \
+      /usr/local/lib/dotfiles/nvidia-open-dkms-compat.sh
+    sudo install -D -m 0644 -o root -g root "$dkms_src" \
+      /etc/dkms/nvidia-current-open.conf
+    ok "/etc/dkms/nvidia-current-open.conf (Linux 6.12.100+ pci_resize_resource compat shim)"
+  else
+    warn "NVIDIA DKMS compat shim sources missing under ${DOTFILES_DIR}/system/"
+    return 0
+  fi
+
+  local st
+  st="$(dpkg-query -W -f='${Status}\n' nvidia-open-kernel-dkms 2>/dev/null || true)"
+  if [[ -n "$st" && "$st" != "install ok installed" \
+        && "$st" != "unknown ok not-installed" \
+        && "$st" != "deinstall ok config-files" ]]; then
+    log "Healing half-configured nvidia-open-kernel-dkms (${st}) via dpkg --configure -a …"
+    if sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a \
+         >"${LOG_DIR}/dpkg_heal_nvidia.log" 2>&1; then
+      ok "nvidia-open-kernel-dkms healed and configured cleanly"
+    else
+      tail -30 "${LOG_DIR}/dpkg_heal_nvidia.log"
+      err "dpkg --configure -a failed — see ${LOG_DIR}/dpkg_heal_nvidia.log"
+      return 1
+    fi
+  fi
+}
+
 install_phase() {
   ensure_sudo
+  # Install the NVIDIA open DKMS compat shim BEFORE any apt-get call so
+  # half-configured nvidia-open-kernel-dkms packages heal immediately.
+  if [[ "$GPU_VENDOR" == "nvidia" && "$VIRT_TYPE" == "physical" && "$NO_DRIVERS" != 1 ]]; then
+    install_nvidia_open_dkms_compat || die "failed to heal nvidia-open-kernel-dkms"
+  fi
   # Enable non-free / non-free-firmware on any physical machine.
   # Multiple consumers depend on it being on:
   #   • NVIDIA      — nvidia-driver, nvidia-open-kernel-dkms (non-free)
@@ -1548,6 +1840,8 @@ install_phase() {
   # producing a much more confusing error.
   if [[ "$VIRT_TYPE" == "physical" ]]; then
     enable_nonfree || die "enable_nonfree failed — refusing to proceed"
+  else
+    reconcile_apt_sources dedupe-only || warn "(apt source deduplication had warnings)"
   fi
   if [[ "$GPU_VENDOR" == "nvidia" && "$VIRT_TYPE" == "physical" ]]; then
     # i386 must be enabled BEFORE apt_update so the package index
@@ -1557,18 +1851,44 @@ install_phase() {
     enable_i386_arch
   fi
   apt_update
+  if [[ "$DESKTOP" == "headless" ]]; then
+    apt_install "headless base" "${HEADLESS_PACKAGES[@]}"
+    if [[ "${DEV_SERVER:-0}" == 1 ]]; then
+      apt_install "dev-server toolchain" "${DEV_SERVER_PACKAGES[@]}"
+    fi
+    ensure_user_groups
+    ok "headless install phase complete (zero X11/Wayland GUI packages installed)"
+    return 0
+  fi
   apt_install "base" "${BASE_PACKAGES[@]}"
 
   # Desktop-stack packages — picked by $DESKTOP (default i3).
-  #   • i3      → X11 stack (xorg, i3, polybar, picom, lightdm, …)
-  #   • plasma  → KDE Plasma 6 Wayland stack (plasma-desktop, kwin-
-  #               wayland, sddm, pipewire, xwayland, …)
+  #   • i3       → X11 stack (xorg, i3, polybar, picom, lightdm, …)
+  #   • plasma   → KDE Plasma 6 Wayland stack (plasma-desktop, kwin-
+  #                wayland, sddm, pipewire, xwayland, …)
+  #   • headless → handled above (no GUI desktop packages)
   # apt's Conflicts/Replaces handles the pulseaudio→pipewire swap on
   # the plasma path; no manual purge needed.
   case "$DESKTOP" in
     i3)     apt_install "desktop (i3)"     "${DESKTOP_I3_PACKAGES[@]}" ;;
-    plasma) apt_install "desktop (plasma)" "${DESKTOP_PLASMA_PACKAGES[@]}" ;;
-    *)      die "Unknown DESKTOP=$DESKTOP (expected i3 or plasma)" ;;
+    plasma)
+      apt_install "desktop (plasma)" "${DESKTOP_PLASMA_PACKAGES[@]}"
+      # Conky is strictly i3-only: Plasma uses the native securitypanel widget
+      # (backed by pure-Python telemetry under ~/.config/conky/*.py).  Purge
+      # any pre-existing conky package so KDE fallback session restore can
+      # never spawn an XWayland conky window on reboot.
+      pkill -u "${UID:-$(id -u)}" -x conky 2>/dev/null || true
+      if dpkg -l conky-all conky-std conky 2>/dev/null | grep -q '^ii'; then
+        log "Purging legacy conky package on Plasma (i3-only; Plasma uses securitypanel widget) …"
+        if sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y conky-all conky-std conky \
+             >"${LOG_DIR}/apt_purge_conky.log" 2>&1; then
+          ok "purged conky package (Plasma uses native securitypanel widget)"
+        else
+          warn "could not purge conky package — see ${LOG_DIR}/apt_purge_conky.log"
+        fi
+      fi
+      ;;
+    *)      die "Unknown DESKTOP=$DESKTOP (expected i3, plasma, or headless)" ;;
   esac
 
   # Mullvad VPN + Mullvad Browser — best-effort; warnings surface but
@@ -1610,6 +1930,31 @@ install_phase() {
       add_nvidia_fbdev
       add_nvidia_early_kms
       add_nvidia_pm_options
+    fi
+    # Ensure GLX/NVIDIA alternatives point to /usr/lib/nvidia so modprobe
+    # blacklists and aliases stay active, then rebuild DKMS + all initrds.
+    if [[ -d /usr/lib/nvidia && -e /etc/alternatives/glx ]] \
+       && [[ "$(readlink -f /etc/alternatives/glx 2>/dev/null || true)" != *nvidia* ]]; then
+      sudo update-alternatives --quiet --set glx /usr/lib/nvidia 2>/dev/null || true
+      sudo ldconfig 2>/dev/null || true
+      ok "set glx alternative → /usr/lib/nvidia"
+    fi
+    if command -v dkms >/dev/null 2>&1 || [[ -x /usr/sbin/dkms ]]; then
+      log "Running dkms autoinstall across installed kernels …"
+      sudo /usr/sbin/dkms autoinstall >"${LOG_DIR}/dkms_autoinstall.log" 2>&1 \
+        || warn "dkms autoinstall reported warnings — check \`dkms status\` (${LOG_DIR}/dkms_autoinstall.log)"
+    fi
+    log "Refreshing initramfs for all installed kernels …"
+    sudo update-initramfs -u -k all >"${LOG_DIR}/update-initramfs-all.log" 2>&1 \
+      || warn "update-initramfs -u -k all reported warnings — see ${LOG_DIR}/update-initramfs-all.log"
+    local newest_initrd
+    newest_initrd="$(ls -1 /boot/initrd.img-* 2>/dev/null | sort -V | tail -n1 || true)"
+    if [[ -n "$newest_initrd" ]] && command -v lsinitramfs >/dev/null 2>&1; then
+      if { sudo lsinitramfs "$newest_initrd" 2>/dev/null || true; } | grep -qE 'nvidia(-current(-open)?)?\.ko'; then
+        ok "verified NVIDIA kernel modules embedded in ${newest_initrd}"
+      else
+        warn "NVIDIA kernel modules NOT found in ${newest_initrd} — DO NOT REBOOT until \`dkms status\` shows installed for the newest kernel!"
+      fi
     fi
   fi
 
@@ -1841,7 +2186,7 @@ enable_power_services() {
   # install on that machine — these dotfiles are opinionated about TLP.
   if [[ "$VIRT_TYPE" != "physical" ]]; then
     log "Skipping TLP enable — not a physical machine"
-  else
+  elif is_laptop_chassis || [[ -f "${HOME}/.config/dotfiles-local/allow-desktop-tlp" ]]; then
     if dpkg -l power-profiles-daemon 2>/dev/null | grep -q '^ii'; then
       log "Removing power-profiles-daemon (conflicts with TLP) …"
       sudo systemctl disable --now power-profiles-daemon \
@@ -1852,16 +2197,29 @@ enable_power_services() {
     fi
     if dpkg -l tlp 2>/dev/null | grep -q '^ii'; then
       sudo systemctl enable --now tlp >/dev/null 2>&1 \
-        && ok "tlp enabled (power management active)" \
+        && ok "tlp enabled (laptop power management active)" \
         || warn "tlp enable failed — check \`systemctl status tlp\`"
     fi
+  else
+    if systemctl is-enabled tlp >/dev/null 2>&1 || systemctl is-active tlp >/dev/null 2>&1; then
+      sudo systemctl disable --now tlp >/dev/null 2>&1 || true
+      ok "desktop chassis — disabled laptop tlp daemon (prevents USB/PCIe autosuspend)"
+    else
+      log "desktop chassis — leaving laptop tlp disabled"
+    fi
   fi
-  # thermald — Intel-only; only present in apt graph when detect_cpu
-  # said "intel" AND we're physical, so the dpkg gate is sufficient.
-  if dpkg -l thermald 2>/dev/null | grep -q '^ii'; then
-    sudo systemctl enable --now thermald >/dev/null 2>&1 \
-      && ok "thermald enabled (Intel thermal protection active)" \
-      || warn "thermald enable failed — check \`systemctl status thermald\`"
+  # thermald — Intel-only thermal daemon.  Universal ISOs may ship the package
+  # on disk even on AMD hosts, so explicitly check CPU_VENDOR=intel and disable
+  # it on non-Intel CPUs.
+  if [[ "$VIRT_TYPE" == "physical" && "$CPU_VENDOR" == "intel" ]]; then
+    if dpkg -l thermald 2>/dev/null | grep -q '^ii'; then
+      sudo systemctl enable --now thermald >/dev/null 2>&1 \
+        && ok "thermald enabled (Intel thermal protection active)" \
+        || warn "thermald enable failed — check \`systemctl status thermald\`"
+    fi
+  elif systemctl is-enabled thermald >/dev/null 2>&1 || systemctl is-active thermald >/dev/null 2>&1; then
+    sudo systemctl disable --now thermald >/dev/null 2>&1 || true
+    ok "non-Intel CPU (${CPU_VENDOR}) — disabled Intel-only thermald"
   fi
 }
 
@@ -1922,6 +2280,58 @@ CONFIG_MAP_I3=(
 # every deploy.  Keep this empty unless a future plasma config lives
 # in a dotfiles-exclusive subdirectory.
 CONFIG_MAP_PLASMA=()
+
+# Headless / dev-server path — shell + security telemetry engine only
+# (zero GUI/X11 configs like alacritty, wallpaper, rofi, dunst, polybar).
+CONFIG_MAP_HEADLESS=(
+  "tmux:.config/tmux"
+  "nvim:.config/nvim"
+  "starship:.config/starship"
+  "conky:.config/conky"
+)
+
+# Install the interactive terminal security console (`sectop` / `secpanel`)
+# and provenance-verified boot auto-baseliner (`auto_baseline.py` + user
+# systemd unit) across ALL install roles (Plasma, i3, headless, dev-server,
+# minimal).
+install_sectop_and_autobaseline() {
+  mkdir -p "${HOME}/.local/bin" "${HOME}/.local/share/dotfiles/securitypanel"
+  if [[ -f "${HOME}/.config/conky/sectop.py" ]]; then
+    chmod 0755 "${HOME}/.config/conky/sectop.py" 2>/dev/null || true
+    ln -sf "../../.config/conky/sectop.py" "${HOME}/.local/bin/sectop"
+    ln -sf "../../.config/conky/sectop.py" "${HOME}/.local/bin/secpanel"
+    ok ".local/bin/sectop + secpanel (btop-style live security console)"
+  fi
+  if [[ -f "${SCRIPTS_DIR}/sandbox-run.sh" ]]; then
+    install -D -m 0755 "${SCRIPTS_DIR}/sandbox-run.sh" "${HOME}/.local/share/dotfiles/sandbox-run.sh"
+    ln -sf "../share/dotfiles/sandbox-run.sh" "${HOME}/.local/bin/dotfiles-sandbox"
+    ln -sf "../share/dotfiles/sandbox-run.sh" "${HOME}/.local/bin/sbx"
+    ok ".local/bin/dotfiles-sandbox + sbx (Bubblewrap credential/persistence sandbox)"
+  fi
+  if [[ -f "${SCRIPTS_DIR}/notes-ctl.sh" ]]; then
+    install -D -m 0755 "${SCRIPTS_DIR}/notes-ctl.sh" "${HOME}/.local/share/dotfiles/notes-ctl.sh"
+    ln -sf "../share/dotfiles/notes-ctl.sh" "${HOME}/.local/bin/notes"
+    ln -sf "../share/dotfiles/notes-ctl.sh" "${HOME}/.local/bin/cybernotes"
+    if [[ "$HOME" != "/etc/skel" ]]; then
+      "${HOME}/.local/bin/notes" --init-only >/dev/null 2>&1 || true
+    fi
+    ok ".local/bin/notes + cybernotes (0600 Markdown sticky notes CLI)"
+  fi
+  local ab_src="${DOTFILES_DIR}/plasma/securitypanel/auto_baseline.py"
+  local ab_dst="${HOME}/.local/share/dotfiles/securitypanel/auto_baseline.py"
+  if [[ -f "$ab_src" ]]; then
+    install -D -m 0755 "$ab_src" "$ab_dst"
+    ok ".local/share/dotfiles/securitypanel/auto_baseline.py"
+  fi
+  local ab_unit="dotfiles-auto-baseline.service"
+  local ab_unit_src="${DOTFILES_DIR}/plasma/securitypanel/${ab_unit}"
+  if [[ -f "$ab_unit_src" ]]; then
+    deploy_templated_file "$ab_unit_src" "${HOME}/.config/systemd/user/${ab_unit}" 0644
+    local def_wants="${HOME}/.config/systemd/user/default.target.wants"
+    mkdir -p "$def_wants"
+    ln -sf "../${ab_unit}" "${def_wants}/${ab_unit}"
+  fi
+}
 
 deploy_one() {
   local src_name="$1" dest_rel="$2"
@@ -2230,21 +2640,30 @@ _conky_relaunch() {
 deploy_templated_file() {
   local src="$1" dest="$2" mode="${3:-0644}"
   [[ -f "$src" ]] || return 0
-  local tmp; tmp="$(mktemp)" || die "mktemp failed for $src"
-  # shellcheck disable=SC2064
-  trap "rm -f '$tmp'" RETURN
-  HOME="$HOME" TPL_IN="$src" DOTFILES_REPO="$SCRIPT_DIR" python3 -c '
-import os, sys
-sys.stdout.write(
-    open(os.environ["TPL_IN"]).read()
-    .replace("@HOME@", os.environ["HOME"])
-    .replace("@DOTFILES_REPO@", os.environ.get("DOTFILES_REPO", ""))
-)
-' > "$tmp" \
-    || die "template substitution failed for $src"
   if [[ "$dest" == /etc/* ]]; then
-    sudo install -D -m "$mode" "$tmp" "$dest"
+    # Stream directly into root `install /dev/stdin` with isolated Python (-I)
+    # so root-owned /etc/* configs are never staged through user-owned /tmp.
+    /usr/bin/python3 -I -c '
+import sys
+src, home, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src, "r", encoding="utf-8") as fh:
+    data = fh.read()
+sys.stdout.write(data.replace("@HOME@", home).replace("@DOTFILES_REPO@", repo))
+' "$src" "$HOME" "$SCRIPT_DIR" \
+      | sudo install -D -m "$mode" -o root -g root /dev/stdin "$dest" \
+      || die "template substitution/install failed for $src -> $dest"
   else
+    local tmp; tmp="$(mktemp)" || die "mktemp failed for $src"
+    # shellcheck disable=SC2064
+    trap "rm -f '$tmp'; trap - RETURN" RETURN
+    /usr/bin/python3 -I -c '
+import sys
+src, home, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src, "r", encoding="utf-8") as fh:
+    data = fh.read()
+sys.stdout.write(data.replace("@HOME@", home).replace("@DOTFILES_REPO@", repo))
+' "$src" "$HOME" "$SCRIPT_DIR" > "$tmp" \
+      || die "template substitution failed for $src"
     install -D -m "$mode" "$tmp" "$dest"
   fi
   ok "$dest (templated for \$HOME)"
@@ -2313,6 +2732,7 @@ sp_shell_up() {
   # if no unit is given (session was down — nothing to bring up).
   local u="${1:-}"
   if [[ -z "$u" ]]; then return 0; fi
+  systemctl --user reset-failed "$u" 2>/dev/null || true
   systemctl --user start "$u" 2>/dev/null || true
   local _i
   for _i in $(seq 1 60); do
@@ -2327,15 +2747,14 @@ sp_shell_up() {
 }
 
 sp_screenshot() {
-  # Full-screen shot to $1.  Wayland → spectacle (kde-spectacle, in
-  # DESKTOP_PLASMA_PACKAGES); X11 fallback → ImageMagick import
-  # (KWin X11 composites to root, so `import -window root` IS the
-  # composited output).
+  # Full-screen shot to $1.  Wayland → spectacle (`-b -n -f -o`). Never
+  # fall back to X11 `import` on a Wayland session (captures black/Xwayland).
   local out="$1"
-  if [[ -n "${WAYLAND_DISPLAY:-}" ]] && have spectacle; then
-    if spectacle --backend screen --output "$out" 2>/dev/null; then
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    if have spectacle && spectacle -b -n -f -o "$out" 2>/dev/null; then
       return 0
     fi
+    return 1
   fi
   if [[ -n "${DISPLAY:-}" ]] && have import; then
     if import -window root "$out" 2>/dev/null; then
@@ -2346,18 +2765,257 @@ sp_screenshot() {
 }
 
 sp_unlock() {
-  # Best-effort ksmserver unlock before shots (a locked screen would
-  # show in the diff and poison the grid-step analysis).
-  local q
+  # Best-effort ksmserver unlock before shots ONLY if currently active.
+  # Never pkill kscreenlocker_greet directly (can break PAM/logind lock state).
+  local q active=""
   for q in qdbus6 qdbus-qt6 qdbus; do
     if have "$q"; then
-      "$q" org.kde.ksmserver /ScreenSaver SetActive false 2>/dev/null || true
+      active="$("$q" org.freedesktop.ScreenSaver /ScreenSaver GetActive 2>/dev/null || true)"
+      if [[ "$active" == "true" ]]; then
+        "$q" org.kde.ksmserver /ScreenSaver SetActive false 2>/dev/null || true
+        sleep 2
+      fi
       break
     fi
   done
-  pkill -x kscreenlocker_greet 2>/dev/null || true
-  sleep 3
   return 0
+}
+
+install_cybernotes_widget() {
+  # Deploy the theme-native org.dotfiles.cybernotes Plasma 6 sticky-note widget
+  # (backed by KDE's pure-C++ NoteManager + ~/.local/share/plasma_notes 0700).
+  local src="${DOTFILES_DIR}/plasma/plasmoids/org.dotfiles.cybernotes"
+  local dest="${HOME}/.local/share/plasma/plasmoids/org.dotfiles.cybernotes"
+  [[ -d "$src" ]] || return 0
+
+  # Ensure KDE's plasma-widgets-addons (provides org.kde.plasma.private.notes
+  # C++ NoteManager for live 2-way ~/.local/share/plasma_notes sync) is present
+  # on existing machines running `./local_setup.sh deploy --plasma`.
+  local pkg_installed_now=0
+  if [[ "$HOME" != "/etc/skel" ]] && ! dpkg -s plasma-widgets-addons >/dev/null 2>&1; then
+    log "Installing plasma-widgets-addons (org.kde.plasma.private.notes backend for Cyber Notes) …"
+    if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y plasma-widgets-addons >/dev/null 2>&1 \
+       || (sudo apt-get update -qq >/dev/null 2>&1 \
+           && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y plasma-widgets-addons >/dev/null 2>&1); then
+      ok "plasma-widgets-addons installed (org.kde.plasma.private.notes ready)"
+      pkg_installed_now=1
+    else
+      warn "could not auto-install plasma-widgets-addons — Cyber Notes will use local config fallback until \`sudo apt install -y plasma-widgets-addons\`"
+    fi
+  fi
+
+  local cn_changed=0
+  if [[ ! -d "$dest" ]]; then
+    cn_changed=1
+  else
+    local _r
+    while IFS= read -r -d '' _r; do
+      if [[ ! -f "${dest}/${_r}" ]] || ! cmp -s "${src}/${_r}" "${dest}/${_r}" 2>/dev/null; then
+        cn_changed=1; break
+      fi
+    done < <(cd "$src" && find . -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -printf '%P\0')
+  fi
+
+  rm -rf "$dest"
+  if have kpackagetool6; then
+    kpackagetool6 -t Plasma/Applet -i "$src" >/dev/null 2>&1 || true
+  fi
+  local rel failed=0
+  while IFS= read -r -d '' rel; do
+    install -D -m 0644 "${src}/${rel}" "${dest}/${rel}" || failed=1
+  done < <(cd "$src" && find . -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -printf '%P\0')
+  if [[ "$failed" -eq 0 ]]; then
+    ok "plasmoid org.dotfiles.cybernotes → .local/share/plasma/plasmoids/"
+  else
+    warn "plasmoid org.dotfiles.cybernotes copied with errors"
+  fi
+
+  # Reload plasmashell cleanly if QML changed or backend package was just
+  # installed, purging stale QML cache first so prior import errors clear.
+  local appletsrc="${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc"
+  if [[ "$cn_changed" -eq 1 || "$pkg_installed_now" -eq 1 ]] \
+     && grep -q 'plugin=org.dotfiles.cybernotes' "$appletsrc" 2>/dev/null \
+     && have pgrep && pgrep -x plasmashell >/dev/null 2>&1; then
+    rm -rf "${HOME}/.cache/plasmashell/qmlcache" 2>/dev/null || true
+    local _ps_unit; _ps_unit="$(sp_shell_unit)"
+    if [[ -n "$_ps_unit" ]] && systemctl --user restart "$_ps_unit" >/dev/null 2>&1; then
+      ok "reloaded ${_ps_unit} (updated Cyber Notes QML active; Edit-Mode geometry preserved)"
+    fi
+  fi
+}
+
+seed_cybernotes_placement() {
+  # One-time non-overlapping placement of org.dotfiles.cybernotes just to the
+  # left of org.dotfiles.securitypanel.  Guarded by ~/.local/state/dotfiles/
+  # cybernotes-seeded so moving, resizing, or removing the widget in Edit Mode
+  # is permanently respected on future deploys.
+  [[ "$HOME" != "/etc/skel" ]] || return 0
+  local appletsrc="${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc"
+  local marker="${HOME}/.local/state/dotfiles/cybernotes-seeded"
+
+  if grep -q 'plugin=org.dotfiles.cybernotes' "$appletsrc" 2>/dev/null; then
+    mkdir -p "$(dirname "$marker")"
+    touch "$marker"
+    ok "cybernotes placement already present — preserving your Edit-Mode position & size"
+    return 0
+  fi
+  if [[ -f "$marker" ]]; then
+    return 0
+  fi
+  if [[ ! -f "$appletsrc" ]]; then
+    return 0
+  fi
+
+  local unit; unit="$(sp_shell_unit)"
+  local shell_up=0
+  if have pgrep && pgrep -x plasmashell >/dev/null 2>&1; then
+    shell_up=1
+  fi
+  if [[ "$shell_up" -eq 1 ]]; then
+    if [[ -z "$unit" ]] || ! sp_shell_down "$unit"; then
+      log "plasmashell up and not stoppable — add Cyber Notes via Edit Mode → Add Widgets"
+      return 0
+    fi
+  fi
+
+  python3 - "$appletsrc" <<'PYCN'
+import os, re, sys
+
+path = sys.argv[1]
+lines = open(path, encoding="utf-8", errors="ignore").read().splitlines()
+if any(l.strip() == "plugin=org.dotfiles.cybernotes" for l in lines):
+    sys.exit(0)
+
+# Prefer the containment already holding securitypanel, else primary folder containment
+cid = None
+sp_id = None
+cur_cid = None
+in_app_cid = None
+in_app_id = None
+c_plugin = {}
+c_screen = {}
+cont_re = re.compile(r"^\[Containments\]\[(\d+)\]$")
+app_re = re.compile(r"^\[Containments\]\[(\d+)\]\[Applets\]\[(\d+)\]$")
+for l in lines:
+    s = l.strip()
+    m = cont_re.match(s)
+    if m:
+        cur_cid = int(m.group(1))
+        in_app_cid = in_app_id = None
+        continue
+    am = app_re.match(s)
+    if am:
+        cur_cid = None
+        in_app_cid = int(am.group(1))
+        in_app_id = int(am.group(2))
+        continue
+    if s.startswith("["):
+        cur_cid = in_app_cid = in_app_id = None
+        continue
+    if in_app_cid is not None and s == "plugin=org.dotfiles.securitypanel":
+        cid = in_app_cid
+        sp_id = in_app_id
+    if cur_cid is not None:
+        if s.startswith("plugin="):
+            c_plugin[cur_cid] = s.split("=", 1)[1].strip()
+        elif s.startswith("lastScreen="):
+            try:
+                c_screen[cur_cid] = int(s.split("=", 1)[1].strip())
+            except ValueError:
+                pass
+
+if cid is None:
+    folders = [c for c, pl in c_plugin.items()
+               if pl in ("org.kde.plasma.folder", "org.kde.desktopcontainment")]
+    if folders:
+        folders.sort(key=lambda c: (0 if c_screen.get(c, 99) == 0 else 1, c_screen.get(c, 99), c))
+        cid = folders[0]
+    else:
+        cid = 1
+
+allids = [int(m) for m in re.findall(r"^\[Containments\]\[\d+\]\[Applets\]\[(\d+)\]$", "\n".join(lines), re.M)]
+nid = (max(allids) + 1) if allids else 1
+cont_tag = "[Containments][%d]" % cid
+
+# Place 368x432 sticky note neatly to the left of securitypanel on every ItemGeometries row
+W_NOTE, H_NOTE = 368, 432
+out = []
+in_c = False
+placed_rows = 0
+for l in lines:
+    s = l.strip()
+    if s == cont_tag:
+        in_c = True
+    elif s.startswith("["):
+        in_c = False
+    if in_c and s.startswith("ItemGeometries"):
+        pre, _, body = s.partition("=")
+        entries = [e for e in body.split(";") if e]
+        x = 32
+        if sp_id is not None:
+            for e in entries:
+                if e.startswith("Applet-%d:" % sp_id):
+                    try:
+                        sp_x = int(e.split(":", 1)[1].split(",")[0])
+                        x = max(16, sp_x - W_NOTE - 16)
+                    except (ValueError, IndexError):
+                        pass
+                    break
+        entries.append("Applet-%d:%d,16,%d,%d,0" % (nid, x, W_NOTE, H_NOTE))
+        out.append(pre + "=" + ";".join(entries) + ";")
+        placed_rows += 1
+        continue
+    out.append(l)
+
+if placed_rows == 0:
+    # No ItemGeometries rows yet under cont_tag: seed a Horizontal fallback
+    ins = None
+    for k, l in enumerate(out):
+        if l.strip() == cont_tag:
+            ins = k + 1
+            while ins < len(out) and not out[ins].strip().startswith("["):
+                ins += 1
+            break
+    if ins is not None:
+        out.insert(ins, "ItemGeometriesHorizontal=Applet-%d:32,16,%d,%d,0;" % (nid, W_NOTE, H_NOTE))
+
+last_c = -1
+cur_c = False
+for k, l in enumerate(out):
+    s = l.strip()
+    if s.startswith("["):
+        cur_c = s.startswith(cont_tag)
+    if cur_c:
+        last_c = k
+
+block = [
+    "",
+    "%s[Applets][%d]" % (cont_tag, nid),
+    "immutability=1",
+    "plugin=org.dotfiles.cybernotes",
+    "",
+    "%s[Applets][%d][Configuration][General]" % (cont_tag, nid),
+    "bgStyle=glass",
+    "fontSize=10",
+    "noteId=quicknotes.md",
+]
+if last_c >= 0:
+    out = out[:last_c + 1] + block + out[last_c + 1:]
+else:
+    out = out + block
+
+tmp = path + ".tmp.%d" % os.getpid()
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+os.replace(tmp, path)
+PYCN
+
+  mkdir -p "$(dirname "$marker")"
+  touch "$marker"
+  if [[ "$shell_up" -eq 1 ]]; then
+    sp_shell_up "$unit" || warn "plasmashell did not come back up cleanly"
+  fi
+  ok "cybernotes sticky-note widget placed beside Security Panel (drag/resize anytime in Edit Mode)"
 }
 
 retire_conky_plasma() {
@@ -2377,12 +3035,35 @@ retire_conky_plasma() {
   local our_conky=0
   local conky_running=0
 
-  # 1) XDG autostart entry (shipped by the old deploy)
-  local autostart="${HOME}/.config/autostart/conky.desktop"
-  if [[ -e "$autostart" ]]; then
-    detected+=("autostart/conky.desktop")
-    our_conky=1
-  fi
+  # 1) XDG autostart entries — classify by CONTENT, not filename (the
+  #    user may have renamed ours).  Scan every autostart entry;
+  #    OURS = Exec references conky AND our conky.conf
+  #    (Exec=…(@HOME@|~)/.config/conky/…, as the old deploy shipped), or
+  #    carries the old "cyberpunk dotfiles" Name → remove.  A conky
+  #    entry pointing elsewhere (another tool's) is DETECTED (so the
+  #    user sees it) but is not ours → warn, leave, and it must NOT set
+  #    our_conky (no pkill on it).
+  local c
+  local -a autostarts=()          # ours → removed below
+  local -a foreign_autostarts=()  # foreign conky → warn, leave
+  for c in "${HOME}"/.config/autostart/*.desktop; do
+    [[ -e "$c" ]] || continue
+    if grep -qEi '^[[:space:]]*exec=.*((\.config/|@HOME@/)conky/|conky.*/conky\.conf)' "$c" 2>/dev/null \
+       || { grep -qi 'conky' "$c" 2>/dev/null && grep -qi 'cyberpunk dotfiles' "$c" 2>/dev/null; }; then
+      detected+=("autostart/$(basename "$c")")
+      autostarts+=("$c"); our_conky=1
+    elif grep -qi 'conky' "$c" 2>/dev/null; then
+      detected+=("autostart/$(basename "$c") (foreign conky)")
+      foreign_autostarts+=("$c")
+    fi
+  done
+  # System-wide autostart — the repo never installs here; if one exists
+  # it is foreign/pre-existing.  Detect + warn only, never delete a
+  # root-owned system file.
+  for c in /etc/xdg/autostart/conky*.desktop; do
+    [[ -e "$c" ]] || continue
+    detected+=("autostart /etc/xdg (system-wide), warn only: $(basename "$c")")
+  done
   # 2) KWin pin rule in the live kwinrulesrc (shipped by the old deploy;
   #    the repo file carries ONLY this rule — evidence: full-repo grep
   #    2026-09 — so nothing else depends on the file existing)
@@ -2401,34 +3082,61 @@ retire_conky_plasma() {
     detected+=("conky.conf own_window_type='normal' (pre-patch residue)")
     our_conky=1
   fi
-  # 4) running conky process(es) — NOT by itself evidence of our
-  # integration (see our_conky above)
-  if have pgrep && pgrep -x conky >/dev/null 2>&1; then
+  # 4) running conky process(es) — on Plasma, ANY running conky window
+  # (including `/usr/bin/conky --daemonize --pause=1` respawned by KDE
+  # fallback session restore from /usr/share/applications/conky.desktop)
+  # must be stopped unconditionally.
+  if have pgrep && pgrep -u "${UID:-$(id -u)}" -x conky >/dev/null 2>&1; then
     conky_running=1
     detected+=("running conky process(es)")
+    our_conky=1
+  fi
+  # 5) KDE session-restore files (X11 ksmserverrc + Plasma 6 Wayland
+  # plasmasessionrestore + ~/.config/session/*conky*) carrying saved conky
+  local ksmrc="${HOME}/.config/ksmserverrc"
+  local psr_state="${HOME}/.local/state/plasmasessionrestore"
+  if [[ -f "$ksmrc" ]] && grep -qi 'conky' "$ksmrc" 2>/dev/null \
+     && ! grep -qiE '^excludeApps=.*conky' "$ksmrc" 2>/dev/null; then
+    detected+=("ksmserverrc saved conky session")
+    our_conky=1
+  elif [[ -f "$ksmrc" ]] && grep -qiE '^(command|program|restartCommand)[0-9]+=.*conky' "$ksmrc" 2>/dev/null; then
+    detected+=("ksmserverrc saved conky session")
+    our_conky=1
+  fi
+  if [[ -f "$psr_state" ]] && grep -qi 'conky' "$psr_state" 2>/dev/null; then
+    detected+=("plasmasessionrestore saved conky entry")
+    our_conky=1
+  fi
+  if compgen -G "${HOME}/.config/session/*conky*" >/dev/null 2>&1; then
+    detected+=("session/*conky* residue")
+    our_conky=1
+  fi
+  # 6) Mask /usr/share/applications/conky.desktop for KDE if conky.desktop
+  # exists system-wide (prevents KService / plasma-fallback-session-restore
+  # from ever launching conky even if conky-all is installed on a multi-WM box).
+  local user_conky_app="${HOME}/.local/share/applications/conky.desktop"
+  if [[ -f /usr/share/applications/conky.desktop ]] \
+     && ! grep -q '^Hidden=true$' "$user_conky_app" 2>/dev/null; then
+    detected+=("unmasked system conky.desktop")
+    our_conky=1
   fi
 
   if [[ ${#detected[@]} -eq 0 ]]; then
-    # package presence is informational only — never acted on here
-    if have dpkg && dpkg -s conky-all >/dev/null 2>&1; then
-      log "conky-all package present, no conky desktop integration — nothing to retire"
-    fi
     ok "conky: no desktop integration detected on plasma path (already retired)"
     return 0
   fi
 
   log "retiring conky desktop integration on plasma path: ${detected[*]}"
 
-  # (1) autostart entry — ours.  Any OTHER conky*.desktop is not ours
-  # (another tool's) — warn, leave it.
-  if [[ -e "$autostart" ]]; then
-    rm -f "$autostart" && ok "removed autostart/conky.desktop"
-  fi
-  local other
-  for other in "${HOME}"/.config/autostart/conky*.desktop; do
-    if [[ -e "$other" && "$other" != "$autostart" ]]; then
-      warn "other conky autostart present, left alone: $other"
-    fi
+  # (1) XDG autostart entries — remove OURS (they keep conky launching
+  # at every boot); leave foreign conky autostarts with a warning.
+  local c
+  for c in "${autostarts[@]}"; do
+    [[ -e "$c" ]] || continue
+    rm -f "$c" && ok "removed autostart/$(basename "$c")"
+  done
+  for c in "${foreign_autostarts[@]}"; do
+    warn "foreign conky autostart present, left alone: $c"
   done
 
   # (2) kwinrulesrc pin — surgical two-pass removal: drop the
@@ -2503,17 +3211,118 @@ PYEOF
     ok "conky.conf own_window_type restored to 'override'"
   fi
 
-  # (4) stop running conky so the widget takes the top-right slot
-  # immediately (best-effort — the process will also be gone by the
-  # time the next session starts, autostart no longer firing).
-  # Gated on our_conky: a running conky alone may be the user's own
-  # custom conky — an unscoped pkill would kill an unrelated user
-  # process.
-  if [[ "$our_conky" -eq 1 ]] && [[ "$conky_running" -eq 1 ]]; then
-    pkill -x conky 2>/dev/null || true
+  # (4) unconditionally stop ANY running conky owned by this user on Plasma
+  # (including `/usr/bin/conky --daemonize --pause=1` from KDE session restore).
+  if [[ "$conky_running" -eq 1 ]]; then
+    pkill -u "${UID:-$(id -u)}" -x conky 2>/dev/null || true
     ok "stopped running conky process(es)"
-  elif [[ "$conky_running" -eq 1 ]]; then
-    log "a conky process is running but none of ours was detected — leaving it alone"
+  fi
+
+  # (5) clean BOTH KDE session-restore files (X11 ksmserverrc AND Plasma 6
+  # Wayland ~/.local/state/plasmasessionrestore) + ~/.config/session/*conky*
+  # so neither Plasma X11 nor Plasma Wayland ever respawns conky on reboot.
+  rm -f "${HOME}/.config/session/"*conky* 2>/dev/null || true
+  if [[ -f "$ksmrc" ]] && grep -qiE '^(command|program|restartCommand)[0-9]+=.*conky' "$ksmrc" 2>/dev/null; then
+    if python3 - "$ksmrc" <<'PYEOF'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+sections, cur_hdr, cur_body = [], None, []
+for ln in lines:
+    s = ln.strip()
+    if s.startswith("[") and s.endswith("]"):
+        sections.append((cur_hdr, cur_body))
+        cur_hdr, cur_body = s, []
+    else:
+        cur_body.append(ln)
+sections.append((cur_hdr, cur_body))
+out_sections, general_found = [], False
+for hdr, body in sections:
+    if hdr and "session:" in hdr.lower() and any("conky" in b.lower() for b in body):
+        continue
+    if hdr == "[General]":
+        general_found = True
+        nb, has_excl = [], False
+        for b in body:
+            if b.startswith("excludeApps="):
+                has_excl = True
+                vals = [x.strip() for x in b.split("=", 1)[1].split(",") if x.strip()]
+                for tok in ("conky", "/usr/bin/conky"):
+                    if tok not in vals:
+                        vals.append(tok)
+                nb.append("excludeApps=" + ",".join(vals))
+            else:
+                nb.append(b)
+        if not has_excl:
+            nb.append("excludeApps=conky,/usr/bin/conky")
+        out_sections.append((hdr, nb))
+    else:
+        out_sections.append((hdr, body))
+if not general_found:
+    out_sections.insert(0, ("[General]", ["excludeApps=conky,/usr/bin/conky"]))
+out_lines = []
+for hdr, body in out_sections:
+    if hdr is not None:
+        out_lines.append(hdr)
+    out_lines.extend(body)
+p.write_text("\n".join(out_lines).rstrip("\n") + "\n", encoding="utf-8")
+PYEOF
+    then
+      ok "removed saved conky session entries from ksmserverrc"
+    else
+      warn "could not clean saved conky entries from ksmserverrc"
+    fi
+  fi
+  if [[ -f "$psr_state" ]] && grep -qi 'conky' "$psr_state" 2>/dev/null; then
+    if python3 - "$psr_state" <<'PYEOF'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+sections, cur_hdr, cur_body = [], None, []
+for ln in lines:
+    s = ln.strip()
+    if s.startswith("[") and s.endswith("]"):
+        sections.append((cur_hdr, cur_body))
+        cur_hdr, cur_body = s, []
+    else:
+        cur_body.append(ln)
+sections.append((cur_hdr, cur_body))
+out_lines = []
+for hdr, body in sections:
+    if hdr and any("conky" in b.lower() for b in body):
+        # Drop any saved app group referencing conky; filter individual keys in shared groups
+        if any(k in hdr.lower() for k in ("app", "window", "client")) or any(b.lower().startswith("appid=") and "conky" in b.lower() for b in body):
+            continue
+        body = [b for b in body if "conky" not in b.lower()]
+    if hdr is not None:
+        out_lines.append(hdr)
+    out_lines.extend(body)
+p.write_text("\n".join(out_lines).rstrip("\n") + "\n", encoding="utf-8")
+PYEOF
+    then
+      ok "removed saved conky entries from ~/.local/state/plasmasessionrestore"
+    else
+      warn "could not clean saved conky entries from ~/.local/state/plasmasessionrestore"
+    fi
+  fi
+
+  # (6) Mask /usr/share/applications/conky.desktop under KDE so KService /
+  # plasma-fallback-session-restore never resolves appId=conky on Plasma.
+  if [[ -f /usr/share/applications/conky.desktop ]]; then
+    mkdir -p "${HOME}/.local/share/applications"
+    cat > "$user_conky_app" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=conky
+Exec=/bin/true
+Hidden=true
+NoDisplay=true
+NotShowIn=KDE;
+EOF
+    chmod 0644 "$user_conky_app"
+    ok "masked conky.desktop for KDE (${user_conky_app})"
   fi
 
   return 0
@@ -2539,6 +3348,30 @@ install_security_panel_widget() {
     # (kde-cli-tools, in DESKTOP_PLASMA_PACKAGES) is the proper
     # registration path — it is additive, so the per-file copy is
     # the source of truth.
+    # Compare installed plasmoid tree before replacing so we only restart
+    # plasmashell when QML/metadata actually changed (cleanly reloading QML
+    # while letting plasmashell flush the user's saved Edit-Mode geometry).
+    local plasmoid_changed=0
+    if [[ ! -d "${dest}" ]]; then
+      plasmoid_changed=1
+    else
+      local _rel_chk _src_f _dst_f
+      while IFS= read -r -d '' _rel_chk; do
+        _src_f="${src}/${_rel_chk}"
+        _dst_f="${dest}/${_rel_chk}"
+        if [[ ! -f "$_dst_f" ]]; then
+          plasmoid_changed=1; break
+        fi
+        if [[ "$_rel_chk" == "contents/ui/dataconstants.qml" ]]; then
+          if ! diff -q <(sed "s|@XDG_RUNTIME_DIR@|/run/user/$(id -u)|g" "$_src_f") "$_dst_f" >/dev/null 2>&1; then
+            plasmoid_changed=1; break
+          fi
+        elif ! cmp -s "$_src_f" "$_dst_f" 2>/dev/null; then
+          plasmoid_changed=1; break
+        fi
+      done < <(cd "$src" && find . -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -printf '%P\0')
+    fi
+
     rm -rf "${dest}"
     if have kpackagetool6; then
       kpackagetool6 -t Plasma/Applet -i "$src" >/dev/null 2>&1 \
@@ -2585,34 +3418,61 @@ install_security_panel_widget() {
   else
     warn "poller.py missing from ${sp_src} — widget will sit on 'waiting for data'"
   fi
+  if [[ -f "${sp_src}/auto_baseline.py" ]]; then
+    install -D -m 0755 "${sp_src}/auto_baseline.py" \
+      "${HOME}/.local/share/dotfiles/securitypanel/auto_baseline.py"
+    ok ".local/share/dotfiles/securitypanel/auto_baseline.py (0755)"
+  fi
+  # Purge any stale Python bytecode caches so collectors never execute cached .pyc
+  rm -rf "${HOME}/.config/conky/__pycache__" "${HOME}/.local/share/dotfiles/securitypanel/__pycache__" 2>/dev/null || true
 
-  # --- systemd user unit.  Enabled ALWAYS, started WHEN POSSIBLE:
-  # the wants-symlink is the durable state (on a fresh box the unit
-  # starts at first login), but a re-deploy on a RUNNING box must
-  # start the poller here or the already-placed widget sits on
-  # "waiting for data" until the next login.  `systemctl --user
-  # enable` is a wants-symlink + manager reload; the symlink is
-  # written directly as the universal path and the bus (when present)
-  # reconciles — from an ssh/tty context there is no user bus and the
-  # symlink alone still works.
+  # --- remove legacy plasmashell XHR drop-in if present ---
+  # DataProvider.qml now uses the 0700 per-cell Loader directly (with bounded
+  # .qmlc pruning in poller.py), so we do NOT weaken plasmashell with a global
+  # local file:// XMLHttpRequest override.
+  local ps_drop="${HOME}/.config/systemd/user/plasma-plasmashell.service.d/securitypanel.conf"
+  if [[ -f "$ps_drop" ]]; then
+    rm -f "$ps_drop" 2>/dev/null || true
+    rmdir "$(dirname "$ps_drop")" 2>/dev/null || true
+    sp_changed=1
+    ok "removed legacy plasma-plasmashell.service.d/securitypanel.conf (XHR file:// restriction restored)"
+  fi
+  if [[ -d "${HOME}/.cache/plasmashell/qmlcache" ]]; then
+    rm -rf "${HOME}/.cache/plasmashell/qmlcache" 2>/dev/null || true
+    ok "purged legacy ~/.cache/plasmashell/qmlcache"
+  fi
+  mkdir -p -m 0700 "${HOME}/.cache/plasmashell"
+  chmod 0700 "${HOME}/.cache/plasmashell" 2>/dev/null || true
+  if [[ -f "${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc" ]]; then
+    chmod 0600 "${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc" 2>/dev/null || true
+  fi
+
+  # --- systemd user unit.  Bound to plasma-workspace.target via a
+  # relative symlink (`../dotfiles-security-panel.service`) so it works
+  # cleanly in /etc/skel as well as real homes, and remove any legacy
+  # default.target.wants symlink.
   local unit="${SECURITY_PANEL_UNIT}.service"
   local unit_src="${sp_src}/${unit}"
   local unit_dst="${HOME}/.config/systemd/user/${unit}"
   if [[ -f "$unit_src" ]]; then
     deploy_templated_file "$unit_src" "$unit_dst" 0644
-    local wants="${HOME}/.config/systemd/user/default.target.wants"
+    rm -f "${HOME}/.config/systemd/user/default.target.wants/${unit}" 2>/dev/null || true
+    local wants="${HOME}/.config/systemd/user/plasma-workspace.target.wants"
     mkdir -p "$wants"
-    ln -sf "$unit_dst" "${wants}/${unit}"
+    ln -sf "../${unit}" "${wants}/${unit}"
+    # Provenance-verified boot auto-baseliner oneshot (runs before poller on login)
+    local ab_unit="dotfiles-auto-baseline.service"
+    if [[ -f "${sp_src}/${ab_unit}" ]]; then
+      deploy_templated_file "${sp_src}/${ab_unit}" "${HOME}/.config/systemd/user/${ab_unit}" 0644
+      ln -sf "../${ab_unit}" "${wants}/${ab_unit}"
+    fi
     if sp_user_bus && systemctl --user daemon-reload >/dev/null 2>&1; then
       if systemctl --user enable "$unit" >/dev/null 2>&1; then
         ok "user service ${SECURITY_PANEL_UNIT} enabled"
       else
         warn "systemctl --user enable failed — wants symlink written anyway"
       fi
-      # Start it now when a live user manager answers.  Fresh box:
-      # there is no manager yet, the start fails, and the wants
-      # symlink above is what matters (first login starts it).
-      if systemctl --user start "$unit" >/dev/null 2>&1; then
+      if systemctl --user restart "$unit" >/dev/null 2>&1; then
         sleep 1   # Type=simple — let the first tick settle before judging
         if systemctl --user is-active --quiet "$unit"; then
           ok "poller running — the widget gets data within ~5 s"
@@ -2621,6 +3481,14 @@ install_security_panel_widget() {
         fi
       else
         log "poller start skipped in this context — it will start at next login"
+      fi
+      # Reload plasmashell cleanly ONLY when plasmoid QML/metadata changed so
+      # resized Edit-Mode geometry in appletsrc is preserved and new QML loads live.
+      if [[ "${plasmoid_changed:-0}" -eq 1 ]] && have pgrep && pgrep -x plasmashell >/dev/null 2>&1; then
+        local _ps_unit; _ps_unit="$(sp_shell_unit)"
+        if [[ -n "$_ps_unit" ]] && systemctl --user restart "$_ps_unit" >/dev/null 2>&1; then
+          ok "reloaded ${_ps_unit} (updated widget QML active; Edit-Mode geometry preserved)"
+        fi
       fi
     else
       log "no user dbus in this context — ${SECURITY_PANEL_UNIT} enabled via wants symlink (starts at login)"
@@ -2685,7 +3553,9 @@ import sys
 
 PLUGIN = "org.dotfiles.securitypanel"
 COMMON = [(1280, 720), (1280, 800), (1366, 768), (1600, 900),
-          (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)]
+          (1920, 1080), (1920, 1200), (2048, 1280), (2560, 1440),
+          (2560, 1600), (2880, 1800), (3440, 1440), (3840, 2160),
+          (1440, 2560), (2160, 3840)]
 WIDTH = 528          # applet WINDOW width (px) — see docstring: the
                      # ~28 px containment inset leaves ~500 px of
                      # content, the width the table layout wants
@@ -2702,7 +3572,55 @@ def entry_units(W, H, Sx, Sy):
     right = rhu(W / (SNAP * Sx)) * SNAP
     gh = ((H - MARGIN) // (SNAP * Sy)) * SNAP
     w = rhu((WIDTH / Sx) / SNAP) * SNAP
-    return (right - w, 0, max(w, SNAP), max(gh, SNAP), 0)
+    return (max(0, right - w), 0, max(w, SNAP), max(gh, SNAP), 0)
+
+
+def find_primary_containment(lines):
+    """Find the primary desktop containment id (plugin=org.kde.plasma.folder
+    with lowest lastScreen >= 0, or existing containment holding our plugin).
+    Falls back to 1 when none exists yet."""
+    cur_cid = None
+    c_plugin = {}
+    c_screen = {}
+    c_has_us = None
+    cont_hdr = re.compile(r"^\[Containments\]\[(\d+)\]$")
+    app_hdr = re.compile(r"^\[Containments\]\[(\d+)\]\[Applets\]\[(\d+)\]$")
+    in_app_cid = None
+    for l in lines:
+        s = l.strip()
+        m = cont_hdr.match(s)
+        if m:
+            cur_cid = int(m.group(1))
+            in_app_cid = None
+            continue
+        am = app_hdr.match(s)
+        if am:
+            cur_cid = None
+            in_app_cid = int(am.group(1))
+            continue
+        if s.startswith("["):
+            cur_cid = None
+            in_app_cid = None
+            continue
+        if in_app_cid is not None and s == "plugin=" + PLUGIN:
+            c_has_us = in_app_cid
+        if cur_cid is not None:
+            if s.startswith("plugin="):
+                c_plugin[cur_cid] = s.split("=", 1)[1].strip()
+            elif s.startswith("lastScreen="):
+                try:
+                    c_screen[cur_cid] = int(s.split("=", 1)[1].strip())
+                except ValueError:
+                    pass
+    if c_has_us is not None:
+        return c_has_us
+    folders = [cid for cid, pl in c_plugin.items()
+               if pl in ("org.kde.plasma.folder", "org.kde.desktopcontainment")]
+    if folders:
+        folders.sort(key=lambda cid: (0 if c_screen.get(cid, 99) == 0 else 1,
+                                      c_screen.get(cid, 99), cid))
+        return folders[0]
+    return 1
 
 
 def main():
@@ -2712,7 +3630,9 @@ def main():
     W, H = int(sys.argv[4]), int(sys.argv[5])
     lines = open(path).read().splitlines()
 
-    applet_hdr = re.compile(r"^\[Containments\]\[1\]\[Applets\]\[(\d+)\]$")
+    cid = find_primary_containment(lines)
+    cont_tag = "[Containments][%d]" % cid
+    applet_hdr = re.compile(r"^\[Containments\]\[%d\]\[Applets\]\[(\d+)\]$" % cid)
 
     # locate our applet id (reuse — idempotency)
     nid = None
@@ -2732,31 +3652,42 @@ def main():
         nid = (max(allids) + 1) if allids else 1
         fresh = True
 
-    # row key -> units.  Horizontal = the fallback key Plasma uses
-    # when the live resolution has no specific row.
-    rows = {"Horizontal": entry_units(1920, 1080, Sx, Sy)}
+    # row key -> units.  Horizontal / Vertical = the fallback keys Plasma
+    # uses when the live resolution has no specific row.
+    rows = {
+        "Horizontal": entry_units(1920, 1080, Sx, Sy),
+        "Vertical":   entry_units(1080, 1920, Sx, Sy),
+    }
     for (w, h) in COMMON:
         rows["%dx%d" % (w, h)] = entry_units(w, h, Sx, Sy)
     if W >= 640 and H >= 480:
         rows["%dx%d" % (W, H)] = entry_units(W, H, Sx, Sy)
 
     out = []
-    in1 = False
+    in_c = False
     seen = set()
     for l in lines:
         s = l.strip()
-        if s == "[Containments][1]":
-            in1 = True
+        if s == cont_tag:
+            in_c = True
         elif s.startswith("["):
-            in1 = False
-        if in1 and s.startswith("ItemGeometries"):
+            in_c = False
+        if in_c and s.startswith("ItemGeometries"):
             key = s.split("=", 1)[0]
-            res = "Horizontal" if key == "ItemGeometriesHorizontal" \
-                else key[len("ItemGeometries-"):]
+            if key == "ItemGeometriesHorizontal":
+                res = "Horizontal"
+            elif key == "ItemGeometriesVertical":
+                res = "Vertical"
+            else:
+                res = key[len("ItemGeometries-"):]
             if res in rows:
                 seen.add(res)
                 pre, _, body = s.partition("=")
                 entries = [e for e in body.split(";") if e]
+                # Preserve existing user Edit-Mode resized geometry for this applet!
+                if (not fresh) and any(e.startswith("Applet-%d:" % nid) for e in entries):
+                    out.append(l)
+                    continue
                 entries = [e for e in entries
                            if not e.startswith("Applet-%d:" % nid)]
                 x, y, ww, hh, r = rows[res]
@@ -2766,62 +3697,61 @@ def main():
                 continue
         out.append(l)
 
-    # missing rows: append at the end of the bare [1] section
+    # missing rows: append at the end of the bare [cid] section
     added = [res for res in rows if res not in seen]
     ins = None
     for k, l in enumerate(out):
-        if l.strip() == "[Containments][1]":
+        if l.strip() == cont_tag:
             ins = k + 1
             while ins < len(out) and not out[ins].strip().startswith("["):
                 ins += 1
             break
     if ins is None:
-        # no [1] section at all — create a minimal one (Plasma
-        # normalizes wallpaper/keys on the next restart)
-        out += ["", "[Containments][1]", "formfactor=0", "immutability=1",
+        out += ["", cont_tag, "formfactor=0", "immutability=1",
                 "location=0", "plugin=org.kde.plasma.folder"]
         ins = len(out)
     for res in added:
         x, y, ww, hh, r = rows[res]
-        key = "ItemGeometriesHorizontal" if res == "Horizontal" \
-            else "ItemGeometries-" + res
+        if res == "Horizontal":
+            key = "ItemGeometriesHorizontal"
+        elif res == "Vertical":
+            key = "ItemGeometriesVertical"
+        else:
+            key = "ItemGeometries-" + res
         out.insert(ins, "%s=Applet-%d:%d,%d,%d,%d,%d;"
                    % (key, nid, x, y, ww, hh, r))
         ins += 1
 
-    # applet block: after the last [Containments][1]* section
+    # applet block: after the last [Containments][cid]* section
     if fresh:
-        last1 = -1
-        cur1 = False
+        last_c = -1
+        cur_c = False
         for k, l in enumerate(out):
             s = l.strip()
             if s.startswith("["):
-                cur1 = s.startswith("[Containments][1]")
-            if cur1:
-                last1 = k
+                cur_c = s.startswith(cont_tag)
+            if cur_c:
+                last_c = k
         block = ["",
-                 "[Containments][1][Applets][%d]" % nid,
+                 "%s[Applets][%d]" % (cont_tag, nid),
                  "immutability=1",
                  "plugin=" + PLUGIN,
                  "",
-                 "[Containments][1][Applets][%d][Configuration][General]"
-                 % nid,
+                 "%s[Applets][%d][Configuration][General]" % (cont_tag, nid),
                  "mockMode=false"]
-        if last1 >= 0:
-            out = out[:last1 + 1] + block + out[last1 + 1:]
+        if last_c >= 0:
+            out = out[:last_c + 1] + block + out[last_c + 1:]
         else:
             out = out + block
 
-    # Atomic write (tmp + rename): appletsrc is owned by the running
-    # session — a truncated in-place write raced with KConfig's own
-    # save could lose EVERY desktop placement, not just ours.
-    tmp = path + ".tmp"
+    # Atomic write (tmp + rename)
+    tmp = path + ".tmp.%d" % os.getpid()
     with open(tmp, "w") as f:
         f.write("\n".join(out) + "\n")
     os.replace(tmp, path)
-    print("seed-placement: applet id %d (%s), %d geometry rows "
-          "(Sx=%d Sy=%d)" % (nid, "reused" if not fresh else "allocated",
-                            len(rows), Sx, Sy))
+    print("seed-placement: containment %d, applet id %d (%s), %d geometry rows "
+          "(Sx=%d Sy=%d)" % (cid, nid, "reused" if not fresh else "allocated",
+                             len(rows), Sx, Sy))
 
 
 main()
@@ -3126,6 +4056,15 @@ seed_security_panel_placement() {
     return 0
   fi
 
+  # Skip the disruptive 3x plasmashell stop/start + spectacle screenshot
+  # calibration during live re-deploys when the widget already has saved
+  # geometry entries (set DOTFILES_FORCE_WIDGET_RESEED=1 to force calibration).
+  if [[ "${DOTFILES_FORCE_WIDGET_RESEED:-0}" != "1" ]] \
+     && grep -q 'ItemGeometries-' "$appletsrc" 2>/dev/null; then
+    ok "securitypanel placement already present in live session — skipping disruptive plasmashell restart"
+    return 0
+  fi
+
   # --- empirical grid-step measurement (A's 1-cell-offset method,
   # ported).  Move the widget to two positions that are normalized
   # fixed points (16-unit snaps add zero drift at both):
@@ -3149,7 +4088,7 @@ seed_security_panel_placement() {
     return 0
   }
   # shellcheck disable=SC2064
-  trap "rm -rf '$tmpd'" RETURN
+  trap "rm -rf '$tmpd'; trap - RETURN" RETURN
 
   local abort_reason=""
   if ! sp_shell_down "$unit"; then
@@ -3302,14 +4241,22 @@ PYEOF
 # Laptop chassis detection
 # ============================================================
 # DMI chassis-type encoding (SMBIOS spec §7.4.1):
-#   8 = portable   9 = laptop   10 = notebook   14 = sub-notebook
-# Anything else (3 = desktop, 4 = low-profile, 6 = mini-tower, …) is
-# NOT a laptop and skips mobile-specific deploys (suspend hooks, dock
-# auto-layout, lid-switch tweaks, …).  Cheap to call; no caching needed.
+#   8 = portable   9 = laptop   10 = notebook   11 = hand held
+#   14 = sub-notebook   31 = convertible   32 = detachable
+# Also checks /proc/acpi/button/lid/* as a fallback for laptops whose
+# firmware leaves chassis_type generic (e.g. 2 = Unknown).  Deliberately
+# ignores /sys/class/power_supply/* alone so wireless mice/keyboards
+# (hidpp_battery_*) and USB UPS units never misclassify a desktop as a
+# laptop.  Honors DOTFILES_CHASSIS_OVERRIDE=laptop|desktop for testing.
 is_laptop_chassis() {
+  case "${DOTFILES_CHASSIS_OVERRIDE:-}" in
+    laptop)  return 0 ;;
+    desktop) return 1 ;;
+  esac
   local chassis
   chassis="$(cat /sys/class/dmi/id/chassis_type 2>/dev/null || echo)"
-  [[ "$chassis" =~ ^(8|9|10|14)$ ]]
+  [[ "$chassis" =~ ^(8|9|10|11|14|31|32)$ ]] && return 0
+  compgen -G "/proc/acpi/button/lid/*" >/dev/null 2>&1
 }
 
 # ============================================================
@@ -3382,10 +4329,90 @@ deploy_dock_handler() {
   log "  inspect events:  journalctl -t cyberpunk-dock -f"
 }
 
+# ============================================================
+# Desktop power policy — never sleep (desktops only)
+# ============================================================
+# On non-laptop desktops, installs systemd sleep.conf.d + logind.conf.d
+# drop-ins so the host never suspends/hibernates (whether unlocked,
+# locked, at the SDDM/LightDM greeter, or via accidental sleep key).
+# Displays still dim/blank and auto-lock via configure-power.sh (Plasma)
+# or power-policy.sh + lock.sh (i3).
+#
+# Skipped during /etc/skel ISO chroot builds (universal ISO may install
+# onto laptops).  On laptops — or if the user creates
+# ~/.config/dotfiles-local/allow-desktop-sleep — removes the drop-ins.
+# NEVER restarts systemd-logind (which kills graphical sessions); only
+# sends SIGHUP to reload logind.conf.d safely.
+deploy_desktop_power_policy() {
+  if [[ "$HOME" == "/etc/skel" ]]; then
+    log "skipping host-level systemd power drop-ins during /etc/skel deploy"
+    return 0
+  fi
+
+  local sleep_drop="/etc/systemd/sleep.conf.d/90-dotfiles-desktop-nosleep.conf"
+  local logind_drop="/etc/systemd/logind.conf.d/90-dotfiles-desktop-power.conf"
+  local opt_out="${HOME}/.config/dotfiles-local/allow-desktop-sleep"
+
+  if is_laptop_chassis || [[ -f "$opt_out" ]]; then
+    local reason="laptop chassis"
+    [[ -f "$opt_out" ]] && reason="allow-desktop-sleep opt-out"
+    if [[ -f "$sleep_drop" || -f "$logind_drop" ]]; then
+      if sudo rm -f "$sleep_drop" "$logind_drop" 2>/dev/null; then
+        sudo systemctl kill -s HUP systemd-logind.service >/dev/null 2>&1 || true
+        ok "removed desktop no-sleep drop-ins (${reason})"
+      else
+        warn "could not remove desktop no-sleep drop-ins (sudo unavailable)"
+      fi
+    else
+      log "${reason}; leaving systemd sleep/logind defaults intact"
+    fi
+    return 0
+  fi
+
+  # Stream static policy drop-ins directly into root `install /dev/stdin`
+  # (zero user-owned /tmp staging TOCTOU).
+  local _power_ok=1
+  sudo install -D -m 0644 -o root -g root /dev/stdin "$sleep_drop" 2>/dev/null <<'EOF' || _power_ok=0
+# Managed by dotfiles local_setup.sh (desktop chassis only).
+# Keeps desktops awake (unlocked, locked, and at SDDM/LightDM greeter)
+# while displays still power off via PowerDevil / X11 DPMS.
+# Opt out: touch ~/.config/dotfiles-local/allow-desktop-sleep && ./local_setup.sh deploy
+[Sleep]
+AllowSuspend=no
+AllowHibernation=no
+AllowSuspendThenHibernate=no
+AllowHybridSleep=no
+EOF
+  if (( _power_ok )); then
+    sudo install -D -m 0644 -o root -g root /dev/stdin "$logind_drop" 2>/dev/null <<'EOF' || _power_ok=0
+# Managed by dotfiles local_setup.sh (desktop chassis only).
+# Ignore idle suspend and hardware sleep/hibernate keys on desktops.
+# Opt out: touch ~/.config/dotfiles-local/allow-desktop-sleep && ./local_setup.sh deploy
+[Login]
+IdleAction=ignore
+HandleSuspendKey=ignore
+HandleSuspendKeyLongPress=ignore
+HandleHibernateKey=ignore
+HandleHibernateKeyLongPress=ignore
+EOF
+  fi
+  if (( _power_ok )); then
+    sudo systemctl kill -s HUP systemd-logind.service >/dev/null 2>&1 || true
+    ok "${sleep_drop} (desktop never-sleep)"
+    ok "${logind_drop} (desktop logind policy)"
+  else
+    warn "could not install systemd desktop power drop-ins (sudo unavailable or refused)"
+  fi
+}
+
 deploy_phase() {
   ensure_sudo
   log "Deploying config files (desktop=${DESKTOP}) …"
   local entry name dest
+
+  if (( ! NO_SUDO )) && [[ "$HOME" != "/etc/skel" ]]; then
+    reconcile_apt_sources dedupe-only || warn "(apt source deduplication had warnings)"
+  fi
 
   # NVIDIA Wayland env vars — system-wide file under /etc/environment.d/.
   # Gated internally on GPU_VENDOR=nvidia; no-op + log on Intel/AMD-only
@@ -3394,12 +4421,20 @@ deploy_phase() {
   # driver is loaded — harmless on i3 if someone reverse-runs that path.
   deploy_nvidia_wayland_env || warn "(nvidia-wayland env step had warnings)"
 
-  # Common configs — deployed regardless of desktop.
-  for entry in "${CONFIG_MAP_COMMON[@]}"; do
-    name="${entry%%:*}"
-    dest="${entry#*:}"
-    deploy_one "$name" "$dest"
-  done
+  # Common configs — split cleanly for headless vs desktop.
+  if [[ "$DESKTOP" == "headless" ]]; then
+    for entry in "${CONFIG_MAP_HEADLESS[@]}"; do
+      name="${entry%%:*}"
+      dest="${entry#*:}"
+      deploy_one "$name" "$dest"
+    done
+  else
+    for entry in "${CONFIG_MAP_COMMON[@]}"; do
+      name="${entry%%:*}"
+      dest="${entry#*:}"
+      deploy_one "$name" "$dest"
+    done
+  fi
 
   # Repo-root pointer for the deployed python helpers.  health.py's
   # supply-chain row needs the checkout path to find
@@ -3499,71 +4534,44 @@ deploy_phase() {
         done
         kwriteconfig6 --file "$f" --group kwin \
           --key "Switch One Desktop to the Right" \
-          "Meta+period,Meta+Ctrl+Right,Switch One Desktop to the Right"
+          $'Meta+period\tMeta+Ctrl+Right,Meta+Ctrl+Right,Switch One Desktop to the Right'
         kwriteconfig6 --file "$f" --group kwin \
           --key "Switch One Desktop to the Left" \
-          "Meta+comma,Meta+Ctrl+Left,Switch One Desktop to the Left"
+          $'Meta+comma\tMeta+Ctrl+Left,Meta+Ctrl+Left,Switch One Desktop to the Left'
         kwriteconfig6 --file "$f" --group kwin \
-          --key "Overview" "Meta+Tab,Meta+W,Toggle Overview"
+          --key "Overview" $'Meta+Tab\tMeta+W,Meta+W,Toggle Overview'
         # Close focused window — i3's $mod+Shift+q minus the Shift.
-        # Alt+F4 stays as secondary so legacy workflows still work.
+        # Alt+F4 stays as an active alternate (tab-separated Field 1).
         kwriteconfig6 --file "$f" --group kwin \
-          --key "Window Close" "Meta+Q,Alt+F4,Close Window"
+          --key "Window Close" $'Meta+Q\tAlt+F4,Alt+F4,Close Window'
         # Plasma ships Meta+Q → Show Activity Switcher by default; clear
         # it so our Window Close above wins the conflict resolver.
         kwriteconfig6 --file "$f" --group plasmashell \
           --key "manage activities" "none,none,Show Activity Switcher"
         # Plasma ships Meta+. → emojier _launch by default; clear it so
         # our `Switch One Desktop to the Right` (Meta+period) takes.
-        # kglobalaccel refuses to reassign a service _launch's key on
-        # setShortcut, so this clear is load-bearing for Meta+. — DON'T
-        # remove it without testing the cycle binding still works.
         kwriteconfig6 --file "$f" --group "services" \
           --group "org.kde.plasma.emojier.desktop" --key "_launch" \
           "none,none,Emoji Selector"
-        # Konsole's _launch owns Ctrl+Return on installed systems; clear
-        # it FIRST or the Alacritty Ctrl+Return secondary below silently
-        # no-ops (kglobalaccel never reassigns a key still owned by
-        # another service _launch — same rationale as the emojier clear).
+        # Konsole's _launch owns Ctrl+Alt+T on installed systems; clear it
+        # FIRST so Alacritty takes Ctrl+Alt+T cleanly (never hijack Ctrl+Return,
+        # which browsers, editors, and chat apps use as Submit).
         kwriteconfig6 --file "$f" --group "services" \
           --group "org.kde.konsole.desktop" --key "_launch" \
           "none,none,Konsole"
-        # services][Alacritty.desktop][_launch] — the canonical Plasma
-        # surface for "global hotkey launches a .desktop file".
-        # Ctrl+Return secondary = the key Konsole used to own.
+        # services][Alacritty.desktop][_launch] — global hotkey launches Alacritty.
         kwriteconfig6 --file "$f" --group "services" \
           --group "Alacritty.desktop" --key "_launch" \
-          "Meta+Return,Ctrl+Return,Alacritty"
+          $'Meta+Return\tCtrl+Alt+T,Ctrl+Alt+T,Alacritty'
         # services][cyberpunk-cheatsheet.desktop][_launch] — Meta+/
-        # launches the cheatsheet popup (Plasma equivalent of i3's
-        # `bindsym $mod+slash exec`).  The .desktop file is deployed
-        # to ~/.local/share/applications/ above.
         kwriteconfig6 --file "$f" --group "services" \
           --group "cyberpunk-cheatsheet.desktop" --key "_launch" \
           "Meta+Slash,none,Cyberpunk hotkey cheatsheet"
+        # services][cybernotes.desktop][_launch] — Meta+Shift+N
+        kwriteconfig6 --file "$f" --group "services" \
+          --group "cybernotes.desktop" --key "_launch" \
+          "Meta+Shift+N,none,Cyber Notes"
         ok ".config/kglobalshortcutsrc (merged via kwriteconfig6)"
-        # klipperrc — neuter Plasma's built-in clipboard manager so CopyQ
-        # is the effective clipboard owner.  Running Klipper AND CopyQ at
-        # once means two managers fight for the Wayland clipboard selection
-        # and the loser re-serves its stale cached value — the "fake paste"
-        # bug.  We can't cleanly kill the Klipper service (it lives inside
-        # plasmashell), so we make it inert.  These take effect on the next
-        # plasmashell start; reloadConfig picks up most of them live.
-        #   • KeepClipboardContents=false + MaxClipItems=1 — keep no
-        #     scrollback history, so there's no stale value to serve and
-        #     nothing persisted in plaintext (privacy; matches the CopyQ
-        #     profile's no-store stance).  Verified: after this, Klipper's
-        #     history holds only the single current item.
-        #   • PreventEmptyClipboard=false — best-effort: asks Klipper not
-        #     to restore on empty.  NOTE this does NOT reliably stop the
-        #     KWin-level "onlyReplaceEmpty" restore, which is why
-        #     clipboard-autoclear.sh clears by overwriting with an empty
-        #     offer rather than releasing the selection — see that script.
-        #   • SyncClipboards=false / IgnoreSelection=true — don't mirror or
-        #     manage the PRIMARY (middle-click) selection.
-        #   • IgnoreImages=true — don't capture copied images.
-        #     (MaxClipItems has a floor of 1; 0 is rejected.)
-        #   • ActionsEnabled=false — no automatic pop-up "actions" on copy.
         local kf="${HOME}/.config/klipperrc"
         kwriteconfig6 --file "$kf" --group General \
           --key PreventEmptyClipboard --type bool false
@@ -3578,7 +4586,9 @@ deploy_phase() {
         kwriteconfig6 --file "$kf" --group General \
           --key MaxClipItems 1
         kwriteconfig6 --file "$kf" --group General \
-          --key ActionsEnabled --type bool false
+          --key URLGrabberEnabled --type bool false
+        kwriteconfig6 --file "$kf" --group General \
+          --key EnableMagicMimeActions --type bool false
         ok ".config/klipperrc (Klipper neutered → CopyQ is sole manager)"
       elif [[ -f "${plasma_src}/kglobalshortcutsrc" ]]; then
         # Fallback: kwriteconfig6 missing (apt list raced terminal_phase).
@@ -3616,10 +4626,17 @@ deploy_phase() {
           ok ".local/share/konsole/${kf}"
         fi
       done
-      # kscreenlockerrc — templated (@HOME@ → real $HOME for wallpaper path)
-      deploy_templated_file \
-        "${plasma_src}/kscreenlockerrc" \
-        "${HOME}/.config/kscreenlockerrc" 0644
+      # kscreenlockerrc — templated (@HOME@ → real $HOME for wallpaper path).
+      # Only seed when missing so existing custom single-image or slideshow
+      # lockscreens are never clobbered; configure-power.sh + sync-lockscreen-wallpaper.py
+      # update [Daemon] and mirror the desktop wallpaper/slideshow below.
+      if [[ -f "${HOME}/.config/kscreenlockerrc" ]]; then
+        ok ".config/kscreenlockerrc (preserved existing — syncing Daemon & wallpaper)"
+      else
+        deploy_templated_file \
+          "${plasma_src}/kscreenlockerrc" \
+          "${HOME}/.config/kscreenlockerrc" 0644
+      fi
       # XDG autostart entries — templated.  Both files carry @HOME@ in
       # their Exec= line because the XDG Desktop Entry spec does NOT
       # define %h as a field code (the standard ones are %f/%F/%u/%U/
@@ -3655,15 +4672,63 @@ deploy_phase() {
       install -D -m 0644 "${plasma_src}/environment.d/clipboard-autoclear.conf" \
         "${HOME}/.config/environment.d/clipboard-autoclear.conf"
       ok ".config/environment.d/clipboard-autoclear.conf"
+      if [[ -f "${plasma_src}/environment.d/50-dotfiles-env.conf" ]]; then
+        install -D -m 0644 "${plasma_src}/environment.d/50-dotfiles-env.conf" \
+          "${HOME}/.config/environment.d/50-dotfiles-env.conf"
+        ok ".config/environment.d/50-dotfiles-env.conf"
+      fi
+      # Prevent dunst (if also installed from an earlier i3 setup) from
+      # fighting Plasma's org.freedesktop.Notifications bus owner on KDE.
+      local dunst_drop="${HOME}/.config/systemd/user/dunst.service.d/not-kde.conf"
+      mkdir -p "$(dirname "$dunst_drop")"
+      printf '[Unit]\nConditionEnvironment=!XDG_CURRENT_DESKTOP=KDE\n' > "$dunst_drop"
+      chmod 0644 "$dunst_drop"
       install -D -m 0755 "${plasma_src}/apply-theme.sh" \
         "${HOME}/.config/plasma/apply-theme.sh"
       ok ".config/plasma/apply-theme.sh"
+      install -D -m 0755 "${plasma_src}/configure-power.sh" \
+        "${HOME}/.config/plasma/configure-power.sh"
+      ok ".config/plasma/configure-power.sh"
+      if [[ -f "${plasma_src}/configure-steam-wayland.sh" ]]; then
+        install -D -m 0755 "${plasma_src}/configure-steam-wayland.sh" \
+          "${HOME}/.config/plasma/configure-steam-wayland.sh"
+        ok ".config/plasma/configure-steam-wayland.sh"
+        if [[ "$HOME" != "/etc/skel" ]]; then
+          "${HOME}/.config/plasma/configure-steam-wayland.sh" --gpu-vendor="${GPU_VENDOR}" \
+            || warn "(Steam NVIDIA+Wayland config had warnings)"
+        fi
+      fi
+      install -D -m 0755 "${plasma_src}/sync-lockscreen-wallpaper.py" \
+        "${HOME}/.config/plasma/sync-lockscreen-wallpaper.py"
+      ok ".config/plasma/sync-lockscreen-wallpaper.py"
+      # Live desktop->lockscreen wallpaper/slideshow watcher (uses %h, no @HOME@)
+      if [[ -f "${plasma_src}/systemd/dotfiles-wallpaper-sync.path" \
+            && -f "${plasma_src}/systemd/dotfiles-wallpaper-sync.service" ]]; then
+        install -D -m 0644 "${plasma_src}/systemd/dotfiles-wallpaper-sync.path" \
+          "${HOME}/.config/systemd/user/dotfiles-wallpaper-sync.path"
+        install -D -m 0644 "${plasma_src}/systemd/dotfiles-wallpaper-sync.service" \
+          "${HOME}/.config/systemd/user/dotfiles-wallpaper-sync.service"
+        mkdir -p "${HOME}/.config/systemd/user/plasma-workspace.target.wants"
+        ln -sf "../dotfiles-wallpaper-sync.path" \
+          "${HOME}/.config/systemd/user/plasma-workspace.target.wants/dotfiles-wallpaper-sync.path"
+        ok ".config/systemd/user/dotfiles-wallpaper-sync.{path,service}"
+      fi
+      # Apply chassis-aware Plasma power/lockscreen policy (15m auto-lock,
+      # 10s locked DPMS off, never sleep on desktops; preserves slideshow) and
+      # sync desktop wallpaper/slideshow to kscreenlockerrc.
+      # Skipped during /etc/skel ISO chroot builds so target hardware decides
+      # at first login via apply-theme.sh.
+      if [[ "$HOME" != "/etc/skel" ]]; then
+        "${HOME}/.config/plasma/configure-power.sh" || true
+        python3 "${HOME}/.config/plasma/sync-lockscreen-wallpaper.py" || true
+        if sp_user_bus; then
+          systemctl --user daemon-reload >/dev/null 2>&1 || true
+          systemctl --user enable --now dotfiles-wallpaper-sync.path >/dev/null 2>&1 || true
+        fi
+      fi
       # cyberpunk-glass custom desktop theme — frosted-glass panel
-      # background.  Deployed NEXT TO apply-theme.sh so the script can
-      # locate it (it then installs it into ~/.local/share/plasma/
-      # desktoptheme/ and runs plasma-apply-desktoptheme).  install -D
-      # creates the nested widgets/ + translucent/widgets/ dirs.
-      for tf in metadata.json widgets/panel-background.svg \
+      # background + ContrastEffect (plasmarc).
+      for tf in metadata.json plasmarc widgets/panel-background.svg \
                 translucent/widgets/panel-background.svg; do
         if [[ -f "${plasma_src}/desktoptheme/cyberpunk-glass/${tf}" ]]; then
           install -D -m 0644 "${plasma_src}/desktoptheme/cyberpunk-glass/${tf}" \
@@ -3691,6 +4756,26 @@ deploy_phase() {
       install -D -m 0755 "${plasma_src}/kscreen-baseline.py" \
         "${HOME}/.config/plasma/kscreen-baseline.py"
       ok ".config/plasma/kscreen-baseline.py"
+      # Display autoconfig vs. strict preservation of existing working setups:
+      # • /etc/skel (fresh ISO) or virgin install with empty ~/.local/share/kscreen/:
+      #     arm GPU display autoconfigurator for first Plasma login.
+      # • Existing machine with saved KScreen configs:
+      #     mark display-preserved so deploy/login NEVER changes working monitors.
+      mkdir -p "${HOME}/.local/state/dotfiles"
+      if [[ "$HOME" == "/etc/skel" ]]; then
+        : > "${HOME}/.local/state/dotfiles/display-autoconfig-armed"
+      elif { [[ -s "${HOME}/.config/kwinoutputconfig.json" ]] \
+             || { [[ -d "${HOME}/.local/share/kscreen" ]] \
+                  && [[ -n "$(find "${HOME}/.local/share/kscreen" -maxdepth 2 -type f -size +0c 2>/dev/null)" ]]; }; } \
+           && [[ ! -e "${HOME}/.local/state/dotfiles/display-autoconfig-armed" ]]; then
+        : > "${HOME}/.local/state/dotfiles/display-preserved"
+        : > "${HOME}/.local/state/dotfiles/scale-managed"
+        ok "existing display config detected (kwinoutputconfig.json / kscreen) — preserved working monitor setup"
+      elif [[ ! -e "${HOME}/.local/state/dotfiles/display-preserved" \
+              && ! -e "${HOME}/.local/state/dotfiles/display-autoconfig-done" ]]; then
+        : > "${HOME}/.local/state/dotfiles/display-autoconfig-armed"
+        log "virgin display state — armed GPU display autoconfigurator for first Plasma login"
+      fi
       # cheatsheet.sh — Meta+/ popup script that re-renders the
       # cyberpunk-dotfiles shortcuts table from ~/.config/
       # kglobalshortcutsrc each invocation (single source of truth).
@@ -3706,6 +4791,23 @@ deploy_phase() {
       deploy_templated_file \
         "${plasma_src}/cyberpunk-cheatsheet.desktop" \
         "${HOME}/.local/share/applications/cyberpunk-cheatsheet.desktop" 0644
+      if [[ -f "${plasma_src}/cybernotes.desktop" ]]; then
+        deploy_templated_file \
+          "${plasma_src}/cybernotes.desktop" \
+          "${HOME}/.local/share/applications/cybernotes.desktop" 0644
+      fi
+      if [[ "$HOME" != "/etc/skel" ]]; then
+        have kbuildsycoca6 && kbuildsycoca6 >/dev/null 2>&1 || true
+        # Stop KRunner if idle-running so next Meta+Space reloads krunnerrc
+        # (krunner_appstreamEnabled=false) and indexes cybernotes.desktop.
+        if have pgrep && pgrep -u "$USER" -x krunner >/dev/null 2>&1; then
+          if have kquitapp6; then
+            kquitapp6 krunner >/dev/null 2>&1 || true
+          else
+            systemctl --user stop plasma-krunner.service >/dev/null 2>&1 || true
+          fi
+        fi
+      fi
 
       # ── Security panel widget (replaces conky on the plasma path) ──
       # retire_conky_plasma:      remove conky's desktop integration
@@ -3720,16 +4822,23 @@ deploy_phase() {
       retire_conky_plasma
       install_security_panel_widget
       seed_security_panel_placement
+      install_cybernotes_widget
+      seed_cybernotes_placement
       ;;
   esac
 
-  # Single-file copies — common to both desktops.
-  local gtk2_src="${DOTFILES_DIR}/gtk-2.0/gtkrc"
-  [[ -f "$gtk2_src" ]] && { cp "$gtk2_src" "${HOME}/.gtkrc-2.0"; ok ".gtkrc-2.0"; }
+  # Always wire sectop TUI console + provenance boot auto-baseliner on EVERY role
+  # (Plasma, i3, headless server, dev-server).
+  install_sectop_and_autobaseline
 
-  # ~/.xsession is X11-only — only deploy on the i3 path.  Under SDDM +
-  # Plasma Wayland session, ~/.xsession is ignored anyway, but leaving
-  # a stale one around can confuse a misbehaving session-picker.
+  # Single-file copies — desktop-only GTK theme.
+  if [[ "$DESKTOP" != "headless" ]]; then
+    local gtk2_src="${DOTFILES_DIR}/gtk-2.0/gtkrc"
+    [[ -f "$gtk2_src" ]] && { cp "$gtk2_src" "${HOME}/.gtkrc-2.0"; ok ".gtkrc-2.0"; }
+  fi
+
+  # ~/.xsession is X11-only — only deploy on the i3 path.  Also disable the
+  # Plasma securitypanel poller when switching to i3 so conky isn't doubled.
   if [[ "$DESKTOP" == "i3" ]]; then
     local xsess="${SCRIPTS_DIR}/xsession.sh"
     if [[ -f "$xsess" ]]; then
@@ -3738,6 +4847,16 @@ deploy_phase() {
     fi
     local xres="${SCRIPTS_DIR}/Xresources"
     [[ -f "$xres" ]] && { cp "$xres" "${HOME}/.Xresources"; ok ".Xresources"; }
+    # Remove any KDE conky.desktop mask created on a prior --plasma deploy
+    if [[ -f "${HOME}/.local/share/applications/conky.desktop" ]] \
+       && grep -q '^NotShowIn=KDE;$' "${HOME}/.local/share/applications/conky.desktop" 2>/dev/null; then
+      rm -f "${HOME}/.local/share/applications/conky.desktop"
+    fi
+    rm -f "${HOME}/.config/systemd/user/plasma-workspace.target.wants/${SECURITY_PANEL_UNIT}.service" \
+          "${HOME}/.config/systemd/user/default.target.wants/${SECURITY_PANEL_UNIT}.service" 2>/dev/null || true
+    if sp_user_bus; then
+      systemctl --user disable --now "${SECURITY_PANEL_UNIT}.service" >/dev/null 2>&1 || true
+    fi
   fi
 
   local zshrc_src="${DOTFILES_DIR}/zsh/.zshrc"
@@ -3754,9 +4873,12 @@ deploy_phase() {
   chmod +x "${HOME}/.config/wallpaper/download_wallpaper.sh" 2>/dev/null || true
   chmod +x "${HOME}/.config/i3/scripts/"*.sh        2>/dev/null || true
   chmod +x "${HOME}/.config/polybar/scripts/"*.sh   2>/dev/null || true
-  chmod +x "${HOME}/.config/plasma/apply-theme.sh"  2>/dev/null || true
-  chmod +x "${HOME}/.config/plasma/cheatsheet.sh"   2>/dev/null || true
-  chmod +x "${HOME}/.config/plasma/kga_push.py"     2>/dev/null || true
+  chmod +x "${HOME}/.config/plasma/apply-theme.sh"               2>/dev/null || true
+  chmod +x "${HOME}/.config/plasma/configure-power.sh"           2>/dev/null || true
+  chmod +x "${HOME}/.config/plasma/sync-lockscreen-wallpaper.py" 2>/dev/null || true
+  chmod +x "${HOME}/.config/plasma/kscreen-baseline.py"          2>/dev/null || true
+  chmod +x "${HOME}/.config/plasma/cheatsheet.sh"                2>/dev/null || true
+  chmod +x "${HOME}/.config/plasma/kga_push.py"                  2>/dev/null || true
 
   # SECURITY: WireGuard config files contain a private key in cleartext.
   # `wg-quick` actually refuses to bring an interface up if the .conf is
@@ -3775,39 +4897,41 @@ deploy_phase() {
   [[ -f "${HOME}/.zsh_history" ]] && chmod 600 "${HOME}/.zsh_history" \
     2>/dev/null || true
 
-  # Desktop-specific config patches.
-  case "$DESKTOP" in
-    i3) patch_picom_backend ;;
-  esac
-  # Always patch conky window type — the function handles both desktops
-  # (i3: sed to 'override' + relaunch; plasma: deliberate no-op, since
-  # retire_conky_plasma removed the conky desktop integration there and
-  # the securitypanel widget replaced it).  Must run after deploy so
-  # rsync doesn't overwrite the patched config.
-  patch_conky_window_type
+  # Desktop-specific config patches (skipped on headless servers).
+  if [[ "$DESKTOP" != "headless" ]]; then
+    case "$DESKTOP" in
+      i3) patch_picom_backend ;;
+    esac
+    # Always patch conky window type — the function handles both desktops
+    # (i3: sed to 'override' + relaunch; plasma: deliberate no-op, since
+    # retire_conky_plasma removed the conky desktop integration there and
+    # the securitypanel widget replaced it).  Must run after deploy so
+    # rsync doesn't overwrite the patched config.
+    patch_conky_window_type
 
-  # Wallpaper: prefer the curated Unsplash hacker image
-  # (download_wallpaper.sh, SHA-256 pinned).  If the download fails —
-  # offline install, CDN unreachable, hash mismatch the user hasn't
-  # acked — fall back to the procedural Pillow generator so we always
-  # leave ~/.config/wallpaper/wallpaper.png in place.  The same PNG is
-  # consumed by feh (i3) and Plasma (kscreenlockerrc + apply-theme.sh).
-  if [[ -x "${HOME}/.config/wallpaper/download_wallpaper.sh" ]] \
-       && bash "${HOME}/.config/wallpaper/download_wallpaper.sh" \
-            >"${LOG_DIR}/wallpaper.log" 2>&1; then
-    ok "wallpaper (Unsplash, hacker theme)"
-  elif [[ -f "${HOME}/.config/wallpaper/generate_wallpaper.py" ]]; then
-    warn "online wallpaper download failed — using procedural generator"
-    python3 "${HOME}/.config/wallpaper/generate_wallpaper.py" \
-      --width 1920 --height 1080 \
-      --output "${HOME}/.config/wallpaper/wallpaper.png" \
-      && ok "wallpaper (procedural)" \
-      || warn "wallpaper generation also failed (see ${LOG_DIR}/wallpaper.log)"
-  else
-    warn "no wallpaper source available"
+    # Wallpaper: prefer the curated Unsplash hacker image
+    # (download_wallpaper.sh, SHA-256 pinned).  If the download fails —
+    # offline install, CDN unreachable, hash mismatch the user hasn't
+    # acked — fall back to the procedural Pillow generator so we always
+    # leave ~/.config/wallpaper/wallpaper.png in place.  The same PNG is
+    # consumed by feh (i3) and Plasma (kscreenlockerrc + apply-theme.sh).
+    if [[ -x "${HOME}/.config/wallpaper/download_wallpaper.sh" ]] \
+         && bash "${HOME}/.config/wallpaper/download_wallpaper.sh" \
+              >"${LOG_DIR}/wallpaper.log" 2>&1; then
+      ok "wallpaper (Unsplash, hacker theme)"
+    elif [[ -f "${HOME}/.config/wallpaper/generate_wallpaper.py" ]]; then
+      warn "online wallpaper download failed — using procedural generator"
+      python3 "${HOME}/.config/wallpaper/generate_wallpaper.py" \
+        --width 1920 --height 1080 \
+        --output "${HOME}/.config/wallpaper/wallpaper.png" \
+        && ok "wallpaper (procedural)" \
+        || warn "wallpaper generation also failed (see ${LOG_DIR}/wallpaper.log)"
+    else
+      warn "no wallpaper source available"
+    fi
+
+    mkdir -p "${HOME}/Pictures"
   fi
-
-  mkdir -p "${HOME}/Pictures"
 
   # Hyper-V Xorg config — only meaningful on Hyper-V with the i3/Xorg
   # stack.  Under plasma+Wayland Hyper-V there's no Xorg config to write;
@@ -3825,8 +4949,15 @@ deploy_phase() {
   # Display manager + greeter config — split by $DESKTOP.
   case "$DESKTOP" in
     i3)
-      # LightDM greeter — template substitution.  See deploy_templated_file
-      # for why this uses python3 str.replace and not sed/awk/bash.
+      # Copy wallpaper to a system-readable path so the lightdm greeter
+      # user can render it even when $HOME is mode 0700.
+      if [[ -f "${HOME}/.config/wallpaper/wallpaper.png" ]]; then
+        sudo install -D -m 0644 -o root -g root \
+          "${HOME}/.config/wallpaper/wallpaper.png" \
+          /usr/share/backgrounds/dotfiles-wallpaper.png 2>/dev/null \
+          && ok "/usr/share/backgrounds/dotfiles-wallpaper.png" || true
+      fi
+      # LightDM greeter — template substitution.
       deploy_templated_file \
         "${DOTFILES_DIR}/lightdm/lightdm-gtk-greeter.conf.in" \
         "/etc/lightdm/lightdm-gtk-greeter.conf" 0644
@@ -3869,68 +5000,53 @@ deploy_phase() {
         ok "/etc/sddm.conf.d/10-wayland.conf"
       fi
 
-      # VMs / no-KMS hypervisors: Plasma Wayland does not come up on
-      # virtio/vbox/VMware-SVGA/bochs GPUs — plasmashell crash-loops and
-      # the login screen freezes (verified on a Debian 13 virtio VM:
-      # kwin_wayland "failed to create dri2 screen", kdeconnectd/copyq
-      # coredumps, no :0 plasmashell).  Pin sddm to the X11 display
-      # server so only "Plasma (X11)" (plasmax11.desktop) is offered.
-      # Real NVIDIA hardware keeps the unpinned default from
-      # 10-wayland.conf and picks the session at the greeter.
-      # Probe the DRIVER (installed OR loaded), not just a loaded module:
-      # on a fresh NVIDIA box the dkms module is installed in stage 1 but
-      # not loaded until first reboot — probing lsmod alone mis-pinned
-      # brand-new NVIDIA hardware to X11.  Symmetric unpin: a pin written
-      # before the driver was present must be removed once NVIDIA shows
-      # up, or it survives every later re-run.
-      local nvidia_present=0
-      if modinfo nvidia >/dev/null 2>&1 \
-         || lsmod 2>/dev/null | grep -q '^nvidia' \
-         || [[ -d /proc/driver/nvidia ]] \
-         || dpkg -l 'nvidia-kernel-*' 'nvidia-open-kernel-*' 'nvidia-driver*' 2>/dev/null | grep -q '^ii'; then
-        nvidia_present=1
-      fi
-      if [[ "$nvidia_present" -eq 1 ]]; then
-        if [[ -f /etc/sddm.conf.d/20-displayserver-x11.conf ]]; then
-          sudo rm -f /etc/sddm.conf.d/20-displayserver-x11.conf
-          ok "removed stale /etc/sddm.conf.d/20-displayserver-x11.conf (NVIDIA present — Wayland session available)"
-        else
-          log "NVIDIA driver present — not pinning SDDM to X11 (Wayland session available)"
+      # Skip host-level SDDM X11 pinning and per-user sudoers when deploying
+      # into /etc/skel (Generic-OS ISO chroot build) — the ISO hook manages
+      # SDDM and sudoers for the real target user, not build-user `lbbuild`.
+      if [[ "$HOME" != "/etc/skel" ]]; then
+        local nvidia_present=0
+        if modinfo nvidia >/dev/null 2>&1 \
+           || lsmod 2>/dev/null | grep -q '^nvidia' \
+           || [[ -d /proc/driver/nvidia ]] \
+           || dpkg -l 'nvidia-kernel-*' 'nvidia-open-kernel-*' 'nvidia-driver*' 2>/dev/null | grep -q '^ii'; then
+          nvidia_present=1
         fi
-      else
-        sudo bash -c 'printf "[Main]\nDisplayServer=x11\n" > /etc/sddm.conf.d/20-displayserver-x11.conf'
-        ok "/etc/sddm.conf.d/20-displayserver-x11.conf (X11 pinned — no NVIDIA driver installed or loaded)"
-      fi
+        if [[ "$nvidia_present" -eq 1 ]]; then
+          if [[ -f /etc/sddm.conf.d/20-displayserver-x11.conf ]]; then
+            sudo rm -f /etc/sddm.conf.d/20-displayserver-x11.conf
+            ok "removed stale /etc/sddm.conf.d/20-displayserver-x11.conf (NVIDIA present — Wayland session available)"
+          else
+            log "NVIDIA driver present — not pinning SDDM to X11 (Wayland session available)"
+          fi
+        else
+          sudo bash -c 'printf "[Main]\nDisplayServer=x11\n" > /etc/sddm.conf.d/20-displayserver-x11.conf'
+          ok "/etc/sddm.conf.d/20-displayserver-x11.conf (X11 pinned — no NVIDIA driver installed or loaded)"
+        fi
 
-      # Passwordless read-only ss for the securitypanel's data layer.
-      # The netstat/listenports helpers prefer `sudo -n ss`: without
-      # root, `ss -p` only reports process names for sockets the calling
-      # user owns, so every root-owned connection (sshd, NetworkManager,
-      # VPN daemons, …) degrades to proc "-" in CONNECTIONS / LISTENING
-      # PORTS.  The narrow sudoers ruleset (harden) carries the same
-      # DOTFILES_NET alias; this drop-in gives non-hardened boxes the
-      # minimal equivalent for the widget.  Read-only commands only.
-      # Validate with visudo BEFORE installing — a broken sudoers file
-      # can lock root out (same discipline as _install_sudoers_file).
-      local net_sudoers
-      net_sudoers="$(mktemp)" || net_sudoers=""
-      if [[ -z "$net_sudoers" ]]; then
-        warn "mktemp failed — dotfiles-net sudoers not installed (root-owned sockets show no process name in the widget until a re-run or \`harden\`)"
-      fi
-      if [[ -n "$net_sudoers" ]]; then
-        cat > "$net_sudoers" <<EOF
+        # Stage & validate /etc/sudoers.d/dotfiles-net strictly inside a root-only
+        # 0700 /run directory (zero user-writable /tmp TOCTOU window).
+        if {
+          cat <<EOF
 # /etc/sudoers.d/dotfiles-net — passwordless read-only ss for the
 # Plasma securitypanel widget (dotfiles netstat.py / listenports.py).
 # Generated by local_setup.sh on $(date -Iseconds).
+Defaults!/usr/bin/ss !syslog, !pam_session
 ${USER} ALL=(root) NOPASSWD: /usr/bin/ss -ta -nip, /usr/bin/ss -ua -nip, /usr/bin/ss -wa -nip, /usr/bin/ss -tl -nlp, /usr/bin/ss -ul -nlp
 EOF
-        if visudo -cf "$net_sudoers" >/dev/null 2>&1; then
-          sudo install -m 0440 "$net_sudoers" /etc/sudoers.d/dotfiles-net
+        } | sudo bash -c '
+set -euo pipefail
+d="$(mktemp -d /run/dotfiles-sudoers.XXXXXX)"
+trap "rm -rf \"\$d\"" EXIT
+chmod 0700 "$d"
+cat > "$d/sudoers"
+chmod 0440 "$d/sudoers"
+/usr/sbin/visudo -cf "$d/sudoers" >/dev/null 2>&1
+install -m 0440 -o root -g root "$d/sudoers" /etc/sudoers.d/dotfiles-net
+'; then
           ok "/etc/sudoers.d/dotfiles-net (passwordless ss — full process names in the widget)"
         else
           warn "dotfiles-net sudoers failed visudo validation — not installed (widget degrades to user-owned procs only)"
         fi
-        rm -f "$net_sudoers"
       fi
 
       # Disable lightdm (if present from a previous i3 install) BEFORE
@@ -3949,21 +5065,24 @@ EOF
       fi
 
       # Live-apply theme + wallpaper if plasmashell is already running
-      # (e.g. re-deploying from a plasma session).  Otherwise the
-      # cyberpunk-theme.desktop autostart entry picks it up on first
-      # plasma login.  Both paths are idempotent.
+      # (explicit --reconfigure so KWin reloads updated kwinrc on deploy,
+      # while login autostart skips disruptive KWin reloads).
       if [[ -x "${HOME}/.config/plasma/apply-theme.sh" ]]; then
-        "${HOME}/.config/plasma/apply-theme.sh" || true
+        "${HOME}/.config/plasma/apply-theme.sh" --reconfigure || true
       fi
       ;;
   esac
 
-  # Mobile-only system hooks — chassis-gated inside each helper.  Runs
-  # AFTER the desktop deploy so an `--desktop=plasma` Plasma session is
-  # already in place to talk to (kscreen-doctor needs a Plasma session
-  # bus to be useful).  No-op on desktops / VMs.
-  deploy_suspend_hook
-  deploy_dock_handler
+  # Remediate legacy security/permission leftovers from older installs.
+  remediate_legacy_risks || true
+
+  # Chassis-gated system hooks (laptop suspend/dock + desktop never-sleep).
+  # Skipped on headless servers.
+  if [[ "$DESKTOP" != "headless" ]]; then
+    deploy_suspend_hook
+    deploy_dock_handler
+    deploy_desktop_power_policy
+  fi
 
   # Per-host overrides — final layer.  See apply_local_overrides() for
   # the rationale + DOTFILES_NO_LOCAL escape hatch.  Runs AFTER all
@@ -3971,6 +5090,12 @@ EOF
   # desktop-specific configs, including the Plasma single-file writes
   # above.  Tightly scoped to ~/.config/.
   apply_local_overrides
+
+  # Refresh user-persistence baseline on real user installs so legitimate
+  # `./local_setup.sh deploy` updates never false-alarm `user persist`.
+  if [[ "$HOME" != "/etc/skel" && -x "${SCRIPT_DIR}/scripts/audit.sh" ]]; then
+    "${SCRIPT_DIR}/scripts/audit.sh" --refresh-baseline user-persist >/dev/null 2>&1 || true
+  fi
 }
 
 # ============================================================
@@ -3997,48 +5122,76 @@ install_nerd_font() {
   fi
   log "Installing JetBrainsMono Nerd Font …"
   mkdir -p "${HOME}/.local/share/fonts/NerdFonts"
-  local rel="https://github.com/ryanoasis/nerd-fonts/releases/download/v3.3.0"
+  local nf_ver="v3.5.1"
+  local nf_sha256="fab782a66f7d3019da64f6572db9fc5d3a4bcb19f9fa13e2d8a62e3693d6396e"
+  local rel="https://github.com/ryanoasis/nerd-fonts/releases/download/${nf_ver}"
   local zip="${LOG_DIR}/JetBrainsMono.zip"
-  local sums="${LOG_DIR}/nerd-fonts-sha256.txt"
 
-  # SECURITY: Nerd Fonts ships a single SHA-256.txt manifest covering
-  # every font zip in a release.  We download the zip + the manifest,
-  # extract the line for our specific zip, and verify with sha256sum -c.
-  # If GitHub releases were ever tampered with, the manifest hash would
-  # need to be re-signed in lockstep — protects against simple CDN
-  # poisoning of the .zip alone.
-  curl -fsSL "$rel/JetBrainsMono.zip" -o "$zip" \
+  # SECURITY: verify against our locally committed SHA-256 pin (never trust a
+  # remote SHA-256.txt fetched from the same origin), enforce HTTPS TLS 1.2+,
+  # and extract safely rejecting symlinks and path traversal (ZipSlip).
+  curl --proto '=https' --tlsv1.2 -fsSL "$rel/JetBrainsMono.zip" -o "$zip" \
     || { warn "Nerd Font zip download failed"; return 1; }
-  curl -fsSL "$rel/SHA-256.txt"       -o "$sums" \
-    || { warn "Nerd Font SHA-256 manifest download failed"; return 1; }
-
-  local expected
-  expected="$(awk '$2=="JetBrainsMono.zip" {print $1}' "$sums" | head -1)"
-  if [[ -z "$expected" ]]; then
-    warn "JetBrainsMono.zip not listed in SHA-256.txt — refusing to install"
+  if ! printf '%s  %s\n' "$nf_sha256" "$zip" | sha256sum -c - >/dev/null 2>&1; then
+    warn "JetBrainsMono.zip SHA-256 mismatch against pinned ${nf_ver} — refusing to install"
+    rm -f "$zip"
     return 1
   fi
-  if ! ( cd "$LOG_DIR" \
-         && echo "$expected  JetBrainsMono.zip" | sha256sum -c - >/dev/null
-       ); then
-    warn "JetBrainsMono.zip SHA-256 mismatch — refusing to install"
-    return 1
-  fi
-  ok "JetBrainsMono.zip SHA-256 verified ($expected)"
+  ok "JetBrainsMono.zip SHA-256 verified (${nf_ver} pinned)"
 
-  python3 - "$zip" <<'PYEOF'
-import sys, zipfile, pathlib
-dest = pathlib.Path.home() / ".local/share/fonts/NerdFonts"
+  /usr/bin/python3 -I - "$zip" <<'PYEOF'
+import os, pathlib, stat, sys, zipfile
+dest = (pathlib.Path.home() / ".local/share/fonts/NerdFonts").resolve()
 dest.mkdir(parents=True, exist_ok=True)
-z = zipfile.ZipFile(sys.argv[1])
 n = 0
-for f in z.namelist():
-    if f.endswith(".ttf") and "NerdFont" in f:
-        z.extract(f, dest); n += 1
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for info in z.infolist():
+        if info.is_dir():
+            continue
+        # Reject symlinks (Unix mode bits in upper 16 bits of external_attr)
+        if stat.S_ISLNK(info.external_attr >> 16):
+            continue
+        name = os.path.basename(info.filename)
+        if not name.endswith(".ttf") or "NerdFont" not in name or "/" in name or "\\" in name or ".." in info.filename.split("/"):
+            continue
+        out_p = (dest / name).resolve()
+        if out_p.parent != dest:
+            continue
+        with z.open(info, "r") as src, open(out_p, "wb") as dst:
+            dst.write(src.read())
+        os.chmod(out_p, 0o644)
+        n += 1
 print(f"extracted {n} TTFs")
 PYEOF
   fc-cache -f "${HOME}/.local/share/fonts/" >/dev/null 2>&1 || true
   ok "JetBrainsMono Nerd Font installed"
+}
+
+# Pinned 40-hex commit SHAs for shell & tmux repos (zero mutable-HEAD clones or
+# remote `tpm/bin/install_plugins` script execution).
+readonly _PIN_OMZ_SHA="2dee1cb94f5221de0bc13f4f3fa3680d58207f9e"
+readonly _PIN_ZSH_AUTOSUGGEST_SHA="85919cd1ffa7d2d5412f6d3fe437ebdbeeec4fc5"
+readonly _PIN_ZSH_SYNTAX_SHA="c4d95591843d49838b7ad30081e7aba3135a6703"
+readonly _PIN_TPM_SHA="e261deb1b47614eed3400089ce7197dc68acc4eb"
+readonly _PIN_TMUX_SENSIBLE_SHA="25cb91f42d020f675bb0a2ce3fbd3a5d96119efa"
+readonly _PIN_TMUX_YANK_SHA="acfd36e4fcba99f8310a7dfb432111c242fe7392"
+readonly _PIN_TMUX_RESURRECT_SHA="cff343cf9e81983d3da0c8562b01616f12e8d548"
+readonly _PIN_TMUX_CONTINUUM_SHA="0698e8f4b17d6454c71bf5212895ec055c578da0"
+readonly _PIN_TMUX_FZF_SHA="e5f427e9dcf180ca92e2f8af47ba07f644fd4585"
+
+git_clone_pinned() {
+  local url="$1" sha="$2" dest="$3" logf="${4:-/dev/null}"
+  rm -rf "$dest"
+  mkdir -p "$dest"
+  if git -C "$dest" init -q >>"$logf" 2>&1 \
+     && git -C "$dest" remote add origin "$url" >>"$logf" 2>&1 \
+     && git -C "$dest" fetch --depth=1 -q origin "$sha" >>"$logf" 2>&1 \
+     && git -C "$dest" -c advice.detachedHead=false checkout -q FETCH_HEAD >>"$logf" 2>&1 \
+     && [[ "$(git -C "$dest" rev-parse HEAD 2>/dev/null)" == "$sha" ]]; then
+    return 0
+  fi
+  rm -rf "$dest"
+  return 1
 }
 
 install_omz() {
@@ -4046,15 +5199,11 @@ install_omz() {
     ok "oh-my-zsh already installed"
     return 0
   fi
-  log "Cloning oh-my-zsh …"
-  # SECURITY: avoid `curl ... | sh`.  The upstream install.sh just clones
-  # this repo and writes a default ~/.zshrc — we overwrite that .zshrc
-  # later anyway, so cloning is functionally equivalent and avoids
-  # piping arbitrary remote shell into our user.
-  rm -rf "${HOME}/.oh-my-zsh"
-  if git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git \
-       "${HOME}/.oh-my-zsh" >"${LOG_DIR}/omz.log" 2>&1; then
-    ok "oh-my-zsh cloned"
+  # SECURITY: pin exact 40-hex commit SHA instead of mutable HEAD or `curl | sh`.
+  log "Cloning oh-my-zsh (pinned ${_PIN_OMZ_SHA:0:10}) …"
+  if git_clone_pinned "https://github.com/ohmyzsh/ohmyzsh.git" \
+       "$_PIN_OMZ_SHA" "${HOME}/.oh-my-zsh" "${LOG_DIR}/omz.log"; then
+    ok "oh-my-zsh cloned (pinned)"
   else
     warn "oh-my-zsh clone failed (see ${LOG_DIR}/omz.log)"
     return 1
@@ -4063,18 +5212,22 @@ install_omz() {
 
 install_zsh_plugins() {
   local custom="${HOME}/.oh-my-zsh/custom"
-  local plugin repo dest
+  local plugin repo sha dest
   for plugin in zsh-autosuggestions zsh-syntax-highlighting; do
     case "$plugin" in
-      zsh-autosuggestions)     repo="https://github.com/zsh-users/zsh-autosuggestions" ;;
-      zsh-syntax-highlighting) repo="https://github.com/zsh-users/zsh-syntax-highlighting" ;;
+      zsh-autosuggestions)
+        repo="https://github.com/zsh-users/zsh-autosuggestions.git"
+        sha="$_PIN_ZSH_AUTOSUGGEST_SHA" ;;
+      zsh-syntax-highlighting)
+        repo="https://github.com/zsh-users/zsh-syntax-highlighting.git"
+        sha="$_PIN_ZSH_SYNTAX_SHA" ;;
     esac
     dest="${custom}/plugins/${plugin}"
     if [[ -d "$dest" ]]; then
       ok "${plugin} already present"
     else
-      git clone --depth=1 "$repo" "$dest" >/dev/null 2>&1 \
-        && ok "$plugin" || warn "$plugin clone failed"
+      git_clone_pinned "$repo" "$sha" "$dest" \
+        && ok "${plugin} (pinned)" || warn "$plugin clone failed"
     fi
   done
 }
@@ -4092,7 +5245,7 @@ install_starship() {
   # /usr/local/bin/.  We check apt-cache first to avoid the noisy
   # `Unable to locate package` failure on Debian 12 (bookworm), which
   # does not ship starship in main.
-  if apt-cache show starship >/dev/null 2>&1; then
+  if (( ! NO_SUDO )) && apt-cache show starship >/dev/null 2>&1; then
     log "Installing starship from apt …"
     if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
          --no-install-recommends starship \
@@ -4107,51 +5260,67 @@ install_starship() {
     log "starship not in apt (likely pre-trixie) — using tarball fallback"
   fi
 
-  # FALLBACK PATH (Debian 12 / older / apt failure): pull the arch-
-  # specific tarball directly from the GitHub release, verify its
-  # SHA256 against the published sidecar, and only then extract.  This
-  # turns a "trust whatever HTTP returns" install into a tamper-evident
-  # one — a compromised CDN can't ship a backdoored binary without also
-  # compromising the GitHub release.  We never pipe install.sh.
-  log "Installing starship from GitHub release (verified SHA256) …"
+  # FALLBACK PATH (Debian 12 / older / apt failure): download the locally
+  # version- and SHA-256-pinned tarball (matching scripts/lib/install-common.sh)
+  # over HTTPS TLS 1.2+ and extract safely via Python tarfile(filter="data").
+  log "Installing starship from pinned GitHub release (verified SHA-256) …"
   mkdir -p "${HOME}/.local/bin"
-  local arch tarball url tmp
+  local arch st_ver="v1.28.0" st_sha256="354eb37cf2e7ccbaead900d07e7b2f20e3e981ad0b2e6ea1390572fc5cb1d136"
+  local tarball url tmp
   arch="$(uname -m)"
-  case "$arch" in
-    x86_64)  tarball="starship-x86_64-unknown-linux-gnu.tar.gz" ;;
-    aarch64) tarball="starship-aarch64-unknown-linux-gnu.tar.gz" ;;
-    armv7l)  tarball="starship-arm-unknown-linux-musleabihf.tar.gz" ;;
-    *) warn "starship: unsupported arch '$arch'"; return 1 ;;
-  esac
-  url="https://github.com/starship/starship/releases/latest/download/${tarball}"
+  if [[ "$arch" != "x86_64" ]]; then
+    warn "starship: pinned fallback tarball only covers x86_64 (got '$arch') — install via apt or verify manually"
+    return 1
+  fi
+  tarball="starship-x86_64-unknown-linux-gnu.tar.gz"
+  url="https://github.com/starship/starship/releases/download/${st_ver}/${tarball}"
   tmp="$(mktemp -d)" || { warn "starship: mktemp -d failed"; return 1; }
   # shellcheck disable=SC2064
-  trap "rm -rf '$tmp'" RETURN
-  if ! curl -fsSL "$url"            -o "$tmp/starship.tar.gz" \
-    || ! curl -fsSL "${url}.sha256" -o "$tmp/starship.tar.gz.sha256"; then
+  trap "rm -rf '$tmp'; trap - RETURN" RETURN
+  if ! curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tmp/starship.tar.gz"; then
     warn "starship: download failed"
     return 1
   fi
-  ( cd "$tmp" \
-    && echo "$(awk '{print $1}' starship.tar.gz.sha256)  starship.tar.gz" \
-       | sha256sum -c - >/dev/null
-  ) || { warn "starship: SHA256 mismatch — refusing to install"; return 1; }
-  tar -C "$tmp" -xzf "$tmp/starship.tar.gz" starship
+  if ! printf '%s  %s\n' "$st_sha256" "$tmp/starship.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+    warn "starship: SHA-256 mismatch against pinned ${st_ver} — refusing to install"
+    return 1
+  fi
+  /usr/bin/python3 -I - "$tmp/starship.tar.gz" "$tmp" <<'PYEOF'
+import os, sys, tarfile
+dst_dir = os.path.realpath(sys.argv[2])
+with tarfile.open(sys.argv[1], "r:gz") as tf:
+    member = tf.getmember("starship")
+    if not member.isfile() or member.issym() or member.islnk():
+        raise SystemExit("starship archive member is not a regular file")
+    tf.extract(member, dst_dir, filter="data")
+PYEOF
   install -m 0755 "$tmp/starship" "${HOME}/.local/bin/starship"
-  ok "starship → ~/.local/bin/starship  (SHA256 verified)"
+  ok "starship → ~/.local/bin/starship (${st_ver}, pinned SHA-256 verified)"
 }
 
 install_tpm() {
-  if [[ -d "${HOME}/.tmux/plugins/tpm" ]]; then
-    ok "tpm already cloned"
-  else
-    git clone --depth=1 https://github.com/tmux-plugins/tpm \
-      "${HOME}/.tmux/plugins/tpm" >/dev/null 2>&1 \
-      && ok "tpm cloned" || warn "tpm clone failed"
-  fi
-  TMUX_PLUGIN_MANAGER_PATH="${HOME}/.tmux/plugins" \
-    "${HOME}/.tmux/plugins/tpm/bin/install_plugins" >/dev/null 2>&1 \
-    && ok "tmux plugins installed" || warn "tmux plugin install warnings (non-fatal)"
+  # SECURITY: clone tpm and all 5 configured tmux plugins at pinned 40-hex
+  # commit SHAs directly instead of executing remote `tpm/bin/install_plugins`.
+  local pdir="${HOME}/.tmux/plugins"
+  mkdir -p "$pdir"
+  local spec name url sha dest
+  for spec in \
+    "tpm|https://github.com/tmux-plugins/tpm.git|${_PIN_TPM_SHA}" \
+    "tmux-sensible|https://github.com/tmux-plugins/tmux-sensible.git|${_PIN_TMUX_SENSIBLE_SHA}" \
+    "tmux-yank|https://github.com/tmux-plugins/tmux-yank.git|${_PIN_TMUX_YANK_SHA}" \
+    "tmux-resurrect|https://github.com/tmux-plugins/tmux-resurrect.git|${_PIN_TMUX_RESURRECT_SHA}" \
+    "tmux-continuum|https://github.com/tmux-plugins/tmux-continuum.git|${_PIN_TMUX_CONTINUUM_SHA}" \
+    "tmux-fzf|https://github.com/sainnhe/tmux-fzf.git|${_PIN_TMUX_FZF_SHA}"; do
+    IFS='|' read -r name url sha <<< "$spec"
+    dest="${pdir}/${name}"
+    if [[ -d "$dest" ]]; then
+      ok "tmux plugin ${name} already present"
+    else
+      git_clone_pinned "$url" "$sha" "$dest" \
+        && ok "tmux plugin ${name} cloned (pinned)" \
+        || warn "tmux plugin ${name} clone failed"
+    fi
+  done
 }
 
 symlink_debian_aliases() {
@@ -4271,27 +5440,18 @@ install_nix() {
       warn "readme/nix.md for full-uninstall instructions and re-run."
     fi
   else
-    log "Installing Nix (daemon mode) — Debian official installer …"
-    # SECURITY note on `curl | sh`: Nix's installer is the canonical
-    # exception to the no-curl-pipe rule.  Mitigations we apply:
-    #   • --proto '=https' --tlsv1.2 — refuse downgrades on the wire.
-    #   • Multi-user (daemon) install — Nix store is root-owned, so a
-    #     post-install compromise can't poison /nix/store without
-    #     root.
-    #   • TLS pinning to nixos.org via curl + system CA bundle.
-    # The canonical alternative (Determinate Systems installer) is
-    # also `curl | sh`; same security model.  Users who want stronger
-    # supply-chain assurance can verify the installer's signature
-    # manually before running this script.
-    if ! sh <(curl --proto '=https' --tlsv1.2 -sSfL \
-                   https://nixos.org/nix/install) \
-           --daemon --no-channel-add --yes \
+    log "Installing Nix (daemon mode) via Debian-signed nix-setup-systemd package …"
+    # SECURITY: install Nix from Debian's GPG-signed apt repository
+    # (`nix-setup-systemd` + `nix-bin`) rather than executing `curl | sh`
+    # against an unpinned remote shell script.
+    if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nix-setup-systemd \
            >"${LOG_DIR}/nix_install.log" 2>&1; then
       tail -30 "${LOG_DIR}/nix_install.log" || true
-      warn "Nix install failed — see ${LOG_DIR}/nix_install.log"
+      warn "Nix apt install (nix-setup-systemd) failed — see ${LOG_DIR}/nix_install.log"
       return 1
     fi
-    ok "Nix daemon installed (multi-user mode)"
+    sudo usermod -aG nix-users "$USER" >/dev/null 2>&1 || true
+    ok "Nix daemon installed via Debian-signed nix-setup-systemd"
     if [[ -f /etc/profile.d/nix.sh ]]; then
       # shellcheck disable=SC1091
       . /etc/profile.d/nix.sh
@@ -4345,9 +5505,13 @@ EOF
 }
 
 terminal_phase() {
-  ensure_sudo
+  (( ! NO_SUDO )) && ensure_sudo
   log "Setting up terminal tools …"
-  install_nerd_font
+  if [[ "$DESKTOP" != "headless" ]]; then
+    install_nerd_font
+  else
+    log "Skipping GUI Nerd Font download on headless profile"
+  fi
   symlink_debian_aliases
   install_tpm
   install_omz
@@ -4356,9 +5520,19 @@ terminal_phase() {
   # OMZ install OVERWRITES ~/.zshrc; restore ours after.
   local zshrc_src="${DOTFILES_DIR}/zsh/.zshrc"
   [[ -f "$zshrc_src" ]] && { cp "$zshrc_src" "${HOME}/.zshrc"; ok ".zshrc redeployed"; }
-  set_default_shell
-  sudo sensors-detect --auto >"${LOG_DIR}/sensors.log" 2>&1 || true
-  ok "sensors-detect done"
+  # Ensure minimal / terminal-only runs still get the security telemetry
+  # engine + `sectop` interactive console + provenance auto-baseliner.
+  if [[ ! -f "${HOME}/.config/conky/sectop.py" ]]; then
+    deploy_one "conky" ".config/conky"
+  fi
+  install_sectop_and_autobaseline
+  if (( ! NO_SUDO )); then
+    set_default_shell
+    sudo sensors-detect --auto >"${LOG_DIR}/sensors.log" 2>&1 || true
+    ok "sensors-detect done"
+  else
+    log "Skipping set_default_shell + sensors-detect (--no-sudo)"
+  fi
   nvim_plugin_sync
   install_nix
 }
@@ -4391,10 +5565,8 @@ declare -a VAL_CHECKS_COMMON=(
   "bat|command -v bat || command -v batcat"
   "grc|command -v grc"
   "netstat|command -v netstat"
-  "conky|command -v conky"
-  "conky launch.sh|test -x ${HOME}/.config/conky/launch.sh"
+  "security telemetry|test -f ${HOME}/.config/conky/health.py && test -f ${HOME}/.config/conky/securitypanel_data.py"
   "lm-sensors|command -v sensors"
-  "conky config|test -f ${HOME}/.config/conky/conky.conf"
   "mullvad CLI|command -v mullvad"
   "mullvad daemon|systemctl is-active mullvad-daemon"
   "wg-quick|command -v wg-quick"
@@ -4411,12 +5583,46 @@ declare -a VAL_CHECKS_COMMON=(
   "powertop|command -v powertop || test -x /usr/sbin/powertop"
   "fwupd|command -v fwupdmgr || test -x /usr/bin/fwupdmgr"
   "direnv|command -v direnv"
+  "sectop TUI|test -x ${HOME}/.local/bin/sectop"
+  "notes CLI|test -x ${HOME}/.local/bin/notes"
+  "auto-baseliner|test -x ${HOME}/.local/share/dotfiles/securitypanel/auto_baseline.py"
+)
+
+# Headless / dev-server checks — shell + security telemetry + sectop (no GUI).
+declare -a VAL_CHECKS_HEADLESS=(
+  "tmux|command -v tmux"
+  "neovim|command -v nvim"
+  "zsh|command -v zsh"
+  "fzf|command -v fzf"
+  "starship|command -v starship || test -x ${HOME}/.local/bin/starship"
+  "oh-my-zsh|test -d ${HOME}/.oh-my-zsh"
+  "tpm|test -d ${HOME}/.tmux/plugins/tpm"
+  "tmux config|test -f ${HOME}/.config/tmux/tmux.conf"
+  "nvim config|test -f ${HOME}/.config/nvim/init.lua"
+  "~/.zshrc|test -f ${HOME}/.zshrc"
+  "starship config|test -f ${HOME}/.config/starship/starship.toml"
+  "default shell zsh|getent passwd $USER | cut -d: -f7 | grep -q zsh"
+  "bat|command -v bat || command -v batcat"
+  "grc|command -v grc"
+  "ss / iproute2|command -v ss"
+  "btop|command -v btop"
+  "sectop TUI|test -x ${HOME}/.local/bin/sectop"
+  "notes CLI|test -x ${HOME}/.local/bin/notes"
+  "auto-baseliner|test -x ${HOME}/.local/share/dotfiles/securitypanel/auto_baseline.py"
+  "health telemetry|test -f ${HOME}/.config/conky/health.py"
+  "inbound defense|test -f ${HOME}/.config/conky/inbound_data.py"
+  "allowlists feed|test -f ${HOME}/.config/conky/allowlists_data.py"
+  "wg|command -v wg"
+  "direnv|command -v direnv"
 )
 
 # i3 path — X11 stack: WM, compositor, bar, launcher, notifications,
 # screenshot, DM, lockscreen script, polybar helper scripts.
 declare -a VAL_CHECKS_I3=(
   "i3|command -v i3"
+  "conky|command -v conky"
+  "conky launch.sh|test -x ${HOME}/.config/conky/launch.sh"
+  "conky config|test -f ${HOME}/.config/conky/conky.conf"
   "polybar|command -v polybar"
   "picom|command -v picom"
   "rofi|command -v rofi"
@@ -4425,6 +5631,7 @@ declare -a VAL_CHECKS_I3=(
   "lightdm enabled|systemctl is-enabled lightdm"
   "~/.xsession|test -x ${HOME}/.xsession"
   "~/.config/i3/config|test -f ${HOME}/.config/i3/config"
+  "i3 power-policy.sh|test -x ${HOME}/.config/i3/scripts/power-policy.sh"
   "lockscreen script|test -x ${HOME}/.config/lockscreen/lock.sh"
   "rofi config|test -f ${HOME}/.config/rofi/config.rasi"
   "polybar config|test -f ${HOME}/.config/polybar/config.ini"
@@ -4469,10 +5676,16 @@ declare -a VAL_CHECKS_PLASMA=(
   # defaults); a leftover conky.desktop is a real regression.
   "conky autostart retired|! test -e ${HOME}/.config/autostart/conky.desktop"
   "conky pin retired|! grep -q 'conky-desktop-pin' ${HOME}/.config/kwinrulesrc 2>/dev/null"
+  "conky package absent|! dpkg -l conky-all conky-std conky 2>/dev/null | grep -q '^ii'"
+  "conky process absent|! pgrep -u $USER -x conky"
   "kscreenlockerrc|test -f ${HOME}/.config/kscreenlockerrc"
   "CyberpunkCyan color scheme|test -f ${HOME}/.local/share/color-schemes/CyberpunkCyan.colors"
   "konsole CyberpunkCyan profile|test -f ${HOME}/.local/share/konsole/CyberpunkCyan.profile"
   "apply-theme.sh|test -x ${HOME}/.config/plasma/apply-theme.sh"
+  "configure-power.sh|test -x ${HOME}/.config/plasma/configure-power.sh"
+  "sync-lockscreen-wallpaper.py|test -x ${HOME}/.config/plasma/sync-lockscreen-wallpaper.py"
+  "kscreen-baseline.py|test -x ${HOME}/.config/plasma/kscreen-baseline.py"
+  "wallpaper-sync path unit|test -f ${HOME}/.config/systemd/user/dotfiles-wallpaper-sync.path"
   "cyberpunk-theme autostart|test -f ${HOME}/.config/autostart/cyberpunk-theme.desktop"
   "/etc/sddm.conf.d/10-wayland.conf|test -f /etc/sddm.conf.d/10-wayland.conf"
   # securitypanel widget — the plasma-path dashboard (replaces conky).
@@ -4482,8 +5695,12 @@ declare -a VAL_CHECKS_PLASMA=(
   "securitypanel plasmoid|test -f ${HOME}/.local/share/plasma/plasmoids/org.dotfiles.securitypanel/metadata.json"
   "securitypanel poller|test -x ${HOME}/.local/share/dotfiles/securitypanel/poller.py"
   "securitypanel unit|test -f ${HOME}/.config/systemd/user/dotfiles-security-panel.service"
-  "securitypanel unit enabled|systemctl --user is-enabled dotfiles-security-panel 2>/dev/null | grep -qx enabled || test -L ${HOME}/.config/systemd/user/default.target.wants/dotfiles-security-panel.service"
+  "securitypanel unit enabled|systemctl --user is-enabled dotfiles-security-panel 2>/dev/null | grep -qx enabled || test -L ${HOME}/.config/systemd/user/plasma-workspace.target.wants/dotfiles-security-panel.service || test -L ${HOME}/.config/systemd/user/default.target.wants/dotfiles-security-panel.service"
   "securitypanel placement|grep -q 'plugin=org.dotfiles.securitypanel' ${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc 2>/dev/null || test -f ${HOME}/.config/autostart/dotfiles-securitypanel-placement.desktop"
+  "cybernotes plasmoid|test -f ${HOME}/.local/share/plasma/plasmoids/org.dotfiles.cybernotes/contents/ui/main.qml"
+  "plasma-widgets-addons (cybernotes backend)|dpkg -s plasma-widgets-addons >/dev/null 2>&1"
+  "cybernotes launcher|test -f ${HOME}/.local/share/applications/cybernotes.desktop"
+  "krunner appstream disabled|grep -q 'krunner_appstreamEnabled=false' ${HOME}/.config/krunnerrc"
 )
 
 # ============================================================
@@ -4533,15 +5750,14 @@ _sudoers_narrow() {
 # a password.  Anything else still prompts — including \`sudo -i\`,
 # \`sudo bash\`, \`sudo su\`, \`sudo nano /etc/...\`, etc.
 
+# SECURITY: Never use trailing \`*\` wildcards in sudoers — sudoers(5) fnmatch
+# \`*\` matches whitespace + extra arguments (e.g. systemctl stop wg-quick@a ufw.service).
+# Anchored POSIX ERE regexes (\`^...$\`) restrict arguments to a single safe unit name.
 Cmnd_Alias DOTFILES_VPN = \\
-    /usr/bin/wg-quick up *,            \\
-    /usr/bin/wg-quick down *,          \\
-    /usr/bin/wg show,                  \\
-    /usr/bin/wg show *,                \\
-    /usr/bin/systemctl start  wg-quick@*, \\
-    /usr/bin/systemctl stop   wg-quick@*, \\
-    /usr/bin/systemctl status wg-quick@*, \\
-    /usr/bin/ls /etc/wireguard,        \\
+    /usr/bin/wg show, \\
+    /usr/bin/wg ^show [A-Za-z0-9_-]{1,32}$, \\
+    /usr/bin/systemctl ^(start|stop|status) wg-quick@[A-Za-z0-9_-]{1,32}(\\.service)?$, \\
+    /usr/bin/ls /etc/wireguard, \\
     /usr/bin/ls /etc/wireguard/
 
 # SECURITY: \`apt-get -y install *\` would let the user
@@ -4554,11 +5770,6 @@ Cmnd_Alias DOTFILES_APT = \\
     /usr/bin/apt-get update,           \\
     /usr/bin/apt-get clean,            \\
     /usr/bin/apt-get autoclean
-
-Cmnd_Alias DOTFILES_SVC = \\
-    /usr/bin/systemctl restart polybar, \\
-    /usr/bin/systemctl restart picom,   \\
-    /usr/bin/systemctl restart lightdm
 
 # Network introspection — used by conky's listenports.py and netstat.py.
 # \`ss -p\` shows process names for sockets owned by other users only when
@@ -4574,21 +5785,27 @@ Cmnd_Alias DOTFILES_NET = \\
 
 # Security event log (Tier 2) — the ONLY privileged write the dotfiles
 # need at runtime.  The helper takes NO arguments (the log path is
-# hard-coded), reads ONE validated JSON record from stdin, and appends it
-# to the root-owned, append-only /var/log/dotfiles/security.log.  It is
-# root-owned 0755 (not user-writable), so this NOPASSWD grant can't be
-# repurposed.  See readme/security.md → "Security event log".
+# hard-coded), reads ONE validated JSON record from stdin, stamps root
+# host_ts + monotonic seq + root-secret HMAC chain, enforces a flood rate
+# limit, and appends to root-owned, append-only /var/log/dotfiles/security.log.
 Cmnd_Alias DOTFILES_SECLOG = \\
     /usr/local/lib/dotfiles/seclog-append
 
-# Read-only audit query — lets health.py attribute a touched monitored
-# file to a comm/pid/uid via \`ausearch -k integrity\`.  ausearch only
-# READS the audit log (no state change, no privilege escalation), so it's
-# safe to NOPASSWD; scoped to the integrity key.
-Cmnd_Alias DOTFILES_AUDITQ = \\
-    /usr/sbin/ausearch -k integrity *
+# Critical-file SHA-256, boot/SMART, & inbound defense zero-arg root helpers —
+# return ONLY \`<sha256>  <path>\` or sanitized JSON scalars, never raw secrets.
+Cmnd_Alias DOTFILES_CRITFILES = \\
+    /usr/local/lib/dotfiles/critfile-hashes, \\
+    /usr/local/lib/dotfiles/disk-boot-probe, \\
+    /usr/local/lib/dotfiles/net-defense-probe
 
-${USER} ALL=(root) NOPASSWD: DOTFILES_VPN, DOTFILES_APT, DOTFILES_SVC, DOTFILES_NET, DOTFILES_SECLOG, DOTFILES_AUDITQ
+# Read-only audit query — exact fixed arguments only (no trailing \`*\`
+# wildcard that would allow passing \`--input <arbitrary-file>\`).
+Cmnd_Alias DOTFILES_AUDITQ = \\
+    /usr/sbin/ausearch --input-logs -i -k integrity -ts recent, \\
+    /usr/sbin/ausearch --input-logs -i -k integrity
+
+Defaults!/usr/bin/ss, /usr/local/lib/dotfiles/critfile-hashes, /usr/local/lib/dotfiles/disk-boot-probe, /usr/local/lib/dotfiles/net-defense-probe !syslog, !pam_session
+${USER} ALL=(root) NOPASSWD: DOTFILES_VPN, DOTFILES_APT, DOTFILES_NET, DOTFILES_SECLOG, DOTFILES_CRITFILES, DOTFILES_AUDITQ
 EOF
 }
 
@@ -4605,42 +5822,58 @@ ${USER} ALL=(ALL) NOPASSWD: ALL
 EOF
 }
 
+_sudo_install_sudoers_stdin() {
+  # Validate and install a sudoers drop-in strictly inside a root-only 0700 /run
+  # directory (zero user-writable /tmp TOCTOU window).
+  local target="$1"
+  sudo bash -c '
+set -euo pipefail
+target="$1"
+d="$(mktemp -d /run/dotfiles-sudoers.XXXXXX)"
+trap "rm -rf \"\$d\"" EXIT
+chmod 0700 "$d"
+cat > "$d/sudoers"
+chmod 0440 "$d/sudoers"
+/usr/sbin/visudo -c -f "$d/sudoers" >/dev/null
+install -m 0440 -o root -g root "$d/sudoers" "$target"
+' _ "$target"
+}
+
 _install_sudoers_file() {
-  local content="$1" tmp
-  # mktemp failure here is dangerous: a missing $tmp would cause `printf
-  # > $tmp` to fail with a confusing error AND leave /etc/sudoers.d/$USER
-  # in whatever state it was.  Hard-fail so the user notices.
-  tmp="$(mktemp)" || die "mktemp failed in _install_sudoers_file"
-  # shellcheck disable=SC2064
-  trap "rm -f '$tmp'" RETURN
-  printf '%s\n' "$content" > "$tmp"
-  # Validate before installing — a broken sudoers file can permanently
-  # break sudo for this user.
-  if ! sudo visudo -c -f "$tmp" >/dev/null; then
-    err "sudoers content failed visudo -c — refusing to install"
-    return 1
-  fi
-  # Foreign-config guard: if the target already exists and is NOT one of
-  # ours (no dotfiles generation marker), it is the user's own sudoers
-  # policy — preserve it verbatim before replacing it.  The backup name
-  # contains a '.', so sudo's parser skips it (sudoers.d ignores any file
-  # with a dot or trailing '~'): it can never affect live sudo behaviour.
+  local content="$1"
   local target="/etc/sudoers.d/${USER}"
+  # Foreign-config guard: if the target already exists and is NOT one of
+  # ours (no dotfiles generation marker), preserve it verbatim before replacing.
   if [[ -f "$target" ]] && ! sudo grep -q "Generated by ./local_setup.sh" "$target" 2>/dev/null; then
     sudo install -m 0440 -o root -g root "$target" "${target}.dotfiles-pre-$(date +%Y%m%d-%H%M%S)" \
       && warn "pre-existing ${target} backed up to ${target}.dotfiles-pre-* (restored by \`unharden\`)" \
       || warn "could not back up ${target} — replacing it with the dotfiles ruleset"
   fi
-  sudo install -m 0440 -o root -g root "$tmp" "$target"
+  if ! printf '%s\n' "$content" | _sudo_install_sudoers_stdin "$target"; then
+    err "sudoers content failed visudo -c — refusing to install"
+    return 1
+  fi
+}
+
+_sudoers_hardening_defaults() {
+  cat <<EOF
+# /etc/sudoers.d/dotfiles-hardening-defaults
+# Managed by ./local_setup.sh harden — isolate sudo PTY & limit ticket caching
+Defaults:${USER} timestamp_timeout=1, tty_tickets, use_pty, passwd_tries=3
+EOF
 }
 
 harden_sudo() {
   log "Narrowing /etc/sudoers.d/${USER} (NOPASSWD limited to VPN + apt + svc)…"
+  if ! _sudoers_hardening_defaults | _sudo_install_sudoers_stdin /etc/sudoers.d/dotfiles-hardening-defaults 2>/dev/null; then
+    warn "dotfiles-hardening-defaults failed visudo -c — skipping Defaults drop-in"
+  fi
   _install_sudoers_file "$(_sudoers_narrow)" \
-    && ok "sudoers narrowed (run \`./local_setup.sh unharden\` to revert; see readme/security.md for the post-narrow recovery flow)"
+    && ok "sudoers narrowed (timestamp_timeout=1, use_pty, tty_tickets; revert with \`./local_setup.sh unharden\`)"
 }
 
 unharden_sudo() {
+  sudo rm -f /etc/sudoers.d/dotfiles-hardening-defaults 2>/dev/null || true
   # Correct inverse on an existing system: if the baseline/harden guard
   # preserved the user's pre-existing sudoers file, restoring THAT is
   # the right revert — not re-broadening on top of it.
@@ -4675,66 +5908,211 @@ unharden_sudo() {
 # health.py over to the privileged writer.
 SECLOG_HELPER_SRC="${DOTFILES_DIR}/system/usr/local/lib/dotfiles/seclog-append"
 SECLOG_HELPER_DST="/usr/local/lib/dotfiles/seclog-append"
+CRITFILES_HELPER_SRC="${DOTFILES_DIR}/system/usr/local/lib/dotfiles/critfile-hashes"
+CRITFILES_HELPER_DST="/usr/local/lib/dotfiles/critfile-hashes"
+DISKBOOT_HELPER_SRC="${DOTFILES_DIR}/system/usr/local/lib/dotfiles/disk-boot-probe"
+DISKBOOT_HELPER_DST="/usr/local/lib/dotfiles/disk-boot-probe"
+NETDEF_HELPER_SRC="${DOTFILES_DIR}/system/usr/local/lib/dotfiles/net-defense-probe"
+NETDEF_HELPER_DST="/usr/local/lib/dotfiles/net-defense-probe"
+POLICY_HELPER_SRC="${SCRIPTS_DIR}/policy-auth.sh"
+POLICY_HELPER_DST="/usr/local/lib/dotfiles/policy-auth"
+LEDGER_HELPER_SRC="${DOTFILES_DIR}/system/usr/local/lib/dotfiles/allowlist-ledgerctl"
+LEDGER_HELPER_DST="/usr/local/lib/dotfiles/allowlist-ledgerctl"
+SECLOG_ROTATE_SRC="${DOTFILES_DIR}/system/usr/local/lib/dotfiles/dotfiles-seclog-rotate.c"
+SECLOG_ROTATE_DST="/usr/local/lib/dotfiles/dotfiles-seclog-rotate"
 SECLOG_ROOT_LOG="/var/log/dotfiles/security.log"
 
 harden_seclog() {
-  log "Installing Tier-2 security log (root-owned, append-only)…"
+  log "Installing Tier-2 security log + zero-arg telemetry probe helpers…"
   if [[ ! -f "$SECLOG_HELPER_SRC" ]]; then
     warn "seclog-append helper missing from repo ($SECLOG_HELPER_SRC) — skipping Tier 2"
     return 1
   fi
   sudo install -D -m 0755 -o root -g root "$SECLOG_HELPER_SRC" "$SECLOG_HELPER_DST" \
     || { warn "could not install seclog-append helper"; return 1; }
-  sudo install -d -m 0755 -o root -g root "$(dirname "$SECLOG_ROOT_LOG")"
-  if [[ ! -f "$SECLOG_ROOT_LOG" ]]; then
-    sudo install -m 0644 -o root -g root /dev/null "$SECLOG_ROOT_LOG"
+  if [[ -f "$CRITFILES_HELPER_SRC" ]]; then
+    sudo install -D -m 0755 -o root -g root "$CRITFILES_HELPER_SRC" "$CRITFILES_HELPER_DST" \
+      || warn "could not install critfile-hashes helper"
   fi
-  # Arm append-only.  chattr can fail on filesystems without support
-  # (the file is still root-owned, which is most of the protection), so
-  # this is a warning, not a hard failure.
+  if [[ -f "$DISKBOOT_HELPER_SRC" ]]; then
+    sudo install -D -m 0755 -o root -g root "$DISKBOOT_HELPER_SRC" "$DISKBOOT_HELPER_DST" \
+      || warn "could not install disk-boot-probe helper"
+  fi
+  if [[ -f "$NETDEF_HELPER_SRC" ]]; then
+    sudo install -D -m 0755 -o root -g root "$NETDEF_HELPER_SRC" "$NETDEF_HELPER_DST" \
+      || warn "could not install net-defense-probe helper"
+  fi
+  if [[ -f "$POLICY_HELPER_SRC" ]]; then
+    sudo install -D -m 0755 -o root -g root "$POLICY_HELPER_SRC" "$POLICY_HELPER_DST" \
+      || warn "could not install policy-auth helper"
+  fi
+  if [[ -f "$LEDGER_HELPER_SRC" ]]; then
+    sudo install -D -m 0755 -o root -g root "$LEDGER_HELPER_SRC" "$LEDGER_HELPER_DST" \
+      || warn "could not install allowlist-ledgerctl helper"
+  fi
+  # Compile dedicated zero-arg ELF rotation helper (`dotfiles-seclog-rotate`, 0700 root:root +i)
+  # inside a root-only 0700 /run directory so net-defense-probe never trusts user-mutable PROCTITLE.
+  if [[ -f "$SECLOG_ROTATE_SRC" ]] && command -v gcc >/dev/null 2>&1; then
+    if sudo bash -c '
+set -euo pipefail
+src="$1"; dst="$2"
+d="$(mktemp -d /run/dotfiles-cc.XXXXXX)"
+trap "rm -rf \"\$d\"" EXIT
+chmod 0700 "$d"
+cp -- "$src" "$d/rotate.c"
+gcc -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,relro,-z,now "$d/rotate.c" -o "$d/rotate"
+chattr -i "$dst" 2>/dev/null || true
+install -D -m 0700 -o root -g root "$d/rotate" "$dst"
+chattr +i "$dst" 2>/dev/null || true
+' _ "$SECLOG_ROTATE_SRC" "$SECLOG_ROTATE_DST"; then
+      ok "compiled + sealed zero-arg rotation helper → $SECLOG_ROTATE_DST (0700 root:root, +i)"
+    else
+      warn "could not compile dotfiles-seclog-rotate helper"
+    fi
+  fi
+  # Install root-owned forensics library so `forensic-scan.sh` root blocks NEVER
+  # import Python modules from a user-writable or VM-shared repo checkout.
+  local _fl_dst="/usr/local/lib/dotfiles/forensics"
+  sudo install -d -m 0755 -o root -g root "$_fl_dst"
+  local _fl_f
+  for _fl_f in proc_forensics.py health.py; do
+    if [[ -f "${DOTFILES_DIR}/conky/${_fl_f}" ]]; then
+      sudo install -m 0644 -o root -g root "${DOTFILES_DIR}/conky/${_fl_f}" "${_fl_dst}/${_fl_f}" \
+        || warn "could not install root forensics lib ${_fl_f}"
+    fi
+  done
+  # Snapshot deployed user-space collector script + user systemd unit hashes into
+  # root-owned immutable /etc/dotfiles/collector-hashes.sha256 directly via stdin
+  # into a root-only /run staging file (zero /tmp TOCTOU).
+  rm -rf "${HOME}/.config/conky/__pycache__" "${HOME}/.local/share/dotfiles/securitypanel/__pycache__" 2>/dev/null || true
+  local _ch_data="" _cf _h_ln
+  for _cf in "${HOME}/.config/conky/"*.py \
+             "${HOME}/.config/conky/clipboard-status.sh" \
+             "${HOME}/.local/share/dotfiles/securitypanel/"*.py \
+             "${HOME}/.config/systemd/user/dotfiles-security-panel.service" \
+             "${HOME}/.config/systemd/user/dotfiles-auto-baseline.service"; do
+    if [[ -f "$_cf" && ! -L "$_cf" ]]; then
+      _h_ln="$(sha256sum "$_cf" 2>/dev/null || true)"
+      [[ -n "$_h_ln" ]] && _ch_data+="${_h_ln}"$'\n'
+    fi
+  done
+  if [[ -n "$_ch_data" ]]; then
+    printf '%s' "$_ch_data" | sudo bash -c '
+set -euo pipefail
+install -d -m 0755 /etc/dotfiles
+chattr -i /etc/dotfiles/collector-hashes.sha256 2>/dev/null || true
+install -m 0644 -o root -g root /dev/stdin /etc/dotfiles/collector-hashes.sha256
+chattr +i /etc/dotfiles/collector-hashes.sha256 2>/dev/null || true
+'
+  fi
+  local log_grp
+  log_grp="$(id -gn 2>/dev/null || echo adm)"
+  sudo install -d -m 0700 -o root -g root /var/lib/dotfiles/seclog
+  # Migrate legacy state/lock files out of /var/log/dotfiles into root-only /var/lib/dotfiles/seclog
+  # so normal seclog-append / allowlist-ledgerctl calls never trigger auditd rules on /var/log/dotfiles.
+  sudo bash -c '
+set -euo pipefail
+if [[ -f /var/log/dotfiles/.chain.state && ! -f /var/lib/dotfiles/seclog/chain.state ]]; then
+  install -m 0600 -o root -g root /var/log/dotfiles/.chain.state /var/lib/dotfiles/seclog/chain.state
+fi
+rm -f /var/log/dotfiles/.chain.state /var/log/dotfiles/.chain.state.tmp \
+      /var/log/dotfiles/.ratelimit /var/log/dotfiles/.ratelimit.tmp \
+      /var/log/dotfiles/.lock /var/log/dotfiles/.ledger.lock 2>/dev/null || true
+'
+  sudo install -d -m 0750 -o root -g "$log_grp" "$(dirname "$SECLOG_ROOT_LOG")"
+  if [[ ! -f "$SECLOG_ROOT_LOG" ]]; then
+    sudo install -m 0640 -o root -g "$log_grp" /dev/null "$SECLOG_ROOT_LOG"
+  else
+    sudo chattr -a "$SECLOG_ROOT_LOG" 2>/dev/null || true
+    sudo chown "root:${log_grp}" "$SECLOG_ROOT_LOG" 2>/dev/null || true
+    sudo chmod 0640 "$SECLOG_ROOT_LOG" 2>/dev/null || true
+  fi
   if ! sudo chattr +a "$SECLOG_ROOT_LOG" 2>/dev/null; then
     warn "chattr +a failed on $SECLOG_ROOT_LOG (fs may not support it; root ownership still applies)"
   fi
-  ok "Tier-2 security log armed → $SECLOG_ROOT_LOG (view: \`seclog\`)"
+  ok "Tier-2 security log armed → $SECLOG_ROOT_LOG (0640 root:${log_grp}, +a)"
 }
 
 unharden_seclog() {
-  log "Reverting Tier-2 security log (helper removed; log kept as record)…"
-  # Drop the append-only attribute so the file behaves normally again.
-  [[ -f "$SECLOG_ROOT_LOG"     ]] && sudo chattr -a "$SECLOG_ROOT_LOG"     2>/dev/null
-  [[ -f "${SECLOG_ROOT_LOG}.1" ]] && sudo chattr -a "${SECLOG_ROOT_LOG}.1" 2>/dev/null
-  # Remove the helper.  seclog.py needs BOTH helper + root log present to
-  # route to Tier 2, so removing the helper alone is enough to fall back
-  # to the Tier-1 user log; the root log is left in place as a historical
-  # audit artifact (delete it by hand if you want it gone).
-  sudo rm -f "$SECLOG_HELPER_DST"
+  log "Reverting Tier-2 security log (helpers removed; log kept as record)…"
+  [[ -f "$SECLOG_ROOT_LOG" ]] && sudo chattr -a "$SECLOG_ROOT_LOG" 2>/dev/null || true
+  local rot
+  for rot in 1 2 3 4 5 6 7 8; do
+    [[ -f "${SECLOG_ROOT_LOG}.${rot}" ]] && sudo chattr -a "${SECLOG_ROOT_LOG}.${rot}" 2>/dev/null || true
+  done
+  sudo chattr -i /etc/dotfiles/collector-hashes.sha256 "$SECLOG_ROTATE_DST" 2>/dev/null || true
+  sudo rm -f /etc/dotfiles/collector-hashes.sha256 "$SECLOG_ROTATE_DST" 2>/dev/null || true
+  sudo rm -f "$SECLOG_HELPER_DST" "$CRITFILES_HELPER_DST" "$DISKBOOT_HELPER_DST" "$NETDEF_HELPER_DST" "$POLICY_HELPER_DST" "$LEDGER_HELPER_DST"
+  sudo rm -rf /usr/local/lib/dotfiles/forensics /var/lib/dotfiles/seclog 2>/dev/null || true
   sudo rmdir --ignore-fail-on-non-empty "$(dirname "$SECLOG_HELPER_DST")" 2>/dev/null || true
   ok "Tier-2 reverted — security log falls back to ~/.local/state/dotfiles/security.log"
 }
 
 # --- 2. ufw firewall ----------------------------------------
-# Order matters: ALWAYS allow ssh BEFORE enable, otherwise we lock our
-# own SSH session out of the box.  `ufw enable` from inside an SSH
-# session is well-tested as long as the allow rule precedes it.
+# Order matters: ALWAYS allow ssh BEFORE enable when SSH is required,
+# otherwise we lock our own SSH session out of the box.
+# On local plasma/i3 desktops without an active SSH session (and without
+# explicit `/etc/dotfiles/allow-inbound-ssh`), keep inbound 22/tcp CLOSED.
+_has_sshd_ancestor() {
+  /usr/bin/python3 -I - <<'PYEOF'
+import os, stat, sys
+from pathlib import Path
+pid = os.getpid()
+seen = set()
+while pid > 1 and pid not in seen:
+    seen.add(pid)
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+        exe_c = exe[:-10] if exe.endswith(" (deleted)") else exe
+        if exe_c in ("/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"):
+            st = os.stat(exe_c)
+            if st.st_uid == 0 and (st.st_mode & 0o022) == 0:
+                sys.exit(0)
+        txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rp = txt.rfind(")")
+        if rp < 0:
+            break
+        fields = txt[rp + 2:].split()
+        pid = int(fields[1]) if len(fields) >= 2 else 0
+    except Exception:
+        break
+sys.exit(1)
+PYEOF
+}
+
+_want_inbound_ssh() {
+  [[ "${DESKTOP:-}" == "headless" ]] && return 0
+  [[ -n "${SSH_CONNECTION:-}" ]] && _has_sshd_ancestor && return 0
+  [[ -f /etc/dotfiles/allow-inbound-ssh ]] && return 0
+  return 1
+}
+
 harden_ufw() {
-  log "Configuring ufw (allow SSH, deny everything else inbound)…"
-  # Same PATH note as unharden_ufw — refer to ufw by absolute path
-  # because /usr/sbin isn't on a non-root user's PATH.
   if ! dpkg -l ufw 2>/dev/null | grep -q '^ii'; then
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ufw \
       >"${LOG_DIR}/apt_ufw.log" 2>&1 \
       || { warn "ufw install failed — see ${LOG_DIR}/apt_ufw.log"; return 1; }
   fi
-  # Existing ufw policy is PRESERVED: `ufw enable` does not clear user
-  # rules, and we only add the ssh allow if it isn't already present
-  # (re-running on a hardened system must not pile up duplicate rules).
   sudo /usr/sbin/ufw default deny incoming   >/dev/null
   sudo /usr/sbin/ufw default allow outgoing  >/dev/null
-  if ! sudo /usr/sbin/ufw status 2>/dev/null | grep -q '^22/tcp'; then
-    sudo /usr/sbin/ufw allow ssh             >/dev/null   # <-- BEFORE enable
+  if _want_inbound_ssh; then
+    log "Configuring ufw (allow SSH [headless/SSH session/opt-in], deny everything else inbound)…"
+    if ! sudo /usr/sbin/ufw status 2>/dev/null | grep -q '^22/tcp'; then
+      sudo /usr/sbin/ufw allow ssh             >/dev/null   # <-- BEFORE enable
+    fi
+    sudo /usr/sbin/ufw --force enable          >/dev/null
+    sudo /usr/sbin/ufw logging low             >/dev/null 2>&1 || true
+    ok "ufw enabled (SSH allowed, inbound denied, logging low for probe detection)"
+  else
+    log "Configuring ufw (default-deny ALL inbound; local desktop — SSH closed)…"
+    if sudo /usr/sbin/ufw status 2>/dev/null | grep -qE '^(22/tcp|OpenSSH)[[:space:]]+ALLOW'; then
+      sudo /usr/sbin/ufw delete allow ssh >/dev/null 2>&1 || true
+      sudo /usr/sbin/ufw delete allow 22/tcp >/dev/null 2>&1 || true
+    fi
+    sudo /usr/sbin/ufw --force enable          >/dev/null
+    sudo /usr/sbin/ufw logging low             >/dev/null 2>&1 || true
+    ok "ufw enabled (ALL inbound denied incl. SSH; opt-in anytime: \`sudo touch /etc/dotfiles/allow-inbound-ssh && ./local_setup.sh harden\`)"
   fi
-  sudo /usr/sbin/ufw --force enable          >/dev/null
-  ok "ufw enabled (SSH allowed, everything else denied inbound)"
 }
 
 unharden_ufw() {
@@ -4875,7 +6253,14 @@ _install_integrity_audit_rules() {
     while IFS= read -r p; do
       [[ "$p" =~ ^[[:space:]]*# ]] && continue   # comment
       [[ -z "${p//[[:space:]]/}" ]] && continue  # blank
-      paths+=("${p/#\~/$HOME}")                   # expand leading ~
+      p="${p/#\~/$HOME}"
+      # Reject malformed / injected manifest lines (must be absolute under
+      # $HOME/, no whitespace, no control chars, no leading `-` audit flags).
+      if [[ "$p" != "${HOME}/"* || "$p" == *".."* || "$p" =~ [[:space:][:cntrl:]] ]]; then
+        warn "ignoring invalid integrity manifest path: $p"
+        continue
+      fi
+      paths+=("$p")
     done < "$manifest"
   else
     # Manifest not bootstrapped yet (conky hasn't run) — fall back to the
@@ -4884,19 +6269,37 @@ _install_integrity_audit_rules() {
            "${HOME}/Documents/passwords.txt")
   fi
   (( ${#paths[@]} )) || return 0
-  tmp="$(mktemp)" || return 1
   {
     printf '# dotfiles file-integrity watches — generated by harden %s\n' "$(date -Iseconds)"
     printf '# Query: sudo ausearch -k integrity --start recent\n'
     for p in "${paths[@]}"; do
       printf -- '-w %s -p rwa -k integrity\n' "$p"
     done
-  } > "$tmp"
-  sudo install -D -m 0640 -o root -g root "$tmp" \
-       /etc/audit/rules.d/dotfiles-integrity.rules
-  local rc=$?
-  rm -f "$tmp"
-  return "$rc"
+    # Credential & SSH persistence tamper watches
+    [[ -e "${HOME}/.ssh/authorized_keys" ]] \
+      && printf -- '-w %s -p wa -k ssh_persist\n' "${HOME}/.ssh/authorized_keys"
+    [[ -d "${HOME}/.gnupg/private-keys-v1.d" ]] \
+      && printf -- '-w %s -p wa -k cred_tamper\n' "${HOME}/.gnupg/private-keys-v1.d"
+    local _k
+    for _k in "${HOME}/.ssh/id_"*; do
+      [[ -f "$_k" && ! -L "$_k" ]] || continue
+      [[ "$_k" == "${HOME}/.ssh/"* && "$_k" != *".."* && ! "$_k" =~ [[:space:][:cntrl:]] ]] || continue
+      case "$_k" in *.pub|*/id_rsa_old) continue ;; esac
+      printf -- '-w %s -p wa -k cred_tamper\n' "$_k"
+    done
+    # User-space security collector tamper watches — watch the actual executable
+    # .py/.sh scripts rather than the mutable ~/.config/conky state directory
+    # (which holds known-subnets.json, baseline-*.txt, and __pycache__).
+    local _cf
+    for _cf in "${HOME}/.config/conky/"*.py "${HOME}/.config/conky/"*.sh \
+               "${HOME}/.local/share/dotfiles/securitypanel/"*.py \
+               "${HOME}/.local/share/dotfiles/"*.sh; do
+      [[ -f "$_cf" && ! -L "$_cf" ]] || continue
+      [[ "$_cf" == "${HOME}/"* && "$_cf" != *".."* && ! "$_cf" =~ [[:space:][:cntrl:]] ]] || continue
+      printf -- '-w %s -p wa -k collector_tamper\n' "$_cf"
+    done
+  } | sudo install -D -m 0640 -o root -g root /dev/stdin \
+        /etc/audit/rules.d/dotfiles-integrity.rules
 }
 
 harden_auditd() {
@@ -4911,6 +6314,11 @@ harden_auditd() {
     warn "${src} missing — refusing to deploy empty audit ruleset"
     return 1
   fi
+  # Ensure /var/log/dotfiles exists before augenrules --load so `-F dir=/var/log/dotfiles`
+  # rules succeed even on a fresh install before harden_seclog creates security.log.
+  local _aud_grp
+  _aud_grp="$(id -gn 2>/dev/null || echo adm)"
+  sudo install -d -m 0750 -o root -g "$_aud_grp" /var/log/dotfiles
   sudo install -D -m 0640 -o root -g root "$src" \
        /etc/audit/rules.d/dotfiles.rules
   # File-integrity watches — generated from the user's monitored-file
@@ -4991,14 +6399,17 @@ harden_dot() {
     log "  systemd-resolved already present"
   fi
 
-  # Step 2: pick the source file.  Per-host overlay wins so corporate
-  # / Pi-hole hosts can override without committing secrets.
+  # Step 2: pick the source file.  Do NOT accept user-writable overrides from
+  # ~/.config/dotfiles-local/ for system DNS resolvers (prevents unprivileged
+  # DNS hijacking); only honor an explicit root-owned /etc/dotfiles/resolved-dot.conf.
   local repo_src="${DOTFILES_DIR}/system/etc/systemd/resolved.conf.d/cyberpunk-dot.conf"
-  local local_src="${HOME}/.config/dotfiles-local/etc/systemd/resolved.conf.d/cyberpunk-dot.conf"
+  local root_override="/etc/dotfiles/resolved-dot.conf"
   local src="$repo_src"
-  if [[ -f "$local_src" ]]; then
-    src="$local_src"
-    log "  using per-host overlay: ${local_src}"
+  if [[ -f "$root_override" && ! -L "$root_override" ]] \
+     && [[ "$(stat -c '%u' "$root_override" 2>/dev/null || echo 1)" == "0" ]] \
+     && (( (8#$(stat -c '%a' "$root_override" 2>/dev/null || echo 777) & 0022) == 0 )); then
+    src="$root_override"
+    log "  using root-owned DoT override: ${root_override}"
   fi
   if [[ ! -f "$src" ]]; then
     warn "${src} missing — refusing to deploy DoT without a template"
@@ -5042,6 +6453,12 @@ harden_dot() {
   # swallowed because tmpfs/overlay roots don't support chattr at all.
   if [[ -e /etc/resolv.conf ]] && ! [[ -L /etc/resolv.conf ]]; then
     sudo chattr -i /etc/resolv.conf 2>/dev/null || true
+    # Preserve original static/DHCP resolv.conf so unharden on headless servers
+    # without NetworkManager can restore DNS losslessly.
+    if [[ ! -f /var/backups/resolv.conf.dotfiles-pre ]]; then
+      sudo install -d -m 0755 /var/backups
+      sudo install -m 0644 -o root -g root /etc/resolv.conf /var/backups/resolv.conf.dotfiles-pre 2>/dev/null || true
+    fi
   fi
   sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
   ok "  /etc/resolv.conf → /run/systemd/resolve/stub-resolv.conf"
@@ -5091,11 +6508,26 @@ unharden_dot() {
   # change, not on a config reload.  If the file still isn't there,
   # kick the active connection to force a rewrite.
   if [[ ! -e /etc/resolv.conf ]]; then
-    local conn
-    conn=$(nmcli -t -f NAME connection show --active 2>/dev/null | head -1)
+    local conn=""
+    if command -v nmcli >/dev/null 2>&1; then
+      conn=$(nmcli -t -f NAME connection show --active 2>/dev/null | head -1 || true)
+    fi
     if [[ -n "$conn" ]]; then
       log "  asking NM to refresh /etc/resolv.conf via 'nmcli connection up'"
       sudo nmcli connection up "$conn" >/dev/null 2>&1 || true
+    fi
+  fi
+  # Headless server fallback (no NetworkManager): restore pre-harden resolv.conf
+  # or write reliable public resolvers before stopping systemd-resolved.
+  if [[ ! -e /etc/resolv.conf ]]; then
+    if [[ -f /var/backups/resolv.conf.dotfiles-pre ]]; then
+      sudo install -m 0644 -o root -g root /var/backups/resolv.conf.dotfiles-pre /etc/resolv.conf
+      sudo rm -f /var/backups/resolv.conf.dotfiles-pre
+      ok "  restored pre-harden /etc/resolv.conf from /var/backups/"
+    else
+      printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' | sudo tee /etc/resolv.conf >/dev/null
+      sudo chmod 0644 /etc/resolv.conf
+      warn "  wrote fallback /etc/resolv.conf (1.1.1.1 / 9.9.9.9)"
     fi
   fi
 
@@ -5103,6 +6535,152 @@ unharden_dot() {
   # has the stub listener as a working DNS source while they debug.
   sudo systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
   ok "DNS-over-TLS reverted (NM now owns /etc/resolv.conf again)"
+}
+
+# --- 5. Outbound RFC1918 lateral-pivot guard (nftables) ------
+harden_egress() {
+  log "Arming outbound RFC1918 lateral-pivot nftables guard…"
+  if ! command -v nft >/dev/null 2>&1 && [[ ! -x /usr/sbin/nft ]]; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nftables \
+      >"${LOG_DIR}/apt_nftables.log" 2>&1 \
+      || { warn "nftables install failed"; return 1; }
+  fi
+  if [[ -x "${SCRIPTS_DIR}/egress-lan-ctl.sh" ]]; then
+    "${SCRIPTS_DIR}/egress-lan-ctl.sh" --apply
+  else
+    warn "scripts/egress-lan-ctl.sh missing — skipping egress guard"
+    return 1
+  fi
+}
+
+unharden_egress() {
+  if [[ -x "${SCRIPTS_DIR}/egress-lan-ctl.sh" ]]; then
+    "${SCRIPTS_DIR}/egress-lan-ctl.sh" --disable --internal-unlocked || true
+  fi
+}
+
+# --- 6. AppArmor document-viewer confinement ----------------
+harden_apparmor() {
+  log "Loading AppArmor confinement profiles for high-risk viewers…"
+  local aa_src="${DOTFILES_DIR}/system/etc/apparmor.d/dotfiles-sandboxed-viewers"
+  local aa_dst="/etc/apparmor.d/dotfiles-sandboxed-viewers"
+  if [[ ! -f "$aa_src" ]]; then
+    warn "${aa_src} missing — skipping AppArmor viewer policy"
+    return 1
+  fi
+  if [[ ! -x /usr/sbin/apparmor_parser ]]; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y apparmor apparmor-utils \
+      >"${LOG_DIR}/apt_apparmor.log" 2>&1 \
+      || { warn "apparmor install failed"; return 1; }
+  fi
+  sudo /usr/sbin/apparmor_parser -Q --skip-cache "$aa_src" >/dev/null 2>&1 \
+    || { warn "AppArmor policy failed syntax check — not installing"; return 1; }
+  sudo install -D -m 0644 -o root -g root "$aa_src" "$aa_dst"
+  sudo /usr/sbin/apparmor_parser -r "$aa_dst" >/dev/null 2>&1 \
+    && ok "AppArmor viewer profile loaded (${aa_dst})" \
+    || warn "AppArmor profile installed (${aa_dst}); will enforce on next boot"
+}
+
+unharden_apparmor() {
+  local aa_dst="/etc/apparmor.d/dotfiles-sandboxed-viewers"
+  if [[ -f "$aa_dst" ]]; then
+    [[ -x /usr/sbin/apparmor_parser ]] && sudo /usr/sbin/apparmor_parser -R "$aa_dst" >/dev/null 2>&1 || true
+    sudo rm -f "$aa_dst"
+    ok "removed AppArmor viewer profile"
+  fi
+}
+
+# --- 7. USBGuard kernel USB authorization -------------------
+harden_usbguard() {
+  log "Configuring USBGuard policy (allow attached peripherals; block BadUSB HID/RNDIS)…"
+  if [[ -d /run/live/medium ]]; then
+    log "Live ISO session detected — skipping USBGuard activation"
+    return 0
+  fi
+  if [[ -x "${SCRIPTS_DIR}/usbguard-ctl.sh" ]]; then
+    "${SCRIPTS_DIR}/usbguard-ctl.sh" enable
+  else
+    warn "scripts/usbguard-ctl.sh missing — skipping USBGuard"
+    return 1
+  fi
+}
+
+unharden_usbguard() {
+  if [[ -x "${SCRIPTS_DIR}/usbguard-ctl.sh" ]]; then
+    "${SCRIPTS_DIR}/usbguard-ctl.sh" disable --internal-unlocked || true
+  fi
+}
+
+# --- 8. Secure Boot MOK signing + Kernel Lockdown -----------
+harden_lockdown() {
+  log "Checking DKMS MOK signing & kernel lockdown=integrity…"
+  if [[ -x "${SCRIPTS_DIR}/secureboot-mok.sh" ]]; then
+    "${SCRIPTS_DIR}/secureboot-mok.sh" enable-lockdown
+  else
+    warn "scripts/secureboot-mok.sh missing — skipping kernel lockdown"
+    return 1
+  fi
+}
+
+unharden_lockdown() {
+  if [[ -x "${SCRIPTS_DIR}/secureboot-mok.sh" ]]; then
+    "${SCRIPTS_DIR}/secureboot-mok.sh" disable-lockdown --internal-unlocked || true
+  fi
+}
+
+# --- 9. Hardware-backed PAM U2F / YubiKey sudo (opt-in enrolled) ---
+harden_yubikey() {
+  if [[ ! -x "${SCRIPTS_DIR}/yubikey-pam.sh" ]]; then
+    return 0
+  fi
+  if [[ -r /etc/dotfiles/u2f_keys ]] && grep -q "^${USER}:" /etc/dotfiles/u2f_keys 2>/dev/null; then
+    "${SCRIPTS_DIR}/yubikey-pam.sh" enable --mode=required \
+      || warn "PAM U2F sudo skipped (plug in enrolled YubiKey and run \`./local_setup.sh yubikey-enable\`)"
+  else
+    log "PAM U2F sudo ready (enroll hardware key anytime with \`./local_setup.sh yubikey-enroll\`)"
+  fi
+}
+
+unharden_yubikey() {
+  if [[ -x "${SCRIPTS_DIR}/yubikey-pam.sh" ]]; then
+    "${SCRIPTS_DIR}/yubikey-pam.sh" disable --internal-unlocked || true
+  fi
+}
+
+# --- 9b. Kernel sysctl hardening + QEMU guest-agent RPC lockdown ---
+harden_sysctl() {
+  log "Applying kernel sysctl hardening (/etc/sysctl.d/90-dotfiles-hardening.conf)…"
+  local src="${DOTFILES_DIR}/system/etc/sysctl.d/90-dotfiles-hardening.conf"
+  local dst="/etc/sysctl.d/90-dotfiles-hardening.conf"
+  if [[ ! -f "$src" ]]; then
+    warn "${src} missing — skipping kernel sysctl hardening"
+    return 1
+  fi
+  sudo chattr -i "$dst" 2>/dev/null || true
+  sudo install -D -m 0644 -o root -g root "$src" "$dst"
+  sudo chattr +i "$dst" 2>/dev/null || true
+  sudo /usr/sbin/sysctl --system >/dev/null 2>&1 || true
+  # On non-live systems with qemu-guest-agent installed, block dangerous host RPCs
+  if [[ ! -d /run/live/medium ]] && dpkg -l qemu-guest-agent 2>/dev/null | grep -q '^ii'; then
+    sudo install -d -m 0755 -o root -g root /etc/qemu
+    cat <<'EOF' | sudo install -m 0644 -o root -g root /dev/stdin /etc/qemu/qemu-ga.conf
+# Managed by dotfiles local_setup.sh harden — disable arbitrary host exec/file RPCs
+[general]
+block-rpcs = guest-exec,guest-exec-status,guest-file-open,guest-file-read,guest-file-write,guest-file-seek,guest-file-flush,guest-file-close,guest-set-user-password
+EOF
+    sudo systemctl try-restart qemu-guest-agent.service >/dev/null 2>&1 || true
+  fi
+  ok "kernel sysctl hardening active (${dst})"
+}
+
+unharden_sysctl() {
+  local dst="/etc/sysctl.d/90-dotfiles-hardening.conf"
+  if [[ -f "$dst" ]]; then
+    sudo chattr -i "$dst" 2>/dev/null || true
+    sudo rm -f "$dst"
+    sudo /usr/sbin/sysctl --system >/dev/null 2>&1 || true
+    ok "removed ${dst}"
+  fi
 }
 
 # --- harden orchestrator ------------------------------------
@@ -5114,18 +6692,57 @@ unharden_dot() {
 # lines so both shell and python can parse it trivially.
 HARDENED_MARKER="/etc/dotfiles-hardened"
 
+_is_lockdown_enforced() {
+  grep -qE '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null
+}
+
 _write_hardened_marker() {
-  local measures="$1" tmp rc
-  tmp="$(mktemp)" || return 1
+  local measures="$1"
   {
     printf 'hardened_at=%s\n' "$(date -Iseconds)"
     printf 'hardened_by=%s\n' "${USER}"
     printf 'measures=%s\n' "$measures"
-  } > "$tmp"
-  sudo install -m 0644 -o root -g root "$tmp" "$HARDENED_MARKER"
-  rc=$?                 # capture BEFORE rm, else we'd return rm's status
-  rm -f "$tmp"
-  return "$rc"
+  } | sudo install -m 0644 -o root -g root /dev/stdin "$HARDENED_MARKER"
+}
+
+_reconcile_policy_seal_if_needed() {
+  local pre_has_key="${1:-}"
+  if [[ "$pre_has_key" == "0" ]]; then
+    return 0
+  elif [[ "$pre_has_key" != "1" ]]; then
+    if ! sudo test -f /etc/dotfiles/policy.key.enc 2>/dev/null; then
+      return 0
+    fi
+  fi
+  [[ -x "${SCRIPTS_DIR}/policy-auth.sh" ]] || return 0
+  if "${SCRIPTS_DIR}/policy-auth.sh" verify-seal >/dev/null 2>&1; then
+    ok "Ed25519 Policy Seal intact"
+    return 0
+  fi
+  if ( exec </dev/tty ) 2>/dev/null; then
+    log "Policy file updated by hardening — re-signing Ed25519 Policy Seal …"
+    "${SCRIPTS_DIR}/policy-auth.sh" reseal \
+      || warn "Policy Seal refresh skipped — run \`./scripts/policy-auth.sh reseal\`"
+  else
+    warn "Policy Seal key enrolled and policy files changed — run \`./scripts/policy-auth.sh reseal\` interactively"
+  fi
+}
+
+_refresh_post_harden_baselines() {
+  [[ "$HOME" != "/etc/skel" ]] || return 0
+  if [[ -x "${SCRIPT_DIR}/scripts/audit.sh" ]]; then
+    "${SCRIPT_DIR}/scripts/audit.sh" --refresh-baseline all >/dev/null 2>&1 \
+      && ok "refreshed Golden Anchors + baselines (ports, modules, critfiles, suid, usb, user-persist, boot)" \
+      || true
+  fi
+  local seclog_py="${HOME}/.config/conky/seclog.py"
+  if [[ -f "$seclog_py" ]]; then
+    /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc "$seclog_py" --clear critfile >/dev/null 2>&1 || true
+    /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc "$seclog_py" --clear modules  >/dev/null 2>&1 || true
+    /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc "$seclog_py" --clear runtime_integrity >/dev/null 2>&1 || true
+  fi
+  local sp_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/dotfiles/securitypanel"
+  rm -f "${sp_dir}/net-defense-probe.json" "${sp_dir}/alert_state.json" 2>/dev/null || true
 }
 
 harden_phase() {
@@ -5136,14 +6753,38 @@ harden_phase() {
   # NOTE: seclog MUST run before sudo — once sudoers is narrowed, the
   # `sudo install/chattr` calls inside harden_seclog are no longer
   # allowlisted and Tier-2 silently never arms.
-  harden_uu     && measures+="unattended-upgrades," || warn "(unattended-upgrades step had warnings)"
-  harden_auditd && measures+="auditd,"              || warn "(auditd step had warnings)"
-  harden_dot    && measures+="dot,"                 || warn "(DNS-over-TLS step had warnings)"
-  harden_ufw    && measures+="ufw,"                 || warn "(ufw step had warnings)"
-  harden_seclog && measures+="seclog-tier2,"        || warn "(security-log Tier-2 step had warnings; Tier-1 user log still active)"
-  harden_sudo   && measures+="narrow-sudo,"         || die  "(sudoers step failed — refusing to leave system half-hardened)"
-  _write_hardened_marker "${measures%,}" \
+  harden_uu       && measures+="unattended-upgrades," || warn "(unattended-upgrades step had warnings)"
+  harden_auditd   && measures+="auditd,"              || warn "(auditd step had warnings)"
+  harden_sysctl   && measures+="sysctl,"              || warn "(sysctl hardening step had warnings)"
+  harden_dot      && measures+="dot,"                 || warn "(DNS-over-TLS step had warnings)"
+  harden_ufw      && measures+="ufw,"                 || warn "(ufw step had warnings)"
+  harden_egress   && measures+="egress-guard,"        || warn "(RFC1918 egress guard step had warnings)"
+  harden_apparmor && measures+="apparmor,"            || warn "(AppArmor viewer policy step had warnings)"
+  harden_usbguard && measures+="usbguard,"            || warn "(USBGuard step had warnings)"
+  harden_lockdown || warn "(kernel lockdown step had warnings)"
+  if _is_lockdown_enforced; then
+    measures+="lockdown,"
+  fi
+  harden_yubikey  || true
+  harden_seclog   && measures+="seclog-tier2,"        || warn "(security-log Tier-2 step had warnings; Tier-1 user log still active)"
+  if [[ -x "$LEDGER_HELPER_DST" ]] && ! sudo test -s /var/log/dotfiles/allowlist-ledger.jsonl 2>/dev/null; then
+    sudo "$LEDGER_HELPER_DST" record --authorized --kind=init --actor="${USER}" >/dev/null 2>&1 || true
+  fi
+  # Probe policy.key.enc and write /etc/dotfiles-hardened BEFORE harden_sudo
+  # narrows sudoers (otherwise `sudo install` / `sudo test` prompt unexpectedly
+  # in --bypass mode; roll back the marker if harden_sudo fails).
+  local _has_policy_key=0
+  sudo test -f /etc/dotfiles/policy.key.enc 2>/dev/null && _has_policy_key=1
+  local _optimistic_measures="${measures}narrow-sudo"
+  _write_hardened_marker "${_optimistic_measures%,}" \
     || warn "(could not write ${HARDENED_MARKER}; status indicators may show install mode)"
+  if ! harden_sudo; then
+    sudo rm -f "$HARDENED_MARKER" 2>/dev/null || true
+    die "(sudoers step failed — refusing to leave system half-hardened)"
+  fi
+  measures+="narrow-sudo,"
+  _reconcile_policy_seal_if_needed "$_has_policy_key"
+  _refresh_post_harden_baselines
   echo
   ok "Hardening complete."
   echo
@@ -5161,13 +6802,27 @@ harden_phase() {
 }
 
 unharden_phase() {
+  if [[ "${UNHARDEN_UNLOCKED:-0}" != "1" && -x "${SCRIPTS_DIR}/policy-auth.sh" ]]; then
+    exec "${SCRIPTS_DIR}/policy-auth.sh" gate "unharden" -- "$0" unharden --internal-unlocked
+  fi
+  if [[ -x "${SCRIPTS_DIR}/policy-auth.sh" ]]; then
+    "${SCRIPTS_DIR}/policy-auth.sh" verify-gate-token "unharden" "${DOTFILES_GATE_TOKEN:-}" \
+      || die "REFUSED: unharden requires a valid policy-auth.sh gate token."
+  fi
   ensure_sudo
   warn "SECURITY: unharden re-enables broad NOPASSWD ALL (every command, not just VPN/apt),"
   warn "          disables ufw, auto-upgrades, auditd rules, and DoT.  Use only for re-provisioning."
   log "Reverting hardening — broad sudoers, ufw off, "
   log "auto-upgrades off, DNS back to NM-managed plain resolvers."
+  [[ -x "${SCRIPTS_DIR}/policy-auth.sh" ]] && "${SCRIPTS_DIR}/policy-auth.sh" unlock-files --internal-unlocked || true
   unharden_sudo
+  unharden_yubikey
   unharden_seclog
+  unharden_egress
+  unharden_apparmor
+  unharden_usbguard
+  unharden_lockdown
+  unharden_sysctl
   unharden_ufw
   unharden_uu
   unharden_auditd
@@ -5215,23 +6870,180 @@ unharden_phase() {
 #                 aren't allowlisted).  The phase then trusts the
 #                 user-readable marker: unknown + marker lists the
 #                 measure → treated as in place.
+# --- Legacy security / installation risk remediation ----------------
+# Cleans up known leftovers from older Generic-OS / dotfiles installs
+# when upgrading an existing system in place (`deploy` or `baseline`).
+# Safe & idempotent; root-gated steps run only when sudo is available.
+remediate_legacy_risks() {
+  # 1. User-owned directory permissions & legacy state migrations (no sudo needed).
+  local d
+  for d in "${HOME}/.gnupg" "${HOME}/.config/conky" "${HOME}/.cache/plasmashell"; do
+    if [[ -d "$d" ]]; then
+      chmod 0700 "$d" 2>/dev/null || true
+    fi
+  done
+  rm -rf "${HOME}/.config/conky/__pycache__" "${HOME}/.local/share/dotfiles/securitypanel/__pycache__" 2>/dev/null || true
+
+  # Migrate legacy in-repo config/apps/.locks/*.lock to ~/.local/state/dotfiles/locks/
+  local legacy_locks="${SCRIPT_DIR}/config/apps/.locks"
+  local state_locks="${XDG_STATE_HOME:-${HOME}/.local/state}/dotfiles/locks"
+  if [[ -d "$legacy_locks" && "$HOME" != "/etc/skel" ]]; then
+    mkdir -p "$state_locks"
+    chmod 0700 "$state_locks" 2>/dev/null || true
+    local lf
+    for lf in "${legacy_locks}"/*.lock; do
+      [[ -f "$lf" && ! -L "$lf" ]] || continue
+      if [[ ! -e "${state_locks}/$(basename "$lf")" ]]; then
+        install -m 0600 "$lf" "${state_locks}/$(basename "$lf")" 2>/dev/null || true
+      fi
+      rm -f "$lf" 2>/dev/null || true
+    done
+    rmdir "$legacy_locks" 2>/dev/null || true
+  fi
+
+  # Remove legacy QML_XHR_ALLOW_FILE_READ=1 systemd user drop-in if present
+  local legacy_qml_dropin="${HOME}/.config/systemd/user/plasma-plasmashell.service.d/securitypanel.conf"
+  if [[ -f "$legacy_qml_dropin" ]]; then
+    rm -f "$legacy_qml_dropin" 2>/dev/null || true
+    rmdir "${HOME}/.config/systemd/user/plasma-plasmashell.service.d" 2>/dev/null || true
+    ok "remediated legacy QML_XHR_ALLOW_FILE_READ drop-in (${legacy_qml_dropin})"
+  fi
+
+  # Remove legacy host report dumps sitting inside the Git repo root
+  local rep_f
+  for rep_f in "${SCRIPT_DIR}/forensic-report.log" "${SCRIPT_DIR}/diagnostic-report.log"; do
+    if [[ -f "$rep_f" && -O "$rep_f" && ! -L "$rep_f" ]]; then
+      rm -f "$rep_f" 2>/dev/null && ok "removed legacy in-repo report: $(basename "$rep_f")" || true
+    fi
+  done
+
+  # 2. Root-gated cleanup (best-effort when sudo is available).
+  [[ "$HOME" == "/etc/skel" ]] && return 0
+  sudo -n true 2>/dev/null || return 0
+
+  # Remove live-ISO artifacts if NOT booted from live media.
+  if [[ ! -d /run/live/medium ]]; then
+    local f
+    for f in /etc/sddm.conf.d/zz-live-autologin.conf \
+             /etc/live/config.conf.d/zz-username.conf \
+             /etc/dpkg/dpkg.cfg.d/calamares-force-unsafe-io; do
+      if sudo test -e "$f" 2>/dev/null; then
+        sudo rm -f "$f" && ok "remediated legacy live-ISO file: $f" || true
+      fi
+    done
+  fi
+
+  # Lock initramfs permissions so LUKS/host keys inside initrd aren't 0644.
+  local irm_conf="/etc/initramfs-tools/conf.d/initramfs-permissions"
+  if [[ -d /etc/initramfs-tools/conf.d ]] \
+     && ! sudo grep -qx 'UMASK=0077' "$irm_conf" 2>/dev/null; then
+    printf 'UMASK=0077\n' | sudo install -m 0644 -o root -g root /dev/stdin "$irm_conf" \
+      && ok "wrote ${irm_conf} (UMASK=0077)" || true
+  fi
+  if compgen -G '/boot/initrd.img-*' >/dev/null 2>&1; then
+    sudo chmod 0600 /boot/initrd.img-* 2>/dev/null || true
+  fi
+
+  # Strip stale ISO build user `lbbuild` from /etc/sudoers.d/dotfiles-net
+  # strictly inside a root-only 0700 /run directory (zero /tmp TOCTOU).
+  if sudo test -f /etc/sudoers.d/dotfiles-net 2>/dev/null \
+     && sudo grep -q '^lbbuild[[:space:]]' /etc/sudoers.d/dotfiles-net 2>/dev/null; then
+    if sudo bash -c '
+set -euo pipefail
+d="$(mktemp -d /run/dotfiles-sudoers.XXXXXX)"
+trap "rm -rf \"\$d\"" EXIT
+chmod 0700 "$d"
+grep -v "^lbbuild[[:space:]]" /etc/sudoers.d/dotfiles-net > "$d/net" || true
+[[ -s "$d/net" ]] && /usr/sbin/visudo -cf "$d/net" >/dev/null 2>&1
+install -m 0440 -o root -g root "$d/net" /etc/sudoers.d/dotfiles-net
+'; then
+      ok "removed stale lbbuild rule from /etc/sudoers.d/dotfiles-net"
+    fi
+  fi
+
+  # Fix any root-owned layout files created by older cyberpunk-dock-handler.sh.
+  # Use an O_NOFOLLOW fd-based walker (never `sudo chown -R` inside $HOME) and
+  # refuse symlinks or multi-hardlinked files to prevent symlink/hardlink attacks.
+  if [[ -d "${HOME}/.config/dotfiles/dock-layouts" && ! -L "${HOME}/.config/dotfiles/dock-layouts" ]]; then
+    sudo /usr/bin/python3 -I - "${HOME}/.config/dotfiles/dock-layouts" "$(id -u)" "$(id -g)" <<'PYEOF' 2>/dev/null || true
+import os, stat, sys
+
+root_path, uid, gid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+O_NF = getattr(os, "O_NOFOLLOW", 0)
+O_DIR = getattr(os, "O_DIRECTORY", 0)
+
+def safe_chown_dir(dir_fd: int) -> None:
+    st = os.fstat(dir_fd)
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    if st.st_uid == 0:
+        os.fchown(dir_fd, uid, gid)
+    for name in os.listdir(dir_fd):
+        try:
+            cst = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if stat.S_ISLNK(cst.st_mode):
+            continue
+        if stat.S_ISDIR(cst.st_mode):
+            try:
+                cfd = os.open(name, os.O_RDONLY | O_NF | O_DIR, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                safe_chown_dir(cfd)
+            finally:
+                os.close(cfd)
+        elif stat.S_ISREG(cst.st_mode) and cst.st_nlink == 1 and cst.st_uid == 0:
+            try:
+                ffd = os.open(name, os.O_RDONLY | O_NF, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                fst = os.fstat(ffd)
+                if stat.S_ISREG(fst.st_mode) and fst.st_nlink == 1 and fst.st_uid == 0:
+                    os.fchown(ffd, uid, gid)
+            finally:
+                os.close(ffd)
+
+try:
+    rfd = os.open(root_path, os.O_RDONLY | O_NF | O_DIR)
+    try:
+        safe_chown_dir(rfd)
+    finally:
+        os.close(rfd)
+except OSError:
+    pass
+PYEOF
+  fi
+}
+
 _bsl_state_sudo() {
   local f="/etc/sudoers.d/${USER}"
-  # /etc/sudoers.d is often 0750 root:root — a user-level -f/grep would
-  # then report "absent" for a file that IS there.  Try user first,
-  # fall back to sudo (cached creds from ensure_sudo), then unknown.
+  _check_sudo_content() {
+    local reader="$1"
+    if $reader grep -q "Generated by ./local_setup.sh harden" "$f" 2>/dev/null; then
+      # Flag legacy narrow rulesets (wg-quick wildcard, ausearch *, missing
+      # critfile-hashes, disk-boot-probe, or net-defense-probe) as `partial`.
+      if $reader grep -qE '/usr/bin/wg-quick (up|down)|ausearch -k integrity \*|\^/usr/bin/wg' "$f" 2>/dev/null \
+         || ! $reader grep -q 'DOTFILES_CRITFILES' "$f" 2>/dev/null \
+         || ! $reader grep -q 'disk-boot-probe' "$f" 2>/dev/null \
+         || ! $reader grep -q 'net-defense-probe' "$f" 2>/dev/null; then
+        echo partial
+      else
+        echo narrow
+      fi
+    elif $reader grep -q "Generated by ./local_setup.sh unharden" "$f" 2>/dev/null; then
+      echo broad
+    else
+      echo foreign
+    fi
+  }
   if [[ -r "$f" ]]; then
-    if   grep -q "Generated by ./local_setup.sh harden"   "$f" 2>/dev/null; then echo narrow
-    elif grep -q "Generated by ./local_setup.sh unharden" "$f" 2>/dev/null; then echo broad
-    else echo foreign; fi
+    _check_sudo_content ""
   elif sudo true 2>/dev/null; then
-    # Root queries work (install-mode sudo) — classify as root sees it.
-    # A refused sudo (already-narrowed system) skips this branch and
-    # falls through to 'unknown'.
     if sudo test -f "$f" 2>/dev/null; then
-      if   sudo grep -q "Generated by ./local_setup.sh harden"   "$f" 2>/dev/null; then echo narrow
-      elif sudo grep -q "Generated by ./local_setup.sh unharden" "$f" 2>/dev/null; then echo broad
-      else echo foreign; fi
+      _check_sudo_content "sudo"
     else
       echo absent
     fi
@@ -5247,20 +7059,39 @@ _bsl_state_ufw() {
   fi
   if ! grep -q "Status: active" <<<"$st"; then echo installed-off; return; fi
   grep -q "deny (incoming)" <<<"$st" || { echo partial; return; }
-  grep -q '^22/tcp' <<<"$st"        || { echo partial; return; }
+  if _want_inbound_ssh; then
+    grep -q '^22/tcp' <<<"$st" || { echo partial; return; }
+  fi
   echo full
 }
 _bsl_state_uu() {
   dpkg -l unattended-upgrades 2>/dev/null | grep -q '^ii' || { echo absent; return; }
   grep -q 'Update-Package-Lists "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null || { echo partial; return; }
-  grep -q "Managed by ./local_setup.sh harden" /etc/apt/apt.conf.d/50unattended-upgrades 2>/dev/null \
-    && echo full || echo partial
+  local src50="${DOTFILES_DIR}/system/etc/apt/apt.conf.d/50unattended-upgrades"
+  local live50="/etc/apt/apt.conf.d/50unattended-upgrades"
+  grep -q "Managed by ./local_setup.sh harden" "$live50" 2>/dev/null || { echo partial; return; }
+  if [[ -f "$src50" ]] && ! cmp -s "$src50" "$live50" 2>/dev/null; then
+    echo partial; return
+  fi
+  echo full
 }
 _bsl_state_auditd() {
   dpkg -l auditd 2>/dev/null | grep -q '^ii' || { echo absent; return; }
-  if [[ -r /etc/audit/rules.d/dotfiles.rules ]]; then
+  local src="${DOTFILES_DIR}/system/etc/audit/rules.d/dotfiles.rules"
+  local live="/etc/audit/rules.d/dotfiles.rules"
+  local live_int="/etc/audit/rules.d/dotfiles-integrity.rules"
+  if [[ -r "$live" ]]; then
+    [[ -f "$src" ]] && ! cmp -s "$src" "$live" 2>/dev/null && { echo partial; return; }
+    if [[ ! -r "$live_int" ]] || grep -qF -- "-w ${HOME}/.config/conky -p wa" "$live_int" 2>/dev/null; then
+      echo partial; return
+    fi
     echo full
-  elif sudo test -f /etc/audit/rules.d/dotfiles.rules 2>/dev/null; then
+  elif sudo test -f "$live" 2>/dev/null; then
+    [[ -f "$src" ]] && ! sudo cmp -s "$src" "$live" 2>/dev/null && { echo partial; return; }
+    if ! sudo test -f "$live_int" 2>/dev/null \
+       || sudo grep -qF -- "-w ${HOME}/.config/conky -p wa" "$live_int" 2>/dev/null; then
+      echo partial; return
+    fi
     echo full
   elif sudo test -d /etc/audit/rules.d 2>/dev/null; then
     echo partial      # dir exists but rules absent
@@ -5279,21 +7110,138 @@ _bsl_state_seclog() {
   local h="no" l="no"
   [[ -f "$SECLOG_HELPER_DST" ]] && h="yes"
   [[ -f "$SECLOG_ROOT_LOG" ]]   && l="yes"
-  [[ "$h" == yes && "$l" == yes ]] && echo full \
-    || { [[ "$h" == no && "$l" == no ]] && echo absent || echo partial; }
+  if [[ "$h" == no && "$l" == no ]]; then
+    echo absent; return
+  fi
+  if [[ "$h" != yes || "$l" != yes ]]; then
+    echo partial; return
+  fi
+  # Upgrade existing installs missing any zero-arg helper, outdated helpers,
+  # or world-readable 0755 /var/log/dotfiles.
+  if [[ ! -f "$CRITFILES_HELPER_DST" || ! -f "$DISKBOOT_HELPER_DST" || ! -f "$NETDEF_HELPER_DST" ]]; then
+    echo partial; return
+  fi
+  if [[ -f "$SECLOG_HELPER_SRC" ]] && ! cmp -s "$SECLOG_HELPER_SRC" "$SECLOG_HELPER_DST" 2>/dev/null; then
+    echo partial; return
+  fi
+  if [[ -f "$CRITFILES_HELPER_SRC" ]] && ! cmp -s "$CRITFILES_HELPER_SRC" "$CRITFILES_HELPER_DST" 2>/dev/null; then
+    echo partial; return
+  fi
+  if [[ -f "$DISKBOOT_HELPER_SRC" ]] && ! cmp -s "$DISKBOOT_HELPER_SRC" "$DISKBOOT_HELPER_DST" 2>/dev/null; then
+    echo partial; return
+  fi
+  if [[ -f "$NETDEF_HELPER_SRC" ]] && ! cmp -s "$NETDEF_HELPER_SRC" "$NETDEF_HELPER_DST" 2>/dev/null; then
+    echo partial; return
+  fi
+  if [[ -f "$POLICY_HELPER_SRC" ]] && { [[ ! -f "$POLICY_HELPER_DST" ]] || ! cmp -s "$POLICY_HELPER_SRC" "$POLICY_HELPER_DST" 2>/dev/null; }; then
+    echo partial; return
+  fi
+  if [[ -f "$LEDGER_HELPER_SRC" ]] && { [[ ! -f "$LEDGER_HELPER_DST" ]] || ! cmp -s "$LEDGER_HELPER_SRC" "$LEDGER_HELPER_DST" 2>/dev/null; }; then
+    echo partial; return
+  fi
+  if [[ ! -f /etc/dotfiles/collector-hashes.sha256 ]] \
+     || ! sha256sum -c --status /etc/dotfiles/collector-hashes.sha256 >/dev/null 2>&1; then
+    echo partial; return
+  fi
+  if [[ ! -f /usr/local/lib/dotfiles/forensics/proc_forensics.py || ! -f /usr/local/lib/dotfiles/forensics/health.py ]]; then
+    echo partial; return
+  fi
+  local dmode
+  dmode="$(stat -c '%a' "$(dirname "$SECLOG_ROOT_LOG")" 2>/dev/null || echo 750)"
+  [[ "$dmode" == "755" ]] && { echo partial; return; }
+  echo full
+}
+_bsl_state_egress() {
+  if [[ ! -f /etc/dotfiles/egress-guard.status || ! -f /etc/nftables.d/dotfiles-egress.nft ]]; then
+    echo absent
+    return
+  fi
+  if [[ -x "${SCRIPTS_DIR}/egress-lan-ctl.sh" ]]; then
+    local gen_tmp
+    gen_tmp="$(mktemp)"
+    if "${SCRIPTS_DIR}/egress-lan-ctl.sh" --generate > "$gen_tmp" 2>/dev/null \
+       && ! cmp -s "$gen_tmp" /etc/nftables.d/dotfiles-egress.nft 2>/dev/null; then
+      rm -f "$gen_tmp"
+      echo partial
+      return
+    fi
+    rm -f "$gen_tmp"
+  fi
+  # Verify live kernel table exists and carries every entry from trusted-lan.conf
+  local nft_bin
+  nft_bin="$(command -v nft 2>/dev/null || echo /usr/sbin/nft)"
+  if [[ -x "$nft_bin" ]]; then
+    local live_tbl=""
+    if live_tbl="$(sudo "$nft_bin" list table inet dotfiles_egress 2>/dev/null)"; then
+      if [[ -r /etc/dotfiles/trusted-lan.conf ]]; then
+        local ln
+        while IFS= read -r ln; do
+          ln="${ln%%#*}"; ln="${ln//[[:space:]]/}"
+          [[ -z "$ln" ]] && continue
+          if ! grep -qF "$ln" <<<"$live_tbl"; then
+            echo partial
+            return
+          fi
+        done < /etc/dotfiles/trusted-lan.conf
+      fi
+    else
+      echo partial
+      return
+    fi
+  fi
+  echo full
+}
+_bsl_state_apparmor() {
+  [[ -f /etc/apparmor.d/dotfiles-sandboxed-viewers ]] || { echo absent; return; }
+  if [[ -r /sys/kernel/security/apparmor/profiles ]]; then
+    grep -qE '^dotfiles_.*\(enforce\)$' /sys/kernel/security/apparmor/profiles 2>/dev/null \
+      && echo full || echo partial
+    return
+  fi
+  if sudo test -r /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+    sudo grep -qE '^dotfiles_.*\(enforce\)$' /sys/kernel/security/apparmor/profiles 2>/dev/null \
+      && echo full || echo partial
+    return
+  fi
+  echo full
+}
+_bsl_state_sysctl() {
+  local src="${DOTFILES_DIR}/system/etc/sysctl.d/90-dotfiles-hardening.conf"
+  local dst="/etc/sysctl.d/90-dotfiles-hardening.conf"
+  [[ -f "$dst" ]] || { echo absent; return; }
+  [[ -f "$src" ]] && ! cmp -s "$src" "$dst" 2>/dev/null && { echo partial; return; }
+  echo full
+}
+_bsl_state_usbguard() {
+  systemctl is-active --quiet usbguard.service 2>/dev/null && echo full || echo absent
+}
+_bsl_state_lockdown() {
+  if _is_lockdown_enforced || [[ -f /etc/default/grub.d/90-dotfiles-lockdown.cfg ]]; then
+    echo full
+  elif [[ -f /etc/dotfiles/lockdown-staged ]]; then
+    echo staged
+  else
+    echo absent
+  fi
 }
 
 security_baseline_phase() {
   ensure_sudo
+  remediate_legacy_risks || true
   echo
   log "Sweeping existing security features (read-only)…"
-  local s_sudo s_ufw s_uu s_audit s_dot s_sec
+  local s_sudo s_ufw s_uu s_audit s_sysctl s_dot s_sec s_egress s_aa s_usb s_lock
   s_sudo="$(_bsl_state_sudo)"
   s_ufw="$(_bsl_state_ufw)"
   s_uu="$(_bsl_state_uu)"
   s_audit="$(_bsl_state_auditd)"
+  s_sysctl="$(_bsl_state_sysctl)"
   s_dot="$(_bsl_state_dot)"
   s_sec="$(_bsl_state_seclog)"
+  s_egress="$(_bsl_state_egress)"
+  s_aa="$(_bsl_state_apparmor)"
+  s_usb="$(_bsl_state_usbguard)"
+  s_lock="$(_bsl_state_lockdown)"
 
   # Marker measures (user-readable) — the fallback for 'unknown' probes
   # on an already-narrowed system where root queries are refused.
@@ -5305,7 +7253,7 @@ security_baseline_phase() {
   # Needs-apply decision: definitive non-in-place → apply; unknown →
   # apply only if the marker doesn't vouch for that measure.
   _needs() { # $1=state $2=measure
-    [[ "$1" == full || "$1" == narrow ]] && return 1
+    [[ "$1" == full || "$1" == narrow || "$1" == staged ]] && return 1
     [[ "$1" == unknown && "$(_has "$2" && echo y)" == y ]] && return 1
     return 0
   }
@@ -5316,20 +7264,31 @@ security_baseline_phase() {
   printf '    %-12s %s\n' "ufw:"      "$s_ufw"
   printf '    %-12s %s\n' "auto-upg:" "$s_uu"
   printf '    %-12s %s\n' "auditd:"   "$s_audit"
+  printf '    %-12s %s\n' "sysctl:"   "$s_sysctl"
   printf '    %-12s %s\n' "dns-dot:"  "$s_dot"
   printf '    %-12s %s\n' "seclog-t2:" "$s_sec"
+  printf '    %-12s %s\n' "egress-lan:" "$s_egress"
+  printf '    %-12s %s\n' "apparmor:"   "$s_aa"
+  printf '    %-12s %s\n' "usbguard:"   "$s_usb"
+  printf '    %-12s %s\n' "lockdown:"   "$s_lock"
   echo
 
   if ! _needs "$s_sudo" narrow-sudo && ! _needs "$s_ufw" ufw \
       && ! _needs "$s_uu" unattended-upgrades && ! _needs "$s_audit" auditd \
-      && ! _needs "$s_dot" dot && ! _needs "$s_sec" seclog-tier2; then
+      && ! _needs "$s_sysctl" sysctl \
+      && ! _needs "$s_dot" dot && ! _needs "$s_sec" seclog-tier2 \
+      && ! _needs "$s_egress" egress-guard && ! _needs "$s_aa" apparmor \
+      && ! _needs "$s_usb" usbguard && ! _needs "$s_lock" lockdown; then
     if [[ ! -f "$HARDENED_MARKER" ]]; then
-      _write_hardened_marker "unattended-upgrades,auditd,dot,ufw,narrow-sudo,seclog-tier2" \
+      local default_m="unattended-upgrades,auditd,sysctl,dot,ufw,egress-guard,apparmor,usbguard,narrow-sudo,seclog-tier2"
+      _is_lockdown_enforced && default_m+=",lockdown"
+      _write_hardened_marker "$default_m" \
         && ok "baseline already fully in place — rewrote missing ${HARDENED_MARKER}" \
         || warn "(baseline in place but ${HARDENED_MARKER} could not be rewritten)"
     else
       ok "security baseline already fully in place — nothing to do"
     fi
+    _reconcile_policy_seal_if_needed
     return 0
   fi
 
@@ -5349,21 +7308,46 @@ security_baseline_phase() {
   if _needs "$s_audit" auditd; then
     harden_auditd && applied+="auditd " || warn "(auditd step had warnings)"
   fi
+  if _needs "$s_sysctl" sysctl; then
+    harden_sysctl && applied+="sysctl " || warn "(sysctl hardening step had warnings)"
+  fi
   if _needs "$s_dot" dot; then
     harden_dot && applied+="dot " || warn "(DNS-over-TLS step had warnings)"
   fi
   if _needs "$s_ufw" ufw; then
     harden_ufw && applied+="ufw " || warn "(ufw step had warnings)"
   fi
+  if _needs "$s_egress" egress-guard; then
+    harden_egress && applied+="egress-guard " || warn "(RFC1918 egress guard step had warnings)"
+  fi
+  if _needs "$s_aa" apparmor; then
+    harden_apparmor && applied+="apparmor " || warn "(AppArmor viewer policy step had warnings)"
+  fi
+  if _needs "$s_usb" usbguard; then
+    harden_usbguard && applied+="usbguard " || warn "(USBGuard step had warnings)"
+  fi
+  if _needs "$s_lock" lockdown; then
+    harden_lockdown || warn "(kernel lockdown step had warnings)"
+    if _is_lockdown_enforced; then
+      applied+="lockdown "
+    fi
+  fi
+  harden_yubikey || true
   # seclog before sudo, same reason as in harden_phase (above).
   if _needs "$s_sec" seclog-tier2; then
     harden_seclog && applied+="seclog-tier2 " \
       || warn "(security-log Tier-2 step had warnings; Tier-1 user log still active)"
   fi
-  if _needs "$s_sudo" narrow-sudo; then
-    harden_sudo && applied+="narrow-sudo " \
-      || die "(sudoers step failed — baseline not applied; retry with \`./local_setup.sh baseline\`)"
+  if [[ -x "$LEDGER_HELPER_DST" ]] && ! sudo test -s /var/log/dotfiles/allowlist-ledger.jsonl 2>/dev/null \
+     && [[ " $applied " == *" egress-guard "* || " $applied " == *" usbguard "* || " $applied " == *" seclog-tier2 "* ]]; then
+    sudo "$LEDGER_HELPER_DST" record --authorized --kind=init --actor="${USER}" >/dev/null 2>&1 || true
   fi
+  # Probe policy.key.enc and write /etc/dotfiles-hardened BEFORE harden_sudo
+  # narrows sudoers so install-mode --bypass runs never stall on sudo install/test.
+  local _has_policy_key=0
+  sudo test -f /etc/dotfiles/policy.key.enc 2>/dev/null && _has_policy_key=1
+  local _will_harden_sudo=0
+  _needs "$s_sudo" narrow-sudo && _will_harden_sudo=1
 
   # Compose the marker from the FINAL state without re-probing: after
   # the sudoers narrow, the two root-gated probes (sudoers, ufw) would
@@ -5377,17 +7361,36 @@ security_baseline_phase() {
     return 1
   }
   _pre_ok "$s_uu"    unattended-upgrades && final+="unattended-upgrades,"
-  _pre_ok "$s_audit" auditd              && final+="auditd,"
+  _pre_ok "$s_audit"  auditd              && final+="auditd,"
+  _pre_ok "$s_sysctl" sysctl              && final+="sysctl,"
   _pre_ok "$s_dot"   dot                 && final+="dot,"
-  _pre_ok "$s_ufw"   ufw                 && final+="ufw,"
-  _pre_ok "$s_sudo"  narrow-sudo         && final+="narrow-sudo,"
+  _pre_ok "$s_ufw"    ufw                 && final+="ufw,"
+  _pre_ok "$s_egress" egress-guard        && final+="egress-guard,"
+  _pre_ok "$s_aa"     apparmor            && final+="apparmor,"
+  _pre_ok "$s_usb"    usbguard            && final+="usbguard,"
+  _pre_ok "$s_lock"   lockdown            && final+="lockdown,"
+  _pre_ok "$s_sudo"   narrow-sudo         && final+="narrow-sudo,"
   _pre_ok "$s_sec"   seclog-tier2        && final+="seclog-tier2,"
   for m in $applied; do
     [[ ",$final," == *",$m,"* ]] || final+="$m,"
   done
+  if (( _will_harden_sudo )) && [[ ",$final," != *",narrow-sudo,"* ]]; then
+    final+="narrow-sudo,"
+  fi
 
+  local _had_marker=0
+  [[ -f "$HARDENED_MARKER" ]] && _had_marker=1
   _write_hardened_marker "${final%,}" \
     || warn "(could not write ${HARDENED_MARKER}; status indicators may show install mode)"
+  if (( _will_harden_sudo )); then
+    if ! harden_sudo; then
+      (( ! _had_marker )) && sudo rm -f "$HARDENED_MARKER" 2>/dev/null || true
+      die "(sudoers step failed — baseline not applied; retry with \`./local_setup.sh baseline\`)"
+    fi
+    applied+="narrow-sudo "
+  fi
+  _reconcile_policy_seal_if_needed "$_has_policy_key"
+  _refresh_post_harden_baselines
   echo
   ok "security baseline applied: ${final%,}"
   log "  the panel's HEALTH section (top) now reports the baseline live;"
@@ -5460,7 +7463,7 @@ status_phase() {
   # warn/bad (a result, not a tool fault) — don't let it abort `status`.
   echo; printf '%s DRIFT %s\n' "----" "-------------------------------------------"
   if [[ -x "${SCRIPT_DIR}/scripts/audit.sh" ]]; then
-    NO_COLOR=1 "${SCRIPT_DIR}/scripts/audit.sh" 2>/dev/null | tail -n 6 || true
+    NO_COLOR=1 "${SCRIPT_DIR}/scripts/audit.sh" 2>/dev/null || true
   fi
 
   # 5. Recent security alerts (seclog) — prefer the deployed viewer.
@@ -5482,6 +7485,39 @@ status_phase() {
   fi
   echo
   log "detail:  ./scripts/dotfiles-doctor.sh   ·   seclog   ·   seclog -n 50"
+}
+
+ai_tools_phase() {
+  local helper="${SCRIPTS_DIR}/install-ai-tools.sh"
+  if [[ ! -x "$helper" ]]; then
+    warn "scripts/install-ai-tools.sh missing — skipping AI coding tools"
+    return 0
+  fi
+
+  if [[ "$AI_TOOLS_SPEC" == "none" ]]; then
+    log "AI coding tools: skipped (none selected)"
+    return 0
+  fi
+
+  if [[ -z "$AI_TOOLS_SPEC" ]]; then
+    if [[ "$ACTION" == "ai-tools" && "$INTERACTIVE" == 1 && -t 0 ]]; then
+      AI_TOOLS_SPEC="$("$helper" --prompt-print-only)"
+    else
+      return 0
+    fi
+  fi
+
+  if [[ -z "$AI_TOOLS_SPEC" || "$AI_TOOLS_SPEC" == "none" ]]; then
+    log "AI coding tools: none selected"
+    return 0
+  fi
+
+  local -a args=("--tools=${AI_TOOLS_SPEC}")
+  (( APPS_DRY_RUN )) && args+=("--dry-run")
+  log "AI coding tools (${AI_TOOLS_SPEC}) …"
+  if ! "$helper" "${args[@]}"; then
+    warn "one or more AI coding tools failed — re-run \`./local_setup.sh ai-tools\` to retry"
+  fi
 }
 
 apps_install_phase() {
@@ -5544,13 +7580,17 @@ validate_phase() {
   local failures=0
   local entry label cmd
 
-  # Build the active list: common + desktop-specific.
+  # Build the active list: headless vs desktop-specific.
   local -a active=()
-  active+=("${VAL_CHECKS_COMMON[@]}")
-  case "$DESKTOP" in
-    i3)     active+=("${VAL_CHECKS_I3[@]}") ;;
-    plasma) active+=("${VAL_CHECKS_PLASMA[@]}") ;;
-  esac
+  if [[ "$DESKTOP" == "headless" ]]; then
+    active+=("${VAL_CHECKS_HEADLESS[@]}")
+  else
+    active+=("${VAL_CHECKS_COMMON[@]}")
+    case "$DESKTOP" in
+      i3)     active+=("${VAL_CHECKS_I3[@]}") ;;
+      plasma) active+=("${VAL_CHECKS_PLASMA[@]}") ;;
+    esac
+  fi
 
   for entry in "${active[@]}"; do
     label="${entry%%|*}"
@@ -5586,6 +7626,41 @@ validate_phase() {
     fi
   fi
 
+  # Optional AI coding tools — only validated when explicitly selected in this run.
+  if [[ -n "${AI_TOOLS_SPEC:-}" && "${AI_TOOLS_SPEC}" != "none" ]]; then
+    local _t _norm_ai
+    _norm_ai="$("${SCRIPTS_DIR}/install-ai-tools.sh" --tools="$AI_TOOLS_SPEC" --dry-run >/dev/null 2>&1 || true; printf '%s' "$AI_TOOLS_SPEC" | tr ',' ' ')"
+    for _t in $_norm_ai; do
+      case "$_t" in
+        all|antigravity|agy)
+          if [[ -x "${HOME}/.local/bin/agy" ]] || command -v agy >/dev/null 2>&1; then
+            printf "  [ ok ]  Antigravity CLI (agy)\n"
+          else
+            printf "  [FAIL]  Antigravity CLI (agy) missing\n"; failures=$((failures + 1))
+          fi
+          ;;
+      esac
+      case "$_t" in
+        all|claude-code|claude)
+          if [[ -x "${HOME}/.local/bin/claude" ]] || command -v claude >/dev/null 2>&1; then
+            printf "  [ ok ]  Claude Code (claude)\n"
+          else
+            printf "  [FAIL]  Claude Code (claude) missing\n"; failures=$((failures + 1))
+          fi
+          ;;
+      esac
+      case "$_t" in
+        all|herdr)
+          if [[ -x "${HOME}/.local/bin/herdr" ]] || command -v herdr >/dev/null 2>&1; then
+            printf "  [ ok ]  Herdr (herdr)\n"
+          else
+            printf "  [FAIL]  Herdr (herdr) missing\n"; failures=$((failures + 1))
+          fi
+          ;;
+      esac
+    done
+  fi
+
   # Hardware-conditional checks
   if [[ "$VIRT_TYPE" == "hyperv" ]]; then
     if [[ -f /etc/X11/xorg.conf.d/10-hyperv.conf ]]; then
@@ -5599,7 +7674,7 @@ validate_phase() {
     # (stale binary on PATH) — explicitly verify the module first so a
     # post-install pre-reboot state is reported as "reboot required"
     # rather than a misleading "ok".
-    if lsmod 2>/dev/null | grep -qE '^nvidia(_open)?\s'; then
+    if lsmod 2>/dev/null | grep -qE '^nvidia(_current|_open|_current_open)?\s'; then
       printf "  [ ok ]  nvidia kernel module loaded\n"
     else
       printf "  [FAIL]  nvidia kernel module not loaded (reboot required)\n"
@@ -5611,31 +7686,32 @@ validate_phase() {
       printf "  [FAIL]  nvidia-smi (driver may need reboot)\n"
       failures=$((failures + 1))
     fi
-    if grep -q 'nvidia-drm\.modeset=1' /proc/cmdline 2>/dev/null; then
+    if [[ "$(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null || true)" == "Y" ]] \
+       || grep -q 'nvidia-drm\.modeset=1' /proc/cmdline 2>/dev/null; then
       printf "  [ ok ]  nvidia-drm.modeset=1 active on running kernel\n"
     else
-      printf "  [FAIL]  nvidia-drm.modeset=1 not on cmdline (reboot required)\n"
+      printf "  [FAIL]  nvidia-drm.modeset=1 not active (reboot required)\n"
       failures=$((failures + 1))
     fi
-    # NVIDIA-Wayland extras — only meaningful (and only added by
-    # install_phase) on the plasma path.  Each fail message points at
-    # the specific install_phase helper that should have set it.
     if [[ "$DESKTOP" == "plasma" && "$VIRT_TYPE" == "physical" ]]; then
-      if grep -q 'nvidia-drm\.fbdev=1' /proc/cmdline 2>/dev/null; then
+      if [[ "$(cat /sys/module/nvidia_drm/parameters/fbdev 2>/dev/null || true)" == "Y" ]] \
+         || grep -q 'nvidia-drm\.fbdev=1' /proc/cmdline 2>/dev/null; then
         printf "  [ ok ]  nvidia-drm.fbdev=1 active on running kernel\n"
       else
-        printf "  [FAIL]  nvidia-drm.fbdev=1 not on cmdline (reboot required; see add_nvidia_fbdev)\n"
+        printf "  [FAIL]  nvidia-drm.fbdev=1 not active (reboot required; see add_nvidia_fbdev)\n"
         failures=$((failures + 1))
       fi
       if sudo test -f /etc/modprobe.d/nvidia-power-management.conf \
          && sudo grep -q 'NVreg_PreserveVideoMemoryAllocations=1' \
+              /etc/modprobe.d/nvidia-power-management.conf 2>/dev/null \
+         && sudo grep -q 'NVreg_TemporaryFilePath=/var/tmp' \
               /etc/modprobe.d/nvidia-power-management.conf 2>/dev/null; then
-        printf "  [ ok ]  NVreg_PreserveVideoMemoryAllocations=1 set\n"
+        printf "  [ ok ]  NVreg_PreserveVideoMemoryAllocations=1 + /var/tmp set\n"
       else
-        printf "  [FAIL]  NVreg_PreserveVideoMemoryAllocations missing (see add_nvidia_pm_options)\n"
+        printf "  [FAIL]  NVreg_PreserveVideoMemoryAllocations/TemporaryFilePath missing (see add_nvidia_pm_options)\n"
         failures=$((failures + 1))
       fi
-      if grep -qE '^[[:space:]]*nvidia_drm([[:space:]]|$)' \
+      if grep -qE '^[[:space:]]*nvidia-current(-open)?-drm([[:space:]]|$)' \
            /etc/initramfs-tools/modules 2>/dev/null; then
         printf "  [ ok ]  nvidia early-KMS modules in initramfs\n"
       else
@@ -5687,14 +7763,17 @@ validate_phase() {
       fi
     fi
   fi
-  # tlp + thermald only relevant on physical machines.  thermald layers
-  # an additional Intel-only condition on top.
+  # tlp (laptops only) + thermald (Intel only) on physical machines.
   if [[ "$VIRT_TYPE" == "physical" ]]; then
-    if systemctl is-active tlp >/dev/null 2>&1; then
-      printf "  [ ok ]  tlp service active\n"
+    if is_laptop_chassis || [[ -f "${HOME}/.config/dotfiles-local/allow-desktop-tlp" ]]; then
+      if systemctl is-active tlp >/dev/null 2>&1; then
+        printf "  [ ok ]  tlp service active (laptop)\n"
+      else
+        printf "  [FAIL]  tlp service (run: sudo systemctl enable --now tlp)\n"
+        failures=$((failures + 1))
+      fi
     else
-      printf "  [FAIL]  tlp service (run: sudo systemctl enable --now tlp)\n"
-      failures=$((failures + 1))
+      printf "  [ ok ]  desktop chassis (laptop tlp not required)\n"
     fi
     # Battery sysfs presence — ThinkPads expose BAT0 (most) or BAT1
     # (some X1 / dual-battery models).  Either is fine; at least one
@@ -5703,16 +7782,9 @@ validate_phase() {
       printf "  [ ok ]  battery detected (%s)\n" \
         "$(ls -d /sys/class/power_supply/BAT* 2>/dev/null \
             | xargs -n1 basename | tr '\n' ' ')"
-    else
-      # Desktops have no battery; only flag this on Intel laptops where
-      # we'd otherwise expect one.  Heuristic: chassis type via DMI.
-      local chassis
-      chassis="$(cat /sys/class/dmi/id/chassis_type 2>/dev/null || echo)"
-      # Chassis types 8/9/10/14 = portable/laptop/notebook/sub-notebook
-      if [[ "$chassis" =~ ^(8|9|10|14)$ ]]; then
-        printf "  [FAIL]  no battery detected on a laptop chassis\n"
-        failures=$((failures + 1))
-      fi
+    elif is_laptop_chassis; then
+      printf "  [FAIL]  no battery detected on a laptop chassis\n"
+      failures=$((failures + 1))
     fi
     if [[ "$CPU_VENDOR" == "intel" ]]; then
       if systemctl is-active thermald >/dev/null 2>&1; then
@@ -5861,12 +7933,16 @@ This stage will:
     DNS-over-TLS, Tier-2 security log) and report each one's
     state: absent / partial / in place / foreign
   • APPLY the harden baseline to whatever is missing:
-      - /etc/sudoers.d/<user> narrowed to the dotfiles allowlist
+      - /etc/sudoers.d/<user> narrowed + PTY-isolated 1-min sudo defaults
       - ufw default-deny inbound + SSH allow (existing rules kept)
+      - outbound RFC1918 lateral-pivot nftables guard (`table inet dotfiles_egress`)
+      - AppArmor 4.x document-viewer confinement + Bubblewrap `sbx` sandbox
+      - USBGuard kernel USB authorization (with HID keyboard zero-lockout guard)
+      - Secure Boot DKMS MOK signing + Linux Kernel Lockdown (`lockdown=integrity`)
       - unattended-upgrades, Debian-Security origins only
-      - auditd rules (identity, sudoers, modules, mount, integrity)
+      - auditd rules (identity, sudoers, modules, mount, preload/ptrace/shm/policy_tamper)
       - systemd-resolved opportunistic DoT + DNSSEC
-      - root-owned append-only security log (Tier 2)
+      - root-owned append-only security log (Tier 2) + step-up policy-auth gate
   • FOREIGN configs you already manage are BACKED UP before
     replacement — never deleted (sudoers → beside the live file,
     apt 50-file → /var/backups/); \`unharden\` restores them
@@ -5939,10 +8015,13 @@ NO_DRIVERS=0
 WANT_CUDA=0
 WANT_STEAM=0
 WANT_NIX=1
+NO_SUDO=0
+DEV_SERVER=0
 WANT_WIFI_TAKEOVER=1
 WANT_APPS=1     # 1 = run apps stage during setup (default-on); 0 = --no-apps opts out
 APPS_TIER=""   # empty = install all tiers; comma-list (e.g. "tier1,tier4") restricts
 APPS_DRY_RUN=0 # 1 = apps stage walks the pipeline without installing (--apps-dry-run)
+AI_TOOLS_SPEC="" # empty = prompt interactively during setup; "none" or comma-list of antigravity,claude-code,herdr
 # Desktop stack selection.  Left EMPTY here so it can be resolved from the
 # detected virtualization type AFTER detect_virt() runs (see below): bare
 # metal defaults to `plasma` (KDE Plasma 6 on Wayland + SDDM + PipeWire),
@@ -5951,6 +8030,11 @@ APPS_DRY_RUN=0 # 1 = apps stage walks the pipeline without installing (--apps-dr
 # --desktop=i3|plasma (or --i3/--plasma) sets it here and always wins.
 # See readme/plasma.md.
 DESKTOP=""
+# --profile=NAME selects a named profile that expands to the equivalent
+# desktop/GPU flags (and for `minimal`, to the terminal action).  It is
+# a convenience shim over the flags below — mutually exclusive with the
+# explicit flags it would otherwise set.  See resolve_profile().
+PROFILE=""
 # Default for `setup` is INTERACTIVE.  If stdin isn't a TTY (piped, SSH
 # without -t, CI), we silently flip to bypass — otherwise read would hang
 # the entire pipeline waiting for input that's never coming.
@@ -5958,10 +8042,110 @@ if [[ -t 0 ]]; then INTERACTIVE=1; else INTERACTIVE=0; fi
 
 _MODE_FLAG_SEEN=""    # tracks --interactive vs --bypass to detect conflict
 
+# Resolve a named profile into the equivalent CLI selection.  Called by
+# BOTH --profile= (scripted runs) and pick_profile_interactive (menu),
+# so the two can never drift.  May set ACTION, DESKTOP, FORCE_GPU.
+# Returns non-zero for an unknown name.  The conky/securitypanel rule
+# lives here: plasma profiles → widget (no conky on boot); i3 profiles
+# → the conky dashboard.  Profiles:
+#   nvidia    — GPU desktop, Plasma Wayland (widget; NVIDIA driver)
+#   intel-amd — GPU desktop, Plasma Wayland (widget; auto-detected GPU)
+#   vm|no-gpu — no-GPU / VM box, i3 X11 (conky dashboard)
+#   minimal   — terminal stack only (no desktop)
+resolve_profile() {
+  local name="$1"
+  case "$name" in
+    nvidia|full-desktop-nvidia)
+      DESKTOP="plasma"; FORCE_GPU="nvidia" ;;
+    intel-amd|full-desktop)
+      # GPU auto-detected (no pin); leave an explicit GPU flag alone.
+      DESKTOP="plasma" ;;
+    vm|no-gpu|i3)
+      DESKTOP="i3";     FORCE_GPU="none" ;;
+    dev-server)
+      DESKTOP="headless"; FORCE_GPU="none"; NO_DRIVERS=1; DEV_SERVER=1; WANT_NIX=1
+NO_SUDO=0 ;;
+    headless|server)
+      DESKTOP="headless"; FORCE_GPU="none"; NO_DRIVERS=1; DEV_SERVER=0; WANT_NIX=0 ;;
+    minimal)
+      # Shell stack + sectop TUI only — reroute the setup action itself.
+      ACTION="terminal"; DESKTOP="" ;;
+    *)
+      return 1 ;;
+  esac
+}
+
+# Which menu number is the detection-backed recommendation?  (physical +
+# GPU → nvidia / intel-amd; anything else → vm.)
+recommend_profile() {
+  if [[ "$VIRT_TYPE" == "physical" && "$GPU_VENDOR" == "nvidia" ]]; then
+    printf 'nvidia'
+  elif [[ "$VIRT_TYPE" == "physical" ]]; then
+    printf 'intel-amd'
+  else
+    printf 'vm'
+  fi
+}
+
+# Interactive profile picker — the user asked for an easy way to choose
+# what they're installing.  Shows a numbered menu of the named profiles
+# with the detection-backed recommendation marked, then resolves the
+# choice exactly like --profile= would.  Runs only for an interactive
+# `setup` on a real terminal with nothing pinned on the CLI.
+pick_profile_interactive() {
+  local default_recommended
+  default_recommended="$(recommend_profile)"
+  cat <<'MENU'
+Which profile are you installing?  (Enter accepts the recommended one)
+
+  1) NVIDIA full desktop (Plasma Wayland + all apps + security baseline)
+       securitypanel widget + sectop CLI
+  2) AMD/Intel full desktop (Plasma Wayland + all apps + security baseline)
+       same widget, AMD/Intel drivers (auto-detected)
+  3) VM / no-GPU desktop (i3 X11 + Conky + Polybar pill + sectop scratchpad)
+       full i3 desktop + apps + security baseline
+  4) Developer server (headless, zero GUI + dev toolchain + Nix + sectop TUI)
+       CLI security apps + full ufw/auditd/DoT/auto-baseline hardening
+  5) Headless server (lean, zero GUI/Nix + CLI security apps + sectop TUI)
+       full ufw/auditd/DoT/auto-baseline hardening
+  6) Shell-only minimal (terminal stack + sectop TUI, no firewall/DM changes)
+MENU
+  printf 'Select [1-6, Enter=%s]: ' \
+    "$(case "$default_recommended" in
+         nvidia) printf 1 ;; intel-amd) printf 2 ;; vm) printf 3 ;; esac)"
+  local n
+  IFS= read -r n || true
+  [[ -z "$n" ]] && n=""
+  local profile
+  case "$n" in
+    1) profile="nvidia" ;;
+    2) profile="intel-amd" ;;
+    3) profile="vm" ;;
+    4) profile="dev-server" ;;
+    5) profile="headless" ;;
+    6) profile="minimal" ;;
+    "") profile="$default_recommended" ;;
+    *)
+      warn "invalid choice \"$n\" — using the recommended profile"
+      profile="$default_recommended" ;;
+  esac
+  resolve_profile "$profile"
+  log "profile ${profile} selected → ACTION=${ACTION} DESKTOP=${DESKTOP:-terminal}${FORCE_GPU:+ GPU=$FORCE_GPU}"
+}
+
+ACTION_ARG=""
+UNHARDEN_UNLOCKED=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    setup|detect|install|deploy|terminal|validate|harden|unharden|baseline|status)
+    setup|detect|install|deploy|terminal|validate|harden|unharden|baseline|status|ai-tools|yubikey-enroll|yubikey-enable|yubikey-disable|enroll-mok|policy-key|policy-verify|policy-disable|allowlist-ack|sudo-ack|forensic-scan|forensics-scan|security-audit)
       ACTION="$1" ;;
+    --internal-unlocked)
+      UNHARDEN_UNLOCKED=1 ;;
+    lan-allow|usb-allow)
+      ACTION="$1"
+      if [[ $# -gt 1 && "$2" != -* ]]; then
+        ACTION_ARG="$2"; shift
+      fi ;;
     --show-overrides)
       # Read-only inspection of ~/.config/dotfiles-local/.  Implemented
       # as a flag (not a sub-command) so it composes with --desktop=...
@@ -5974,17 +8158,28 @@ while [[ $# -gt 0 ]]; do
     --amd)      FORCE_GPU="amd" ;;
     --intel)    FORCE_GPU="intel" ;;
     --no-gpu)   FORCE_GPU="none" ;;
+    --profile=*) PROFILE="${1#--profile=}" ;;
     --no-drivers) NO_DRIVERS=1 ;;
     --cuda)       WANT_CUDA=1 ;;
     --steam)      WANT_STEAM=1 ;;
     --no-nix)     WANT_NIX=0 ;;
+    --no-sudo)    NO_SUDO=1 ;;
     --no-apps)         WANT_APPS=0 ;;
     --apps=*)          APPS_TIER="${1#--apps=}" ;;
     --apps-dry-run)    APPS_DRY_RUN=1 ;;
+    --ai-tools=*)
+      AI_TOOLS_SPEC="${1#--ai-tools=}"
+      "${SCRIPTS_DIR}/install-ai-tools.sh" --validate-spec="$AI_TOOLS_SPEC" \
+        || die "Invalid --ai-tools=${AI_TOOLS_SPEC} (expected: all, none, or subset of antigravity,claude-code,herdr)"
+      ;;
+    --no-ai-tools)     AI_TOOLS_SPEC="none" ;;
     --no-wifi-takeover) WANT_WIFI_TAKEOVER=0 ;;
     --desktop=*)  DESKTOP="${1#--desktop=}" ;;
     --plasma)     DESKTOP="plasma" ;;
     --i3)         DESKTOP="i3" ;;
+    --headless)   DESKTOP="headless"; FORCE_GPU="none"; NO_DRIVERS=1 ;;
+    --dev-server) DESKTOP="headless"; FORCE_GPU="none"; NO_DRIVERS=1; DEV_SERVER=1; WANT_NIX=1
+NO_SUDO=0 ;;
     --interactive|-i)
       [[ "$_MODE_FLAG_SEEN" == "bypass" ]] \
         && die "--interactive and --bypass are mutually exclusive"
@@ -6005,9 +8200,28 @@ done
 # Empty is allowed here: it means "not pinned on the CLI", and gets
 # resolved from VIRT_TYPE after detect_virt() (physical → plasma, VM → i3).
 case "$DESKTOP" in
-  ""|i3|plasma) ;;
-  *) die "Unknown --desktop=$DESKTOP (expected: i3, plasma)" ;;
+  ""|i3|plasma|headless) ;;
+  *) die "Unknown --desktop=$DESKTOP (expected: i3, plasma, headless)" ;;
 esac
+
+# Resolve a --profile= preset.  It stands in for the desktop/GPU flags,
+# so refuse a contradictory explicit mix loudly rather than silently
+# letting one side win.  (intel-amd/minimal pin no GPU, so an explicit
+# GPU flag is allowed with them.)
+if [[ -n "$PROFILE" ]]; then
+  if [[ -n "$DESKTOP" ]]; then
+    die "--profile=$PROFILE conflicts with --desktop/--plasma/--i3/--headless — use one or the other"
+  fi
+  case "$PROFILE" in
+    nvidia|full-desktop-nvidia|vm|no-gpu|i3|headless|server|dev-server)
+      if [[ -n "$FORCE_GPU" ]]; then
+        die "--profile=$PROFILE pins the GPU — drop the explicit GPU flag (--nvidia/--amd/--intel/--no-gpu)"
+      fi ;;
+  esac
+  resolve_profile "$PROFILE" \
+    || die "Unknown --profile=$PROFILE (expected: nvidia, intel-amd, vm, i3, dev-server, headless, minimal)"
+  log "profile ${PROFILE} → ACTION=${ACTION} DESKTOP=${DESKTOP:-terminal}${FORCE_GPU:+ GPU=$FORCE_GPU}"
+fi
 
 # ============================================================
 # Main
@@ -6020,6 +8234,41 @@ if [[ "$ACTION" == "show-overrides" ]]; then
   show_overrides
   exit 0
 fi
+case "$ACTION" in
+  yubikey-enroll)  exec "${SCRIPTS_DIR}/yubikey-pam.sh" enroll ;;
+  yubikey-enable)  exec "${SCRIPTS_DIR}/yubikey-pam.sh" enable ;;
+  yubikey-disable) exec "${SCRIPTS_DIR}/yubikey-pam.sh" disable ;;
+  enroll-mok)      exec "${SCRIPTS_DIR}/secureboot-mok.sh" enroll-mok ;;
+  lan-allow)       exec "${SCRIPTS_DIR}/egress-lan-ctl.sh" --allow "$ACTION_ARG" ;;
+  usb-allow)       exec "${SCRIPTS_DIR}/usbguard-ctl.sh" allow "$ACTION_ARG" ;;
+  policy-key)      exec "${SCRIPTS_DIR}/policy-auth.sh" enroll-key ;;
+  policy-verify)   exec "${SCRIPTS_DIR}/policy-auth.sh" verify-seal ;;
+  policy-disable)  exec "${SCRIPTS_DIR}/policy-auth.sh" disable-key ;;
+  ai-tools)        ai_tools_phase; exit $? ;;
+  allowlist-ack)
+    if [[ ! -x /usr/local/lib/dotfiles/allowlist-ledgerctl ]]; then
+      echo "allowlist-ledgerctl not deployed yet (run \`./local_setup.sh harden\` first)." >&2
+      exit 1
+    fi
+    exec "${SCRIPTS_DIR}/policy-auth.sh" gate "allowlist-ack" -- sudo /usr/local/lib/dotfiles/allowlist-ledgerctl record --authorized --kind=ack --actor="${USER}"
+    ;;
+  forensic-scan|forensics-scan)
+    exec "${SCRIPTS_DIR}/forensic-scan.sh"
+    ;;
+  security-audit)
+    exec "${SCRIPTS_DIR}/security-audit.sh"
+    ;;
+  sudo-ack)
+    "${SCRIPTS_DIR}/policy-auth.sh" gate "sudo-ack" -- sudo bash -c \
+      'install -d -m 0755 -o root -g root /var/lib/dotfiles && date +%s > /var/lib/dotfiles/failed-sudo-ack.ts && chown root:root /var/lib/dotfiles/failed-sudo-ack.ts && chmod 0644 /var/lib/dotfiles/failed-sudo-ack.ts'
+    if [[ -f "${HOME}/.config/conky/seclog.py" ]]; then
+      /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc -c 'import sys; sys.path.insert(0, sys.argv[1]); import seclog; seclog.note("failed_sudo", "ok", "failed sudo 24h acknowledged by user (PAM-gated)")' "${HOME}/.config/conky" 2>/dev/null || true
+    fi
+    rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/dotfiles/securitypanel/alert_state.json" 2>/dev/null || true
+    echo "[ok] failed-sudo 24h counter acknowledged (/var/lib/dotfiles/failed-sudo-ack.ts updated)."
+    exit 0
+    ;;
+esac
 
 # Bootstrap detection tools first (lspci / dmidecode) — they live in tiny
 # packages and we need them for the detect_* functions to be accurate on a
@@ -6032,12 +8281,24 @@ detect_cpu
 [[ -n "$FORCE_VIRT" ]] && VIRT_TYPE="$FORCE_VIRT"
 [[ -n "$FORCE_GPU"  ]] && GPU_VENDOR="$FORCE_GPU"
 
+# Interactive profile picker — first-run discovery for `setup`.  Runs
+# only when the user is at a real terminal, hasn't pinned a profile/
+# desktop on the CLI, and is not in bypass mode.  Placed BEFORE the
+# desktop-default block so a picked profile is not over-announced by the
+# auto-default ("desktop default …" line) first.
+SETUP_REQUESTED=0
+[[ "$ACTION" == "setup" ]] && SETUP_REQUESTED=1
+if [[ "$ACTION" == "setup" && "$INTERACTIVE" == 1 \
+      && -z "$PROFILE" && -z "$DESKTOP" && -t 0 ]]; then
+  pick_profile_interactive
+  # Re-apply any FORCE_VIRT / FORCE_GPU set by pick_profile_interactive -> resolve_profile!
+  [[ -n "$FORCE_VIRT" ]] && VIRT_TYPE="$FORCE_VIRT"
+  [[ -n "$FORCE_GPU"  ]] && GPU_VENDOR="$FORCE_GPU"
+fi
+
 # Resolve the desktop default from virtualization type, unless the user
-# pinned it explicitly with --desktop/--i3/--plasma (which leaves DESKTOP
-# non-empty above).  Non-virtualized (bare metal) → full Plasma 6 stack
-# with all the deployed plasma settings (dock, frosted theme, panel, etc.);
-# VM/Hyper-V → i3 fallback.
-if [[ -z "$DESKTOP" ]]; then
+# pinned it explicitly or picked the shell-only (`terminal`) profile.
+if [[ -z "$DESKTOP" && "$ACTION" != "terminal" ]]; then
     case "$VIRT_TYPE" in
         physical) DESKTOP="plasma" ;;
         *)        DESKTOP="i3" ;;
@@ -6045,6 +8306,17 @@ if [[ -z "$DESKTOP" ]]; then
     log "desktop default for VIRT_TYPE=${VIRT_TYPE}: ${DESKTOP}"
 fi
 print_hardware
+check_repo_trust_boundary
+
+# Optional AI coding tools prompt (Antigravity CLI, Claude Code, Herdr).
+# Only prompts during interactive `setup` when neither --ai-tools= nor
+# --no-ai-tools was passed; defaults safely to No on Enter / --bypass so
+# bare-metal main desktops stay clean while dev VMs can opt into any subset.
+if [[ "$SETUP_REQUESTED" == 1 && "$INTERACTIVE" == 1 \
+      && -z "$AI_TOOLS_SPEC" && -t 0 && -x "${SCRIPTS_DIR}/install-ai-tools.sh" ]]; then
+  AI_TOOLS_SPEC="$("${SCRIPTS_DIR}/install-ai-tools.sh" --prompt-print-only)"
+  log "AI coding tools selected: ${AI_TOOLS_SPEC}"
+fi
 
 case "$ACTION" in
   detect)
@@ -6054,7 +8326,11 @@ case "$ACTION" in
   deploy)
     deploy_phase ;;
   terminal)
-    terminal_phase ;;
+    terminal_phase
+    if [[ -n "$AI_TOOLS_SPEC" && "$AI_TOOLS_SPEC" != "none" ]]; then
+      ai_tools_phase
+    fi
+    ;;
   validate)
     validate_phase ;;
   harden)
@@ -6091,10 +8367,7 @@ case "$ACTION" in
     # (15 min default) re-prompts for a password mid-run.  Say so up
     # front; prefer the single actions on an installed system.
     if [[ -f /etc/dotfiles-hardened ]]; then
-      warn "narrow sudoers in effect (/etc/dotfiles-hardened present)."
-      warn "Full-setup re-run will re-prompt for sudo mid-run; on an"
-      warn "installed system prefer the single actions (deploy, validate,"
-      warn "baseline) over the full setup pipeline."
+      log "Hardened mode active (/etc/dotfiles-hardened present) — bounded sudo keepalive enabled for this run."
     fi
 
     run_stage 1 6 install   install_phase
@@ -6105,6 +8378,12 @@ case "$ACTION" in
       log "(apps skipped — --no-apps)"
     fi
     run_stage 4 6 terminal  terminal_phase
+    if [[ -n "$AI_TOOLS_SPEC" && "$AI_TOOLS_SPEC" != "none" ]]; then
+      # Revoke cached sudo ticket before invoking unprivileged vendor installers.
+      drop_sudo_ticket
+      ai_tools_phase
+      ensure_sudo
+    fi
     # validate is read-only; failures shouldn't abort the pipeline.
     run_stage 5 6 validate  validate_phase || true
 

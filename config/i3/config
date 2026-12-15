@@ -101,6 +101,12 @@ exec --no-startup-id nm-applet
 # NumLock on at X start
 exec --no-startup-id numlockx on
 
+# Chassis-aware X11 idle auto-lock (15m desktop / 10m laptop) + DPMS policy
+exec_always --no-startup-id ~/.config/i3/scripts/power-policy.sh
+
+# Auto-lock on suspend/idle via xss-lock (holds sleep lock until i3lock grabs screen)
+exec --no-startup-id xss-lock --transfer-sleep-lock -- ~/.config/lockscreen/lock.sh
+
 # Auto-open a terminal on first login so the desktop isn't blank
 exec --no-startup-id alacritty
 
@@ -110,6 +116,9 @@ exec --no-startup-id alacritty
 # the kill, an old config (or an orphan conky-listen instance from a
 # previous repo version) would render on top of the new one.
 exec_always --no-startup-id ~/.config/conky/launch.sh
+
+# Provenance-verified boot auto-baseliner (once per kernel boot_id)
+exec --no-startup-id python3 -I -B -X pycache_prefix=/dev/null/no-pyc ~/.local/share/dotfiles/securitypanel/auto_baseline.py --boot
 
 # ============================================================
 # Keybindings — Applications
@@ -133,19 +142,22 @@ bindsym $mod+e exec thunar
 bindsym $mod+b       exec librewolf
 bindsym $mod+shift+b exec mullvad-browser
 
-# Screenshots → ~/Pictures with a `screenshot-` prefix so they sort
-# alongside any other shots and grep cleanly.  scrot's tokens:
-#   %Y %m %d → date,  %H %M %S → time,  $f → final filename (set by scrot)
+# Screenshots → ~/Pictures directly (no -e shell invocation)
 bindsym Print exec --no-startup-id \
-    mkdir -p ~/Pictures && scrot 'screenshot-%Y-%m-%d_%H-%M-%S.png' -e 'mv $f ~/Pictures/'
+    sh -c 'mkdir -p "$HOME/Pictures" && exec scrot "$HOME/Pictures/screenshot-%Y-%m-%d_%H-%M-%S.png"'
 
 # Screenshot region select
 bindsym $mod+Print exec --no-startup-id \
-    mkdir -p ~/Pictures && scrot -s 'screenshot-%Y-%m-%d_%H-%M-%S.png' -e 'mv $f ~/Pictures/'
+    sh -c 'mkdir -p "$HOME/Pictures" && exec scrot -s "$HOME/Pictures/screenshot-%Y-%m-%d_%H-%M-%S.png"'
 
 # Lock screen (Super+Shift+x or Super+Delete)
 bindsym $mod+Shift+x  exec --no-startup-id ~/.config/lockscreen/lock.sh
 bindsym $mod+Delete   exec --no-startup-id ~/.config/lockscreen/lock.sh
+
+# Interactive security & traffic forensic console (floating scratchpad overlay)
+bindsym $mod+Shift+s  exec --no-startup-id ~/.config/i3/scripts/toggle-sectop.sh
+# Sticky-note Markdown scratchpad (shared with Plasma Cyber Notes + `notes` CLI)
+bindsym $mod+Shift+n  exec --no-startup-id ~/.config/i3/scripts/toggle-notes.sh
 
 # ============================================================
 # Media keys
@@ -312,6 +324,8 @@ for_window [class="Pavucontrol"]            floating enable, resize set 700 450
 for_window [class="Nm-connection-editor"]   floating enable
 for_window [class="Arandr"]                 floating enable, resize set 800 600
 for_window [class="lxappearance"]           floating enable, resize set 700 450
+for_window [instance="dotfiles-sectop"]     floating enable, resize set 1380 860, move position center
+for_window [instance="dotfiles-notes"]      floating enable, resize set 820 560, move position center
 for_window [window_role="pop-up"]           floating enable
 for_window [window_role="task_dialog"]      floating enable
 for_window [title="Preferences$"]          floating enable
@@ -339,8 +353,10 @@ for_window [title="Preferences$"]          floating enable
 # Generic fallback — neutral grey bar so every window still gets a marker.
 for_window [class=".*"]                       title_format "<span foreground='#5555aa'>|</span> %title"
 
-# Terminals — green
+# Terminals — green (sectop console gets electric cyan)
 for_window [class="(?i)^Alacritty$"]          title_format "<span foreground='#00ff41'>|</span> %title"
+for_window [instance="dotfiles-sectop"]       title_format "<span foreground='#00e5ff'>|</span> %title"
+for_window [instance="dotfiles-notes"]        title_format "<span foreground='#00e5ff'>|</span> %title"
 for_window [class="(?i)xterm|st-256color|kitty|wezterm"] title_format "<span foreground='#00ff41'>|</span> %title"
 
 # File managers — yellow

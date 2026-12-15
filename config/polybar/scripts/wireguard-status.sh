@@ -30,14 +30,12 @@ fi
 # Show the first interface (almost always the only one).
 iface="${up_ifaces[0]}"
 
-# Endpoint = "<ip>:<port>"  (the `wg show <iface> endpoints` output is
-# "peer-pubkey<TAB>ip:port"; we keep just the ip:port).
-endpoint="$(sudo -n wg show "$iface" endpoints 2>/dev/null \
-  | awk '{print $2}' | head -1 || true)"
-
-# Total bytes transferred (so users can see the tunnel is live).
-transfer="$(sudo -n wg show "$iface" transfer 2>/dev/null \
-  | awk '{rx+=$2; tx+=$3} END {if (rx+tx) printf "↓%s ↑%s",  rx, tx}' || true)"
+# Endpoint = "<ip>:<port>" (single narrow sudo -n wg show <iface>).
+endpoint=""
+if [[ "$iface" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+  endpoint="$(sudo -n /usr/bin/wg show "$iface" 2>/dev/null \
+    | awk '/^[[:space:]]*endpoint:/ {print $2; exit}' || true)"
+fi
 
 # Compose label
 if [[ -n "$endpoint" ]]; then

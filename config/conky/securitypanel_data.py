@@ -60,6 +60,9 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True
+sys.pycache_prefix = "/dev/null/no-pyc"
+
 # Same-dir helper imports.  When run as `python3 …/securitypanel_data.py`
 # the script's directory is already sys.path[0]; the guard below also
 # covers the case where this module is imported from another location
@@ -73,18 +76,250 @@ import listenports       # noqa: E402
 import network           # noqa: E402
 import gpu               # noqa: E402
 import clipboard_data    # noqa: E402
+import capture_data      # noqa: E402
+import inbound_data      # noqa: E402
+import allowlists_data   # noqa: E402
 
 
 # ── cadence (seconds) ──────────────────────────────────────────────────
 CADENCE = {
     "cpu_temp": 10,
-    "network": 5,
-    "connections": 6,
-    "listening": 9,
+    "displays": 15,
+    "capture": 2,
+    "inbound": 4,
+    "allowlists": 4,
+    "network": 2,
+    "connections": 2,
+    "listening": 4,
     "clipboard": 10,
-    "gpu": 5,
-    "health": 30,
+    "gpu": 4,
+    "health": 20,
 }
+
+_SPARK_CHARS = "▁▂▃▄▅▆▇█"
+
+
+def _spark(vals: list[float], floor_max: float = 1.0) -> str:
+    if not vals:
+        return ""
+    tail = [max(0.0, float(v)) for v in vals[-8:]]
+    hi = max(max(tail), floor_max)
+    n_idx = len(_SPARK_CHARS) - 1
+    return "".join(_SPARK_CHARS[min(n_idx, int(round((v / hi) * n_idx)))] for v in tail)
+
+
+def _update_sparklines(panel_dir: str, system: dict, gpu_val: dict | None,
+                       disk: dict, net_val: list[dict]) -> None:
+    sf = os.path.join(panel_dir, "sparklines.json")
+    hist: dict[str, list[float]] = {}
+    try:
+        with open(sf, encoding="utf-8") as f:
+            raw = json.load(f)
+            if isinstance(raw, dict):
+                hist = raw
+    except (OSError, ValueError):
+        hist = {}
+
+    def _push(key: str, val: float) -> list[float]:
+        arr = [float(x) for x in (hist.get(key) or []) if isinstance(x, (int, float))]
+        arr.append(max(0.0, float(val)))
+        arr = arr[-12:]
+        hist[key] = arr
+        return arr
+
+    load_arr = system.get("load") or []
+    if load_arr:
+        system["load_spark"] = _spark(_push("load", float(load_arr[0])), floor_max=2.0)
+    else:
+        system["load_spark"] = ""
+
+    io_d = disk.get("io") or {}
+    io_tot = float(io_d.get("read_bps", 0.0) or 0.0) + float(io_d.get("write_bps", 0.0) or 0.0)
+    io_d["spark"] = _spark(_push("disk_io", io_tot), floor_max=65536.0)
+
+    if isinstance(gpu_val, dict):
+        p_w = gpu_val.get("power_w")
+        u_p = gpu_val.get("util_pct")
+        if isinstance(p_w, (int, float)):
+            p_lim = float(gpu_val.get("power_limit_w") or 200.0)
+            gpu_val["power_spark"] = _spark(_push("gpu_pwr", float(p_w)), floor_max=p_lim)
+        elif isinstance(u_p, (int, float)):
+            gpu_val["power_spark"] = _spark(_push("gpu_util", float(u_p)), floor_max=100.0)
+        else:
+            gpu_val["power_spark"] = ""
+
+    for n in net_val:
+        iface = str(n.get("iface", ""))
+        if not iface:
+            continue
+        n["tx_spark"] = _spark(_push(f"net_tx:{iface}", float(n.get("tx_rate", 0.0) or 0.0)), floor_max=16384.0)
+        n["rx_spark"] = _spark(_push(f"net_rx:{iface}", float(n.get("rx_rate", 0.0) or 0.0)), floor_max=16384.0)
+
+    try:
+        _atomic_write(sf, json.dumps(hist))
+    except OSError:
+        pass
+
+
+def _send_desktop_notify(title: str, body: str) -> None:
+    import html as _html
+    if not os.path.exists("/usr/bin/notify-send"):
+        return
+    if not (os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+            or os.path.exists(f"/run/user/{os.getuid()}/bus")):
+        return
+    try:
+        subprocess.Popen(
+            ["/usr/bin/notify-send", "-u", "normal", "-a", "Security Panel",
+             "-t", "8000",
+             "-h", "string:x-canonical-private-synchronous:dotfiles-secpanel",
+             _html.escape(str(title)[:80], quote=False),
+             _html.escape(str(body)[:220], quote=False)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def _strip_port(raddr: str) -> str:
+    s = (raddr or "").strip()
+    if s.startswith("[") and "]:" in s:
+        return s.split("]:", 1)[0] + "]"
+    if s.count(":") == 1:
+        return s.rsplit(":", 1)[0]
+    return s
+
+
+def _update_events_and_notify(panel_dir: str, doc: dict, now: float) -> list[dict]:
+    """Maintain 90-second transient alert latch + rate-limited KDE notifications."""
+    af = os.path.join(panel_dir, "alert_state.json")
+    st: dict = {"active": {}, "recent": [], "notify_ts": {}, "last_osd_ts": 0.0}
+    try:
+        with open(af, encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                st = loaded
+    except (OSError, ValueError):
+        pass
+
+    prev_active: dict = st.get("active") if isinstance(st.get("active"), dict) else {}
+    recent: list[dict] = st.get("recent") if isinstance(st.get("recent"), list) else []
+    notify_ts: dict = st.get("notify_ts") if isinstance(st.get("notify_ts"), dict) else {}
+    last_osd_ts: float = float(st.get("last_osd_ts", 0.0) or 0.0)
+
+    is_hardened = (
+        os.environ.get("DOTFILES_ASSUME_HARDENED") == "1"
+        or os.path.exists("/etc/dotfiles-hardened")
+    )
+
+    cur_active: dict[str, tuple[str, str, bool]] = {}
+
+    for r in doc.get("health") or []:
+        sev = r.get("sev", "ok")
+        k = str(r.get("key", ""))
+        if sev == "bad" or (sev == "warn" and k in ("usb_guard", "pivot_and_exec", "pkg_integrity")):
+            cur_active[f"health:{k}"] = (
+                sev, f"{r.get('label', k)}: {r.get('text', '')}",
+                (sev == "bad") and is_hardened,
+            )
+
+    cap = doc.get("capture") or {}
+    for a in cap.get("active") or []:
+        kind = str(a.get("kind", ""))
+        app = str(a.get("app", "?"))
+        pid = a.get("pid", 0)
+        state = str(a.get("state", "LIVE"))
+        badge = str(a.get("badge") or kind.upper())
+        sev = "bad" if kind in ("screen", "cam") else "warn"
+        osd = kind in ("screen", "cam", "mic", "bt-hfp")
+        cur_active[f"cap:{kind}:{app}:{pid}"] = (
+            sev, f"CAPTURE {badge} ({state}): {app}[{pid}]", osd,
+        )
+    for r in cap.get("recent") or []:
+        if r.get("active"):
+            continue  # already latched above via cap.get("active")
+        rkind = str(r.get("kind", ""))
+        rts = float(r.get("ts", 0) or 0)
+        if rkind in ("screen", "cam", "mic", "bt-hfp") and (now - rts) <= 15.0:
+            rid = str(r.get("id") or f"{rkind}:{r.get('app')}:{int(rts)}")
+            rsev = "bad" if rkind in ("screen", "cam") else "warn"
+            cur_active[f"caprec:{rid}"] = (
+                rsev, f"CAPTURE {r.get('text', rkind)}", True,
+            )
+
+    inb = doc.get("inbound") or {}
+    for s in inb.get("sources") or []:
+        if s.get("sev") == "bad" or s.get("is_lan"):
+            lan = "[LAN!] " if s.get("is_lan") else ""
+            cur_active[f"inb:{s.get('kind')}:{s.get('ip')}"] = (
+                s.get("sev", "warn"),
+                f"INBOUND {lan}{s.get('kind')}: {s.get('ip')} ({s.get('hits')}×)",
+                (s.get("sev") == "bad") and is_hardened,
+            )
+
+    al = doc.get("allowlists") or {}
+    if al.get("sev") == "bad":
+        for h in (al.get("history") or [])[:3]:
+            if h.get("sev") == "bad":
+                cur_active[f"allowlist:{h.get('seq')}:{h.get('action')}"] = (
+                    "bad",
+                    f"ALLOWLIST {h.get('summary', 'tamper')}",
+                    True,
+                )
+
+    for c in (doc.get("connections") or {}).get("rows") or []:
+        proc = str(c.get("proc", ""))
+        if "[PIVOT!]" in proc or "[SWEEP!]" in proc or c.get("marker") == "⏱":
+            rhost = _strip_port(str(c.get("raddr", "")))
+            cur_active[f"conn:{rhost}:{proc}"] = (
+                c.get("sev", "bad"),
+                f"CONN {proc} → {c.get('raddr')}",
+                ("[PIVOT!]" in proc or "[SWEEP!]" in proc) and is_hardened,
+            )
+
+    for lr in (doc.get("listening") or {}).get("rows") or []:
+        if lr.get("sev") == "bad":
+            cur_active[f"listen:{lr.get('port')}:{lr.get('proc')}"] = (
+                "bad",
+                f"ROGUE LISTENER :{lr.get('port')} {lr.get('proc')} ({lr.get('exe')})",
+                is_hardened,
+            )
+
+    allow_notify = (
+        os.environ.get("DOTFILES_NO_NOTIFY") != "1"
+        and os.environ.get("SECURITYPANEL_ONCE") != "1"
+    )
+    t_str = time.strftime("%H:%M:%S", time.localtime(now))
+    osd_msgs: list[tuple[str, str]] = []
+    for k, (sev, msg, should_osd) in cur_active.items():
+        if k not in prev_active:
+            recent.insert(0, {"ts": now, "time": t_str, "sev": sev, "text": msg[:200]})
+            if allow_notify and should_osd and (now - float(notify_ts.get(k, 0))) >= 300.0:
+                osd_msgs.append((k, msg))
+
+    if allow_notify and osd_msgs and (now - last_osd_ts) >= 60.0:
+        summary_msg = osd_msgs[0][1]
+        if len(osd_msgs) > 1:
+            summary_msg = f"{summary_msg} (+{len(osd_msgs) - 1} more in Security Panel)"
+        _send_desktop_notify("Security Panel Alert", summary_msg)
+        for k, _ in osd_msgs:
+            notify_ts[k] = now
+        last_osd_ts = now
+
+    recent = [e for e in recent if isinstance(e, dict) and (now - float(e.get("ts", 0))) <= 90.0][:5]
+    notify_ts = {k: ts for k, ts in notify_ts.items() if (now - float(ts)) < 3600.0}
+
+    try:
+        _atomic_write(af, json.dumps({
+            "active": {k: v[0] for k, v in cur_active.items()},
+            "recent": recent,
+            "notify_ts": notify_ts,
+            "last_osd_ts": last_osd_ts,
+        }))
+    except OSError:
+        pass
+    return recent
 
 
 def _state_dir(argv: list[str]) -> str:
@@ -242,6 +477,149 @@ def _cpu_temp() -> float | None:
     return None
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _short_res(w: int, h: int) -> str:
+    if (w, h) == (3840, 2160):
+        return "4K"
+    if (w, h) == (2560, 1440):
+        return "1440p"
+    if (w, h) == (1920, 1080):
+        return "1080p"
+    return f"{w}x{h}"
+
+
+def _read_kscreen_baseline() -> dict:
+    bp = os.path.expanduser("~/.config/dotfiles/kscreen-baseline.json")
+    if not os.path.isfile(bp):
+        return {}
+    try:
+        with open(bp, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    mid_file = "/etc/machine-id"
+    try:
+        cur_mid = open(mid_file, encoding="utf-8").read().strip()
+    except OSError:
+        cur_mid = ""
+    base_mid = str(data.get("machine_id", "")).strip()
+    if base_mid and cur_mid and base_mid != cur_mid:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _displays(kscreen_json: str | None = None,
+              baseline: dict | None = None) -> dict | None:
+    """Live connected display modes & refresh rates (kscreen-doctor primary,
+    DRM sysfs fallback), flagging refresh-rate drops vs kscreen-baseline.json."""
+    outs: list[dict] = []
+    raw_ks = kscreen_json
+    if raw_ks is None:
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip() or f"/run/user/{os.getuid()}"
+        has_gui = bool(
+            os.environ.get("WAYLAND_DISPLAY")
+            or os.environ.get("DISPLAY")
+            or os.path.exists(os.path.join(xdg, "wayland-0"))
+        )
+        if has_gui:
+            try:
+                raw_ks = subprocess.check_output(
+                    ["kscreen-doctor", "-j"],
+                    stderr=subprocess.DEVNULL, text=True, timeout=2,
+                )
+            except (OSError, subprocess.SubprocessError):
+                raw_ks = None
+
+    if raw_ks:
+        try:
+            kd = json.loads(_ANSI_RE.sub("", raw_ks))
+            for o in kd.get("outputs", []):
+                if not (o.get("connected") and o.get("enabled", True)):
+                    continue
+                name = str(o.get("name", "?"))
+                cur_id = str(o.get("currentModeId", ""))
+                w = h = hz = None
+                for m in o.get("modes", []):
+                    if str(m.get("id", "")) == cur_id:
+                        sz = m.get("size") or {}
+                        w = int(sz.get("width", 0) or 0)
+                        h = int(sz.get("height", 0) or 0)
+                        rr = m.get("refreshRate")
+                        if rr is not None:
+                            hz = int(round(float(rr)))
+                        break
+                outs.append({"name": name, "w": w, "h": h, "hz": hz})
+        except (ValueError, TypeError, KeyError):
+            outs = []
+
+    if not outs:
+        drm = "/sys/class/drm"
+        if os.path.isdir(drm):
+            for entry in sorted(os.listdir(drm)):
+                if "-" not in entry:
+                    continue
+                st_p = os.path.join(drm, entry, "status")
+                try:
+                    if open(st_p, encoding="utf-8").read().strip() != "connected":
+                        continue
+                except OSError:
+                    continue
+                name = re.sub(r"^card\d+-", "", entry)
+                w = h = None
+                modes_p = os.path.join(drm, entry, "modes")
+                try:
+                    first_mode = open(modes_p, encoding="utf-8").readline().strip()
+                    m = re.match(r"^(\d+)x(\d+)", first_mode)
+                    if m:
+                        w, h = int(m.group(1)), int(m.group(2))
+                except OSError:
+                    pass
+                outs.append({"name": name, "w": w, "h": h, "hz": None})
+
+    if not outs:
+        return None
+
+    base = baseline if baseline is not None else _read_kscreen_baseline()
+    base_map: dict[str, int] = {}
+    base_outs = base.get("outputs", {}) if isinstance(base, dict) else {}
+    if isinstance(base_outs, dict):
+        for k, v in base_outs.items():
+            if isinstance(v, dict) and v.get("refresh"):
+                try:
+                    base_map[k] = int(round(float(v["refresh"])))
+                except (TypeError, ValueError):
+                    pass
+    elif isinstance(base_outs, list):
+        for v in base_outs:
+            if isinstance(v, dict) and v.get("name") and v.get("refresh"):
+                try:
+                    base_map[str(v["name"])] = int(round(float(v["refresh"])))
+                except (TypeError, ValueError):
+                    pass
+
+    sev = "ok"
+    parts: list[str] = []
+    for o in outs:
+        res = _short_res(o["w"], o["h"]) if (o["w"] and o["h"]) else "?"
+        exp_hz = base_map.get(o["name"])
+        if o["hz"] is not None:
+            if exp_hz and o["hz"] < exp_hz - 5:
+                sev = "warn"
+                parts.append(f"{o['name']} {res}@{o['hz']}!(<{exp_hz})")
+            else:
+                parts.append(f"{o['name']} {res}@{o['hz']}")
+        else:
+            parts.append(f"{o['name']} {res}")
+
+    if base_map and len(outs) < len(base_map):
+        sev = "warn"
+        parts.append(f"({len(outs)}/{len(base_map)} out)")
+
+    return {"count": len(outs), "sev": sev, "text": " · ".join(parts)}
+
+
 # ── disk block ─────────────────────────────────────────────────────────
 def _is_mounted(mp: str) -> bool:
     try:
@@ -355,15 +733,13 @@ def _read_cache(panel_dir: str) -> dict:
         return {}
 
 
-def _collect_section(cache: dict, sec: str, now: float, fn) -> object:
-    """Return `sec`'s value, re-collecting only when its cadence has
-    elapsed (else keep the last value — conky `execpi` semantics).  On a
-    collection error the last value is kept rather than failing the whole
-    document; the poller additionally keeps the last good file as a
-    backstop if the aggregator process itself dies."""
+def _collect_section(cache: dict, sec: str, now: float, fn,
+                     force: bool = False) -> object:
+    """Return `sec`'s value, re-collecting when cadence elapsed or forced
+    by an event-driven wakeup from poller.py."""
     last = cache.get(sec, {}).get("value")
     last_ts = float(cache.get(sec, {}).get("ts", 0))
-    if now - last_ts < CADENCE[sec]:
+    if not force and (now - last_ts < CADENCE[sec]):
         return last
     try:
         val = fn()
@@ -382,20 +758,28 @@ def build_doc(panel_dir: str) -> dict:
     system = _system_base()
     disk = {"mounts": _disk_mounts(), "io": _disk_io(panel_dir)}
 
-    # Cadence-gated sections (state files all live under panel_dir so the
-    # i3 CLI's $XDG_RUNTIME_DIR/conky caches are never touched).
+    force_fast = os.environ.get("SECURITYPANEL_FORCE_FAST") == "1"
+
+    # Cadence-gated sections (event wakeups bypass cadence on security-critical sections).
     cpu_temp = _collect_section(cache, "cpu_temp", now, _cpu_temp)
+    disp_val = _collect_section(cache, "displays", now, _displays, force=force_fast)
+    cap_val = _collect_section(
+        cache, "capture", now, lambda: capture_data.collect(panel_dir), force=force_fast)
+    inbound_val = _collect_section(
+        cache, "inbound", now, lambda: inbound_data.collect(panel_dir), force=force_fast)
+    allowlists_val = _collect_section(
+        cache, "allowlists", now, lambda: allowlists_data.collect(panel_dir), force=force_fast)
     gpu_val = _collect_section(cache, "gpu", now, gpu.collect)
     net_val = _collect_section(
         cache, "network", now, lambda: network.collect(panel_dir))
     conn_val = _collect_section(
-        cache, "connections", now, lambda: netstat.collect(panel_dir))
+        cache, "connections", now, lambda: netstat.collect(panel_dir), force=force_fast)
     listen_val = _collect_section(
-        cache, "listening", now, lambda: listenports.collect(panel_dir))
+        cache, "listening", now, lambda: listenports.collect(panel_dir), force=force_fast)
     clip_val = _collect_section(
         cache, "clipboard", now, clipboard_data.collect)
     health_val = _collect_section(
-        cache, "health", now, lambda: health.collect(panel_dir))
+        cache, "health", now, lambda: health.collect(panel_dir), force=force_fast)
 
     _atomic_write(os.path.join(panel_dir, "aggregator.json"),
                   json.dumps(cache))
@@ -405,59 +789,117 @@ def build_doc(panel_dir: str) -> dict:
         net_val = []
     if conn_val is None:
         conn_val = {"summary": {"total": 0, "public": 0, "long": 0,
-                                "new": 0, "beacon": 0},
-                    "rows": [], "collapsed": [], "truncated": 0}
+                                "new": 0, "beacon": 0, "bypass": 0,
+                                "new_subnet": 0, "pivot": 0},
+                    "rows": [], "collapsed": [], "recent_closed": [], "truncated": 0}
     if listen_val is None:
         listen_val = []
     if clip_val is None:
         clip_val = {"sev": "dim", "text": "unknown"}
+    if cap_val is None:
+        cap_val = {"sev": "dim", "text": "  ● idle  mic · cam · screen clear",
+                   "active": [], "bt_headsets": [], "recent": []}
+    if inbound_val is None:
+        inbound_val = {"sev": "ok", "summary_text": "  ● 0 probes (15m)  ·  ARP clean",
+                       "blocked_15m": 0, "ssh_fails_15m": 0, "arp_status": "clean",
+                       "ufw_active": False, "sources": []}
+    if allowlists_val is None:
+        allowlists_val = {"sev": "dim", "summary_text": "  ● allowlists unavailable",
+                          "ledger_status": "uninitialized", "ledger_seq": 0,
+                          "unacked_alerts": 0, "lan": [], "usb": [], "history": []}
     if health_val is None:
         health_val = []
 
-    # health: expose the contract {key,label,sev,text,detail}.  `detail`
-    # carries continuation lines (suspicious-exe paths, anomaly pairs, …)
-    # that conky prints as indented sub-lines — joined here so QML can
-    # render them without any extra formatting.
     health_rows = []
     for r in health_val:
         cont = r.get("_cont") or []
         health_rows.append({
             "key": r["key"], "label": r["label"], "sev": r["sev"],
-            "text": r["text"], "detail": "\n".join(cont) if cont else None,
+            "text": r["text"],
+            "detail": "\n".join(cont) if cont else None,
+            "cmd": r.get("cmd"),
         })
 
     system["cpu_temp_c"] = cpu_temp
+    system["displays"] = _strip(disp_val) if disp_val is not None else None
 
-    # connections: project to the exact CONTRACT fields.  `_strip` already
-    # drops the renderer-internal _header/_row_lines/_collapsed_lines; the
-    # `empty` control flag and the raw up_rate/down_rate are dropped too —
-    # QML prints the *_human strings (no number formatting) and the schema
-    # lists lport as a number, so it is coerced when digit-only.
+    net_clean = _strip(net_val)
+    gpu_clean = _strip(gpu_val) if gpu_val is not None else None
+    _update_sparklines(panel_dir, system, gpu_clean, disk, net_clean)
+
     conn = _strip(conn_val)
     conn.pop("empty", None)
     conn["rows"] = [{
         "marker": r["marker"], "proto": r["proto"], "dir": r["dir"],
         "lport": int(r["lport"]) if str(r["lport"]).isdigit() else r["lport"],
-        "raddr": r["raddr"], "up_human": r["up_human"],
+        "raddr": r["raddr"], "full_remote": r.get("full_remote", r["raddr"]),
+        "up_human": r["up_human"],
         "down_human": r["down_human"], "age_s": r["age_s"],
         "age_str": r["age_str"], "proc": r["proc"], "sev": r["sev"],
+        "detail": r.get("detail"), "cmd": r.get("cmd"),
     } for r in conn.get("rows", [])]
+    conn["recent_closed"] = conn.get("recent_closed") or []
 
-    return {
+    doc = {
         "version": 1,
         "ts": now,
         "system": system,
         "health": health_rows,
         "clipboard": _strip(clip_val),
-        "gpu": _strip(gpu_val) if gpu_val is not None else None,
+        "capture": _strip(cap_val),
+        "allowlists": _strip(allowlists_val),
+        "inbound": _strip(inbound_val),
+        "gpu": gpu_clean,
         "disk": disk,
-        "network": _strip(net_val),
+        "network": net_clean,
         "listening": {"count": len(listen_val), "rows": _strip(listen_val)},
         "connections": conn,
     }
+    doc["recent_events"] = _update_events_and_notify(panel_dir, doc, now)
+    return doc
+
+
+def _render_conky_recent(argv: list[str]) -> int:
+    """Print Conky markup for any transient 90s alerts (empty stdout when quiet)."""
+    now = time.time()
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip() or f"/run/user/{os.getuid()}"
+    candidates = [
+        os.path.join(_state_dir(argv), "alert_state.json"),
+        os.path.join(xdg, "dotfiles", "securitypanel", "alert_state.json"),
+        os.path.join(xdg, "dotfiles-sectop", "alert_state.json"),
+    ]
+    recent: list[dict] = []
+    for path in candidates:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            items = data.get("recent") if isinstance(data, dict) else None
+            if isinstance(items, list):
+                fresh = [e for e in items if isinstance(e, dict) and (now - float(e.get("ts", 0))) <= 90.0]
+                if fresh:
+                    recent = fresh[:4]
+                    break
+        except (OSError, ValueError):
+            continue
+    if not recent:
+        return 0
+    lines = [
+        "${color5}  ⚡ RECENT ALERTS (90s)${color}",
+        "${color4}──────────────────────────────${color}",
+    ]
+    for ev in recent:
+        col = "${color5}" if ev.get("sev") == "bad" else "${color3}"
+        ago = max(0, int(now - float(ev.get("ts", now))))
+        raw_t = str(ev.get("text", ""))[:52].replace("\r", " ").replace("\n", " ").replace("\x00", "")
+        safe_t = "".join(c if c.isprintable() else "?" for c in raw_t).replace("$", "$$").replace("#", "\\#")
+        lines.append(f"{col}  ! {safe_t} ({ago}s)${{color}}")
+    sys.stdout.write("\n".join(lines) + "\n")
+    return 0
 
 
 def main(argv: list[str]) -> int:
+    if "--conky-recent" in argv[1:]:
+        return _render_conky_recent([argv[0]])
     panel_dir = _state_dir(argv)
     doc = build_doc(panel_dir)
     sys.stdout.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")

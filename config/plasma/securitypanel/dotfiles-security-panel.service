@@ -20,13 +20,16 @@
 [Unit]
 Description=Security panel data poller (feeds the Plasma securitypanel widget)
 # Reads /proc, runs python, and (via the helpers) talks to the network stack —
-# order after the network target so iface detection sees a settled link.
-After=network.target
+# order after the network target and tie lifecycle to the Plasma graphical session
+# so it does not run during i3/X11 or headless SSH sessions.
+After=network.target graphical-session-pre.target
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
 Environment=DOTFILES_REPO=@DOTFILES_REPO@
-ExecStart=@HOME@/.local/share/dotfiles/securitypanel/poller.py
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc %h/.local/share/dotfiles/securitypanel/poller.py
 Restart=on-failure
 RestartSec=5
 # 0600 data files are the poller's job (it sets the mode itself); a tight
@@ -34,4 +37,4 @@ RestartSec=5
 UMask=0077
 
 [Install]
-WantedBy=default.target
+WantedBy=plasma-workspace.target

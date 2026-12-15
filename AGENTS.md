@@ -13,7 +13,7 @@
 - `.research/` is git-ignored; it is never deployed by local_setup.sh.
 
 ## Environment notes
-- The VM at `/mnt/Share` is a live Debian 13 test box with the dotfiles
+- The development KVM VM is a live Debian 13 test box with the dotfiles
   provisioned (`~/.config/conky/`, sddm, plasma-desktop 6.3).
 - Plasma test session harness lives in `~/.plasma-test/` (Xvfb :99 +
   startplasma-x11); harness scripts are kept in `.research/plasma/`.

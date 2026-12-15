@@ -51,7 +51,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-23"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [[apps]]
@@ -82,13 +82,13 @@ docs_url     = "https://www.gopass.pw/"
 method = "direct-deb"
 
 [apps.install.direct_deb]
-url     = "https://github.com/gopasspw/gopass/releases/download/v1.16.1/gopass_1.16.1_linux_amd64.deb"
-sha256  = "c96b0e10813598799f2154f22456501ec190f45eaa7fead7beba21f17993a514"
-version = "1.16.1"
+url     = "https://github.com/gopasspw/gopass/releases/download/v1.17.8/gopass_1.17.8_linux_amd64.deb"
+sha256  = "270c0d55e8ee49196f22aa27f0c26695d10d5101b55417718aba9bca25868945"
+version = "1.17.8"
 
 [apps.pin]
 mode               = "frozen"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [[apps]]
@@ -120,7 +120,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-23"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [apps.configs]
@@ -155,7 +155,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-23"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [[apps]]
@@ -179,7 +179,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-23"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [[apps]]
@@ -209,7 +209,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-23"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [apps.configs]
@@ -246,9 +246,9 @@ method  = "direct-deb"
 package = "rage-musl"
 
 [apps.install.direct_deb]
-url     = "https://github.com/str4d/rage/releases/download/v0.11.2/rage-musl_0.11.2-1_amd64.deb"
-sha256  = "6cb7f11483dd516af11f556090a5228a6fe8853c25633de21096eeff486c1a88"
-version = "0.11.2"
+url     = "https://github.com/str4d/rage/releases/download/v0.13.0/rage-musl_0.13.0-1_amd64.deb"
+sha256  = "09368992bd5512e856ccb4e1c340db285a9734e2056e69cb148ee31a09aa241e"
+version = "0.13.0"
 
 # Trust path: direct-deb from upstream GitHub Releases.  rage is NOT
 # packaged in Debian trixie (rage-musl exists in sid/experimental but
@@ -257,7 +257,7 @@ version = "0.11.2"
 # Pin mode: frozen — direct-deb is frozen-only by contract.
 [apps.pin]
 mode               = "frozen"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [[apps]]
@@ -283,7 +283,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-23"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 
@@ -303,7 +303,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [apps.configs."${HOME}/.config/aerc/aerc.conf"]
@@ -329,7 +329,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [apps.configs."${HOME}/.config/copyq/copyq.conf"]
@@ -358,7 +358,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 # SYSTEM path — the deploy step requires sudo.  overlay=false: the
@@ -430,7 +430,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [apps.configs."${HOME}/.config/flameshot/flameshot.ini"]
@@ -459,7 +459,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 
@@ -483,7 +483,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 
@@ -507,7 +507,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [apps.configs."${HOME}/.config/okularpartrc"]
@@ -536,7 +536,7 @@ package = "kde-spectacle"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 
@@ -559,7 +559,7 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 # Three SYSTEM-path config files.  All require sudo to deploy.
@@ -599,7 +599,7 @@ name         = "zathura"
 display_name = "Zathura (PDF viewer)"
 tier         = 4
 machines     = ["common"]
-description  = "Minimal keyboard-driven PDF viewer; sandboxed (set sandbox strict)."
+description  = "Minimal keyboard-driven PDF viewer (use zathura-sandbox.desktop for untrusted PDFs)."
 docs_url     = "https://pwmt.org/projects/zathura/"
 
 [apps.install]
@@ -607,11 +607,16 @@ method = "apt"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [apps.configs."${HOME}/.config/zathura/zathurarc"]
 source  = "zathurarc"
+mode    = "0644"
+overlay = true
+
+[apps.configs."${HOME}/.local/share/applications/zathura-sandbox.desktop"]
+source  = "zathura-sandbox.desktop"
 mode    = "0644"
 overlay = true
 
@@ -663,7 +668,7 @@ sources_file    = "mullvad.sources"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-19"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [[apps]]
@@ -718,7 +723,7 @@ sources_file    = "signal-desktop.sources"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-23"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [apps.configs]
@@ -772,7 +777,7 @@ sources_file    = "mullvad.sources"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 # Same policies-gen hook as firefox-esr but smaller extension set
@@ -795,11 +800,26 @@ overlay = false
 description = "regenerate mullvad-browser policies.json from base + browser_extensions"
 command     = "{app_dir}/../../../scripts/lib/browser-policies-gen.py --app mullvad-browser --root {app_dir}/../../.."
 
+# Keep Mullvad Browser's bundled extensions allowed so the `* = blocked`
+# policy sentinel does not disable them (do NOT force_installed uBlock0
+# over the bundled copy — `allowed` preserves Mullvad's bundled build).
 [[apps.browser_extensions]]
 name        = "uBlock Origin"
 guid        = "uBlock0@raymondhill.net"
 amo_slug    = "ublock-origin"
-mode        = "force_installed"
+mode        = "allowed"
+
+[[apps.browser_extensions]]
+name        = "NoScript"
+guid        = "{73a6fe31-595d-460b-a920-fcc0f8843232}"
+amo_slug    = "noscript"
+mode        = "allowed"
+
+[[apps.browser_extensions]]
+name        = "Mullvad Browser Extension"
+guid        = "{d19a89b9-76c1-4a61-bcd4-49e8de916403}"
+amo_slug    = "mullvad-browser-extension"
+mode        = "allowed"
 
 [[apps.browser_extensions]]
 name        = "KeePassXC-Browser"
@@ -836,7 +856,7 @@ sources_file    = "syncthing.sources"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 
@@ -878,7 +898,7 @@ sources_file    = "vscodium.sources"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 # settings.json deploys to the per-user VSCodium config dir.  overlay=true
@@ -940,7 +960,7 @@ sources_file    = "vscode.sources"
 
 [apps.pin]
 mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [apps.configs."${HOME}/.config/Code/User/settings.json"]
@@ -996,17 +1016,17 @@ method = "github-release"
 repo            = "ryanoasis/nerd-fonts"
 asset_pattern   = "JetBrainsMono.zip"
 install_to      = "/usr/local/share/fonts/JetBrainsMono"
-version         = "v3.3.0"
-sha256_x86_64   = "2d83782a350b604bfa70fce880604a41a7f77c3eec8f922f9cdc3c20952ddbe4"
+version         = "v3.5.1"
+sha256_x86_64   = "fab782a66f7d3019da64f6572db9fc5d3a4bcb19f9fa13e2d8a62e3693d6396e"
 # Same archive on every architecture — populate both so verify-pins
 # doesn't flag arm64 as missing.
-sha256_aarch64  = "2d83782a350b604bfa70fce880604a41a7f77c3eec8f922f9cdc3c20952ddbe4"
+sha256_aarch64  = "fab782a66f7d3019da64f6572db9fc5d3a4bcb19f9fa13e2d8a62e3693d6396e"
 gpg_fingerprint = ""
 extract_path    = ""
 
 [apps.pin]
 mode               = "frozen"
-last_refreshed     = "2026-05-19"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 [[apps]]
@@ -1054,8 +1074,8 @@ repo            = "starship/starship"
 # lives below).  Mirror of the legacy build-bundle.sh template.
 asset_pattern   = "starship-{arch}-unknown-linux-gnu.tar.gz"
 install_to      = "/usr/local/bin/starship"
-version         = "v1.25.1"
-sha256_x86_64   = "4488c11ca632327d1f1f16fb2f102c0646094c35479cd5435991385da43c61ac"
+version         = "v1.28.0"
+sha256_x86_64   = "354eb37cf2e7ccbaead900d07e7b2f20e3e981ad0b2e6ea1390572fc5cb1d136"
 # Empty — the gnu asset doesn't exist for aarch64 (see caveat above).
 sha256_aarch64  = ""
 gpg_fingerprint = ""
@@ -1065,7 +1085,7 @@ extract_path    = "starship"
 
 [apps.pin]
 mode               = "frozen"
-last_refreshed     = "2026-05-19"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 30
 
 
@@ -1117,12 +1137,15 @@ repo            = "obsidianmd/obsidian-releases"
 #   Obsidian-1.12.7.AppImage
 asset_pattern   = "Obsidian-{version_no_v}.AppImage"
 install_to      = "/usr/local/bin/obsidian.AppImage"
+version         = "v1.15.1"
+sha256_x86_64   = "515ff49bb263d08841069adc46002dae94562e5041fb7762b3a1dcb7be10a51a"
+sha256_aarch64  = ""
 gpg_fingerprint = ""
 extract_path    = ""
 
 [apps.pin]
-mode               = "track-latest"
-last_refreshed     = "2026-05-24"
+mode               = "frozen"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 90
 
 # Post-install: drop a `obsidian` shim so the user can run the editor
@@ -1160,15 +1183,15 @@ method = "github-release"
 repo            = "zen-browser/desktop"
 asset_pattern   = "zen-{arch}.AppImage"
 install_to      = "/usr/local/bin/zen-browser.AppImage"
-version         = "1.20.1b"
-sha256_x86_64   = "df72284827c412df9ec2bbe61e24c5bb72ba83256990565876c5db45aba89108"
-sha256_aarch64  = "c7f8624c4fe57f50d94718a92897c4ad2b9ca9bad69554d574309cff1d03ce9d"
+version         = "1.26b"
+sha256_x86_64   = "b6788211701a4d93430e0c1654ad44100258beb67136b18047c50e4a4f23ef46"
+sha256_aarch64  = "75dd72ec638a88ee05f10cdbc8bac4653f51621be0a009e0e33d9d7180521b60"
 gpg_fingerprint = ""
 extract_path    = ""
 
 [apps.pin]
 mode               = "frozen"
-last_refreshed     = "2026-05-29"
+last_refreshed     = "2026-12-12"
 refresh_after_days = 30
 
 # policies.json is fully regenerated by browser-policies-gen.py from

@@ -46,6 +46,22 @@ if pgrep -u "$UID" -x conky >/dev/null; then
     pkill -9 -u "$UID" -x conky 2>/dev/null || true
 fi
 
+# Never launch the X11 Conky window inside a KDE Plasma session (Wayland OR
+# X11 fallback): org.dotfiles.securitypanel replaces Conky on Plasma, and an
+# override-redirect Conky window draws directly on top of the Plasma widget.
+if [ "${FORCE_CONKY_ON_PLASMA:-0}" != "1" ]; then
+    case "${XDG_CURRENT_DESKTOP:-}:${DESKTOP_SESSION:-}" in
+        *KDE*|*kde*|*Plasma*|*plasma*)
+            echo "$(basename "$0"): KDE Plasma session detected — skipping conky (widget replaces it)" >&2
+            exit 0
+            ;;
+    esac
+    if command -v pgrep >/dev/null 2>&1 && pgrep -u "$UID" -x plasmashell >/dev/null 2>&1; then
+        echo "$(basename "$0"): plasmashell running — skipping conky (widget replaces it)" >&2
+        exit 0
+    fi
+fi
+
 # Daemonise (-d) and read the canonical config.  No further stacking
 # trickery needed: conky.conf has own_window_type = 'override', which
 # means the X server flags it as override-redirect — the WM never

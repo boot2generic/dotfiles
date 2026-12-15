@@ -30,39 +30,67 @@ Column {
     property var _c: doc ? doc.connections : null
     property var _rows: _c ? _c.rows : []
     property var _collapsed: _c ? _c.collapsed : []
-    property bool _empty: _rows.length === 0 && _collapsed.length === 0
-    // summary on the ROOT: a bare identifier in a binding resolves only
-    // the component-root's declared properties (plus own props / ids /
-    // context props like modelData) — NOT a parent item's declared
-    // properties. Declaring it on the sigma Row made every child
-    // reference throw "ReferenceError: _s is not defined" (Agent D,
-    // verified in-session: Repeater-delegate child refs to the
-    // delegate-root property work, inline child refs to a non-root
-    // parent property do not).
+    property var _closed: _c && _c.recent_closed ? _c.recent_closed : []
+    property bool _empty: _rows.length === 0 && _collapsed.length === 0 && _closed.length === 0
     property var _s: _c ? _c.summary : null
 
-    // proc is the row's flex column (SlotMeter.qml): 13 = conky's
-    // width on a 75+-slot frame; 61 fixed slots precede it, so a 70-
-    // slot frame (the X11 test stack's 468 px content) leaves 9 —
-    // the row never runs past the frame (2026-09-30: the fixed
-    // 74-slot row was hard-clipped 3 slots early there).
+    property var expandedKeys: ({})
+    property string copiedKey: ""
+
+    function toggleKey(k) {
+        var next = {}
+        for (var p in expandedKeys) {
+            if (expandedKeys[p]) next[p] = true
+        }
+        next[k] = !next[k]
+        expandedKeys = next
+    }
+
+    function copyCmd(k, cmd) {
+        if (!cmd) return
+        clipHelper.text = cmd
+        clipHelper.selectAll()
+        clipHelper.copy()
+        copiedKey = k
+        copyResetTimer.restart()
+    }
+
+    TextEdit { id: clipHelper; visible: false }
+    Timer {
+        id: copyResetTimer
+        interval: 1500
+        repeat: false
+        onTriggered: root.copiedKey = ""
+    }
+
+    // Fixed non-flex slots: 1+1(marker)+3(proto)+1+5(dir)+1+6(:port)+1 + [REMOTE]
+    // + 2+9(↑bw)+1+9(↓bw)+1+3(age)+1 + [PROC] = 45 fixed slots.
+    // Both REMOTE (full IP:port) and PROC scale dynamically as the widget is widened.
     SlotMeter { id: _meter; frameWidth: root.width }
-    property int _procChars: Math.max(0, Math.min(13, _meter.slots - 61))
+    readonly property int _availSlots: Math.max(18, _meter.slots - 45)
+    readonly property int _raddrChars: Math.max(16, Math.min(46, Math.floor(_availSlots * 0.56)))
+    readonly property int _procChars: Math.max(0, _meter.slots - 45 - _raddrChars)
 
     SectionHeader { title: "  CONNECTIONS"; topSpacing: 12 }
 
     Text {
-        text: "  ★=new  ∞=long  ⚠=long+public  ⏱=beacon"
+        textFormat: Text.PlainText
+        text: "  ★=new ∞=long ⚠=pub/pivot ⏱=beacon ⚡=bypass ⇄=LAN ×=closed"
         color: PlasmaCore.Theme.disabledTextColor
         font.family: DataConstants.font
         font.pointSize: DataConstants.bodyPointSize
+        elide: Text.ElideRight
+        width: parent.width
     }
 
     Text {
-        text: "   PRO  DIR    :PORT   REMOTE             ↑BW/s    ↓BW/s    AGE PROC"
+        textFormat: Text.PlainText
+        width: parent.width
+        text: "  PRO  DIR   :PORT  " + "REMOTE".padEnd(root._raddrChars) + "  ↑BW/s     ↓BW/s     AGE PROC"
         color: PlasmaCore.Theme.disabledTextColor
         font.family: DataConstants.font
         font.pointSize: DataConstants.bodyPointSize
+        elide: Text.ElideRight
     }
 
     // ── Σ summary ────────────────────────────────────────────────────
@@ -73,6 +101,7 @@ Column {
 
         Cell { text: "  Σ "; chars: 4; color: PlasmaCore.Theme.textColor }
         Text {
+            textFormat: Text.PlainText
             text: String(_s ? _s.total : 0)
             color: PlasmaCore.Theme.textColor
             font.family: DataConstants.font
@@ -80,12 +109,14 @@ Column {
         }
         Cell { text: "   "; chars: 3; color: PlasmaCore.Theme.textColor }
         Text {
+            textFormat: Text.PlainText
             text: String(_s ? _s["public"] : 0)
             color: _s && _s["public"] > 0 ? PlasmaCore.Theme.neutralTextColor : PlasmaCore.Theme.textColor
             font.family: DataConstants.font
             font.pointSize: DataConstants.bodyPointSize
         }
         Text {
+            textFormat: Text.PlainText
             text: "→public"
             color: PlasmaCore.Theme.textColor
             font.family: DataConstants.font
@@ -93,6 +124,7 @@ Column {
         }
         Cell { text: "   "; chars: 3; color: PlasmaCore.Theme.textColor }
         Text {
+            textFormat: Text.PlainText
             text: String(_s ? _s.long : 0)
             color: _s && _s.long > 0
                  ? (_s["public"] > 0 ? PlasmaCore.Theme.negativeTextColor : PlasmaCore.Theme.neutralTextColor)
@@ -101,6 +133,7 @@ Column {
             font.pointSize: DataConstants.bodyPointSize
         }
         Text {
+            textFormat: Text.PlainText
             text: " long"
             color: PlasmaCore.Theme.textColor
             font.family: DataConstants.font
@@ -108,12 +141,14 @@ Column {
         }
         Cell { text: "   "; chars: 3; color: PlasmaCore.Theme.textColor }
         Text {
+            textFormat: Text.PlainText
             text: String(_s ? _s["new"] : 0)
             color: _s && _s["new"] > 0 ? PlasmaCore.Theme.neutralTextColor : PlasmaCore.Theme.textColor
             font.family: DataConstants.font
             font.pointSize: DataConstants.bodyPointSize
         }
         Text {
+            textFormat: Text.PlainText
             text: " new"
             color: PlasmaCore.Theme.textColor
             font.family: DataConstants.font
@@ -128,72 +163,223 @@ Column {
                 color: PlasmaCore.Theme.textColor
             }
             Text {
+                textFormat: Text.PlainText
                 text: _s !== null && _s !== undefined ? String(_s.beacon) : ""
                 color: PlasmaCore.Theme.neutralTextColor
                 font.family: DataConstants.font
                 font.pointSize: DataConstants.bodyPointSize
             }
             Text {
+                textFormat: Text.PlainText
                 text: " beaconing"
                 color: PlasmaCore.Theme.textColor
                 font.family: DataConstants.font
                 font.pointSize: DataConstants.bodyPointSize
             }
         }
+        // VPN split-tunnel bypass count (only when > 0)
+        Row {
+            spacing: 0
+            visible: _s !== null && _s !== undefined && _s.bypass !== undefined && _s.bypass > 0
+            Cell {
+                text: "   "; chars: 3
+                color: PlasmaCore.Theme.textColor
+            }
+            Text {
+                textFormat: Text.PlainText
+                text: _s !== null && _s !== undefined && _s.bypass !== undefined ? String(_s.bypass) : ""
+                color: PlasmaCore.Theme.neutralTextColor
+                font.family: DataConstants.font
+                font.pointSize: DataConstants.bodyPointSize
+            }
+            Text {
+                textFormat: Text.PlainText
+                text: " bypass"
+                color: PlasmaCore.Theme.textColor
+                font.family: DataConstants.font
+                font.pointSize: DataConstants.bodyPointSize
+            }
+        }
+        // Lateral pivot / LAN sweep count (only when > 0)
+        Row {
+            spacing: 0
+            visible: _s !== null && _s !== undefined && _s.pivot !== undefined && _s.pivot > 0
+            Cell { text: "   "; chars: 3; color: PlasmaCore.Theme.textColor }
+            Text {
+                textFormat: Text.PlainText
+                text: _s !== null && _s !== undefined && _s.pivot !== undefined ? String(_s.pivot) : ""
+                color: PlasmaCore.Theme.negativeTextColor
+                font.family: DataConstants.font
+                font.pointSize: DataConstants.bodyPointSize
+            }
+            Text {
+                textFormat: Text.PlainText
+                text: " pivot!"
+                color: PlasmaCore.Theme.negativeTextColor
+                font.family: DataConstants.font
+                font.pointSize: DataConstants.bodyPointSize
+            }
+        }
     }
 
-    // ── detail rows ─────────────────────────────────────────────────
+    // ── detail rows (clickable forensic ancestry drawer) ────────────
     Repeater {
         model: root._rows
-        Row {
+        Column {
+            id: cWrap
+            width: root.width
             spacing: 0
 
             property var _m: modelData
+            property string _key: String(_m.proto) + ":" + String(_m.lport) + ":" + String(_m.raddr)
+            property bool _hasDetail: _m.detail !== null && _m.detail !== undefined && String(_m.detail).length > 0
+            property bool _open: root.expandedKeys[_key] === true
             property color _main: DataConstants.severityColor(_m.sev)
-            // JSON dir "<"/">" → conky's arrow strings
             property string _dirStr: _m.dir === "<" ? "← IN " : "→ OUT"
 
-            Cell { text: " "; chars: 1; color: _main }
-            Cell { text: _m.marker; chars: 1; color: _main }
-            Cell { text: _m.proto.padEnd(3); chars: 3; color: _main }
-            Cell { text: " "; chars: 1; color: _main }
-            Cell { text: _dirStr; chars: 5; color: _main }
-            Cell { text: " "; chars: 1; color: _main }
-            Cell { text: ":" + String(_m.lport).padEnd(5); chars: 6; color: _main }
-            Cell { text: " "; chars: 1; color: _main }
-            Cell {
-                // conky's own field width ({raddr:<16}); netstat.py's
-                // short_addr caps the value at 16 chars, so this cell
-                // never elides.  Full-form IPv6 (39–45 chars) elides
-                // here instead of pushing the BW/AGE/PROC columns off
-                // the frame.
-                text: _m.raddr
-                chars: 16
-                color: _main
+            Item {
+                width: root.width
+                height: cRow.implicitHeight
+
+                Row {
+                    id: cRow
+                    spacing: 0
+                    Cell { text: " "; chars: 1; color: cWrap._main }
+                    Cell { text: cWrap._m.marker; chars: 1; color: cWrap._main }
+                    Cell { text: cWrap._m.proto.padEnd(3); chars: 3; color: cWrap._main }
+                    Cell { text: " "; chars: 1; color: cWrap._main }
+                    Cell { text: cWrap._dirStr; chars: 5; color: cWrap._main }
+                    Cell { text: " "; chars: 1; color: cWrap._main }
+                    Cell { text: ":" + String(cWrap._m.lport).padEnd(5); chars: 6; color: cWrap._main }
+                    Cell { text: " "; chars: 1; color: cWrap._main }
+                    Cell {
+                        text: (cWrap._m.full_remote && String(cWrap._m.full_remote).length > 0)
+                              ? String(cWrap._m.full_remote) : String(cWrap._m.raddr)
+                        chars: root._raddrChars
+                        color: cWrap._main
+                    }
+                    Cell { text: "  "; chars: 2; color: cWrap._main }
+                    Cell { text: "↑" + cWrap._m.up_human.padEnd(8); chars: 9; color: cWrap._main }
+                    Cell { text: " "; chars: 1; color: cWrap._main }
+                    Cell { text: "↓" + cWrap._m.down_human.padEnd(8); chars: 9; color: cWrap._main }
+                    Cell { text: " "; chars: 1; color: cWrap._main }
+                    Cell { text: cWrap._m.age_str.padEnd(3); chars: 3; color: cWrap._main }
+                    Cell { text: " "; chars: 1; color: cWrap._main }
+                    Cell { text: cWrap._m.proc; chars: root._procChars; color: cWrap._main }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: cWrap._hasDetail
+                    cursorShape: cWrap._hasDetail ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: root.toggleKey(cWrap._key)
+                }
             }
-            Cell { text: "  "; chars: 2; color: _main }
-            Cell {
-                text: "↑" + _m.up_human.padEnd(8); chars: 9
-                color: _main
+
+            Rectangle {
+                visible: cWrap._open && cWrap._hasDetail
+                width: root.width
+                height: visible ? cdCol.implicitHeight + 8 : 0
+                color: "#cc080c14"
+                border.color: cWrap._main
+                border.width: 1
+                radius: 3
+
+                Column {
+                    id: cdCol
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 4 }
+                    spacing: 2
+
+                    Repeater {
+                        model: cWrap._hasDetail ? String(cWrap._m.detail).split("\n") : []
+                        Text {
+                            textFormat: Text.PlainText
+                            width: cdCol.width
+                            text: "  " + modelData
+                            color: PlasmaCore.Theme.textColor
+                            font.family: DataConstants.font
+                            font.pointSize: DataConstants.bodyPointSize
+                            wrapMode: Text.WrapAnywhere
+                        }
+                    }
+
+                    Row {
+                        visible: cWrap._m.cmd !== null && cWrap._m.cmd !== undefined && String(cWrap._m.cmd).length > 0
+                        width: parent.width
+                        spacing: 6
+
+                        Text {
+                            textFormat: Text.PlainText
+                            width: Math.max(0, parent.width - ccPill.width - 6)
+                            text: "$ " + (cWrap._m.cmd ? cWrap._m.cmd : "")
+                            color: PlasmaCore.Theme.disabledTextColor
+                            font.family: DataConstants.font
+                            font.pointSize: DataConstants.bodyPointSize
+                            elide: Text.ElideRight
+                        }
+
+                        Rectangle {
+                            id: ccPill
+                            width: ccLbl.implicitWidth + 8
+                            height: ccLbl.implicitHeight + 2
+                            color: "#3300e5ff"
+                            border.color: PlasmaCore.Theme.highlightColor
+                            border.width: 1
+                            radius: 2
+
+                            Text {
+                                textFormat: Text.PlainText
+                                id: ccLbl
+                                anchors.centerIn: parent
+                                text: root.copiedKey === cWrap._key ? "copied ✓" : "copy"
+                                color: PlasmaCore.Theme.textColor
+                                font.family: DataConstants.font
+                                font.pointSize: DataConstants.bodyPointSize
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.copyCmd(cWrap._key, cWrap._m.cmd)
+                            }
+                        }
+                    }
+                }
             }
-            Cell { text: " "; chars: 1; color: _main }
+        }
+    }
+
+    // ── recently-closed transient connections (15s trail, × marker) ─
+    Repeater {
+        model: root._closed
+        Row {
+            spacing: 0
+            property var _m: modelData
+            property color _col: DataConstants.severityColor(_m.sev ? _m.sev : "dim")
+            property string _dirStr: _m.dir === "<" ? "← IN " : "→ OUT"
+
+            Cell { text: " "; chars: 1; color: _col }
+            Cell { text: "×"; chars: 1; color: _col }
+            Cell { text: String(_m.proto).padEnd(3); chars: 3; color: _col }
+            Cell { text: " "; chars: 1; color: _col }
+            Cell { text: _dirStr; chars: 5; color: _col }
+            Cell { text: " "; chars: 1; color: _col }
+            Cell { text: ":" + String(_m.lport).padEnd(5); chars: 6; color: _col }
+            Cell { text: " "; chars: 1; color: _col }
             Cell {
-                text: "↓" + _m.down_human.padEnd(8); chars: 9
-                color: _main
+                text: (_m.full_remote && String(_m.full_remote).length > 0)
+                      ? String(_m.full_remote) : String(_m.raddr)
+                chars: root._raddrChars
+                color: _col
             }
-            Cell { text: " "; chars: 1; color: _main }
-            Cell { text: _m.age_str.padEnd(3); chars: 3; color: _main }
-            Cell { text: " "; chars: 1; color: _main }
-            // Row total 61 fixed + _procChars: 74 slots on a 75+-slot
-            // frame, 70 on the X11 test stack's 468 px content box —
-            // never past the frame (2026-09-30: a fixed 74-slot row
-            // hard-clipped this column's tail there; elide only fires
-            // on values longer than the cell, not on row overflow).
-            Cell {
-                text: _m.proc
-                chars: root._procChars
-                color: _main
-            }
+            Cell { text: "  "; chars: 2; color: _col }
+            Cell { text: "↑" + String(_m.up_human).padEnd(8); chars: 9; color: _col }
+            Cell { text: " "; chars: 1; color: _col }
+            Cell { text: "↓" + String(_m.down_human).padEnd(8); chars: 9; color: _col }
+            Cell { text: " "; chars: 1; color: _col }
+            Cell { text: String(_m.age_str).padEnd(3); chars: 3; color: _col }
+            Cell { text: " "; chars: 1; color: _col }
+            Cell { text: _m.proc; chars: root._procChars; color: _col }
         }
     }
 
@@ -207,20 +393,24 @@ Column {
             property color _base: PlasmaCore.Theme.positiveTextColor
 
             Cell {
-                // "  [proc ×n" — proc is the only unbounded fragment;
-                // 24 keeps the whole collapsed row inside the frame.
+                // "  [proc ×n" — adapts dynamically to widget width.
                 text: "  [" + _m.proc + " ×" + _m.count
-                chars: 24
+                chars: Math.min(
+                    Math.max(14, ("  [" + _m.proc + " ×" + _m.count).length + 1),
+                    Math.max(14, _meter.slots - 34)
+                )
                 color: _base
             }
             Cell { text: "  "; chars: 2; color: _base }
             Text {
+                textFormat: Text.PlainText
                 text: String(_m["public"])
                 color: _m["public"] > 0 ? PlasmaCore.Theme.neutralTextColor : _base
                 font.family: DataConstants.font
                 font.pointSize: DataConstants.bodyPointSize
             }
             Text {
+                textFormat: Text.PlainText
                 text: "→pub"
                 color: _base
                 font.family: DataConstants.font
@@ -230,6 +420,7 @@ Column {
                 spacing: 0
                 visible: _m["new"] > 0
                 Text {
+                    textFormat: Text.PlainText
                     text: "  " + _m["new"] + " new"
                     color: _base
                     font.family: DataConstants.font
@@ -237,6 +428,7 @@ Column {
                 }
             }
             Text {
+                textFormat: Text.PlainText
                 text: "  ↑" + _m.up_human + " ↓" + _m.down_human + "]"
                 color: _base
                 font.family: DataConstants.font
@@ -247,6 +439,7 @@ Column {
 
     // ── truncated note / empty state ────────────────────────────────
     Text {
+        textFormat: Text.PlainText
         visible: root._c !== null && root._c !== undefined && !root._empty
                && root._c.truncated > 0
         text: visible ? "  …" + root._c.truncated + " more" : ""
@@ -256,6 +449,7 @@ Column {
     }
 
     Text {
+        textFormat: Text.PlainText
         visible: root._empty
         text: "  no active connections"
         color: PlasmaCore.Theme.disabledTextColor

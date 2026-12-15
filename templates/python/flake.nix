@@ -21,9 +21,14 @@
       ];
 
       shellHook = ''
+        if [ ! -d .venv ]; then
+          uv venv --quiet .venv
+        fi
+        # shellcheck disable=SC1091
+        source .venv/bin/activate
         echo ""
-        echo "Python $(python --version 2>&1 | cut -d' ' -f2) + uv $(uv --version 2>&1 | cut -d' ' -f2)"
-        echo "Run \`uv pip install <pkg>\` (fast) or \`pip install <pkg>\` for project deps."
+        echo "Python $(python --version 2>&1 | cut -d' ' -f2) + uv $(uv --version 2>&1 | cut -d' ' -f2) (.venv active)"
+        echo "Run \`uv pip install <pkg>\` for project deps."
         echo ""
       '';
     };

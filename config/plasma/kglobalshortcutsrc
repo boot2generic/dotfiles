@@ -9,8 +9,9 @@
 #     have neither the keys nor the desktops to switch between.
 #     The corresponding `Number=4` lives in config/plasma/kwinrc.
 #   • Meta+Return launches Alacritty, mirroring the i3 binding so
-#     muscle memory carries over.  Ctrl+Return is the secondary slot,
-#     taking over the key that otherwise launches Konsole.
+#     muscle memory carries over.  Ctrl+Alt+T is the secondary slot,
+#     taking over the key that otherwise launches Konsole (do NOT bind
+#     Ctrl+Return — that hijacks Ctrl+Enter in browsers/chat/IDEs).
 #   • Meta+Q closes the focused window (i3's $mod+Shift+q without the
 #     Shift); Alt+F4 stays as the secondary slot for legacy workflows.
 #   • Meta+, / Meta+. cycle desktops left/right (i3 idiom).
@@ -22,11 +23,12 @@
 #   • [plasmashell] activate task manager entry 1..4   — claims Meta+1..4
 #   • [plasmashell] manage activities                  — claims Meta+Q
 #   • [services][org.kde.plasma.emojier.desktop] _launch — claims Meta+.
-#   • [services][org.kde.konsole.desktop] _launch       — claims Ctrl+Return
+#   • [services][org.kde.konsole.desktop] _launch       — claims Ctrl+Alt+T
 #
 # Format (KDE Frameworks 6 / kglobalaccel):
-#     Action Name=primary,secondary,Friendly Description
-#   The two shortcut slots may be `none` if unbound.  kwriteconfig6 is
+#     Action Name=active1\tactive2,default,Friendly Description
+#   Field 1 holds active shortcut(s) (tab-separated when multiple);
+#   Field 2 is the inactive factory default.  kwriteconfig6 is
 #   what System Settings → Shortcuts writes to under the hood, so this
 #   file is the supported, version-stable surface.
 #
@@ -63,16 +65,16 @@ Window to Desktop 3=Meta+Shift+3,none,Window to Desktop 3
 Window to Desktop 4=Meta+Shift+4,none,Window to Desktop 4
 
 # Cycle desktops (i3's $mod+period / $mod+comma equivalents).
-Switch One Desktop to the Right=Meta+period,Meta+Ctrl+Right,Switch One Desktop to the Right
-Switch One Desktop to the Left=Meta+comma,Meta+Ctrl+Left,Switch One Desktop to the Left
+Switch One Desktop to the Right=Meta+period\tMeta+Ctrl+Right,Meta+Ctrl+Right,Switch One Desktop to the Right
+Switch One Desktop to the Left=Meta+comma\tMeta+Ctrl+Left,Meta+Ctrl+Left,Switch One Desktop to the Left
 
 # Overview (i3's $mod+s scratchpad-ish summary).  Meta+Tab is the
 # Plasma idiomatic key for the present-windows / desktop-grid view.
-Overview=Meta+Tab,Meta+W,Toggle Overview
+Overview=Meta+Tab\tMeta+W,Meta+W,Toggle Overview
 
 # Close focused window (Meta+Q) — i3's $mod+Shift+q without the Shift.
-# Alt+F4 stays as the secondary so legacy / non-Meta workflows still work.
-Window Close=Meta+Q,Alt+F4,Close Window
+# Alt+F4 stays active alongside it so legacy / non-Meta workflows still work.
+Window Close=Meta+Q\tAlt+F4,Alt+F4,Close Window
 
 [plasmashell]
 # Why this section is here even though we don't WANT any plasmashell
@@ -95,15 +97,15 @@ manage activities=none,none,Show Activity Switcher
 # /usr/share/applications/Alacritty.desktop ships with the alacritty
 # package on Debian/Ubuntu, so the desktop-id resolves cleanly.
 # Result: Meta+Return spawns alacritty, exactly like `bindsym $mod+Return
-# exec alacritty` in i3.  Ctrl+Return rides in the secondary slot so the
-# key that used to launch Konsole opens alacritty instead — the Konsole
+# exec alacritty` in i3.  Ctrl+Alt+T rides alongside it so Konsole's
+# default terminal hotkey opens alacritty instead — the Konsole
 # unbind below is load-bearing for this (kglobalaccel refuses to hand a
 # key to a new owner while another service _launch still holds it).
-_launch=Meta+Return,Ctrl+Return,Alacritty
+_launch=Meta+Return\tCtrl+Alt+T,none,Alacritty
 
 [services][org.kde.konsole.desktop]
-# Unbind Konsole's launch hotkey (Ctrl+Return on installed systems) so
-# our Alacritty Ctrl+Return secondary above can take the key.  Same
+# Unbind Konsole's launch hotkey (Ctrl+Alt+T on installed systems) so
+# our Alacritty Ctrl+Alt+T binding above can take the key.  Same
 # pre-empt rationale as the emojier below: the conflict resolver never
 # reassigns a key still owned by a service _launch, so this clear must
 # ship or the Alacritty binding silently no-ops.
@@ -127,3 +129,8 @@ _launch=none,none,Emoji Selector
 # popup contents from THIS file every time — so the cheatsheet stays
 # in lockstep with whatever bindings we ship here.
 _launch=Meta+Slash,none,Cyberpunk hotkey cheatsheet
+
+[services][cybernotes.desktop]
+# Meta+Shift+N → toggle floating Cyber Notes sticky-note window over
+# maximized apps (mirrors i3's `bindsym $mod+Shift+n` scratchpad).
+_launch=Meta+Shift+N,none,Cyber Notes

@@ -112,6 +112,21 @@ Rebuild bundle on a machine matching the target architecture."
     # not just mismatched content.  Skippable via INSTALL_SKIP_BUNDLE_CHECK=1
     # for the rare case of a partial bundle the user knows is OK
     # (e.g. they swapped out the starship tarball deliberately).
+    # Reject any symlinks or non-regular files in high-risk executable/package
+    # subdirectories (debs/, starship/) and manifests so an attacker on the
+    # transfer medium cannot sneak a symlinked .deb past `find -type f` +
+    # `sha256sum --check` + GPG verification.
+    if [[ -L "$BUNDLE_DIR/manifest.sha256" || -L "$BUNDLE_DIR/manifest.sha256.asc" ]]; then
+        die "Refusing offline bundle with symlinked manifest.sha256(.asc)"
+    fi
+    _bad_bundle_entries="$(find "$BUNDLE_DIR/debs" "$BUNDLE_DIR/starship" -mindepth 1 ! -type f 2>/dev/null || true)"
+    if [[ -n "$_bad_bundle_entries" ]]; then
+        err "Refusing offline bundle containing symlink or non-regular entry under debs/ or starship/:"
+        printf '%s\n' "$_bad_bundle_entries" >&2
+        die "bundle safety check failed (possible symlink injection)"
+    fi
+    unset _bad_bundle_entries
+
     if [[ "${INSTALL_SKIP_BUNDLE_CHECK:-}" == "1" ]]; then
         warn "INSTALL_SKIP_BUNDLE_CHECK=1 set — skipping manifest.sha256 verification"
     elif [[ -f "$BUNDLE_DIR/manifest.sha256" ]]; then
@@ -122,6 +137,22 @@ Rebuild bundle on a machine matching the target architecture."
         _bundle_check_log="$(mktemp -t install-shell-bundle-check.XXXXXX.log)"
         if ( cd "$BUNDLE_DIR" \
              && sha256sum --check --strict --quiet manifest.sha256 ) 2>"$_bundle_check_log"; then
+            # Also reject any unlisted extra file OR symlink under $BUNDLE_DIR
+            # (e.g. a rogue .deb or symlink dropped into bundle/debs/ that
+            # manifest.sha256 does not list — sha256sum --check only validates
+            # listed entries!).
+            _extra_files="$(
+                comm -23 \
+                    <(cd "$BUNDLE_DIR" && find . \( -type f -o -type l \) ! -name manifest.sha256 ! -name manifest.sha256.asc | sed 's|^\./||' | LC_ALL=C sort) \
+                    <(awk '{sub(/^[^ ]+ [ *]/, ""); sub(/^\.\//, ""); print}' "$BUNDLE_DIR/manifest.sha256" | LC_ALL=C sort)
+            )"
+            rm -f "$_bundle_check_log"
+            if [[ -n "$_extra_files" ]]; then
+                err "UNLISTED extra file(s) found in $BUNDLE_DIR (not covered by manifest.sha256):"
+                printf '%s\n' "$_extra_files" >&2
+                die "refusing to install from a bundle containing unlisted files"
+            fi
+            unset _extra_files
             ok "bundle integrity verified ($n_debs debs, $(wc -l < "$BUNDLE_DIR/manifest.sha256") files total)"
         else
             err "bundle integrity check FAILED.  This is a security alarm,"
@@ -206,7 +237,7 @@ fi
         log "  • git clone oh-my-zsh + 2 plugins + tpm"
         log "  • install starship via $PM (or upstream installer)"
     fi
-    log "  • deploy ~/.zshrc, ~/.config/{starship,tmux,nvim}/ from repo"
+    log "  • deploy ~/.zshrc, ~/.config/{starship,tmux,nvim,conky}/ + ~/.local/bin/sectop from repo"
     log "  • set zsh as default shell"
     log "  • sync nvim plugins ($([[ "$WANT_NVIM" == 1 ]] && echo 'YES' || echo 'NO'))"
     exit 0
@@ -221,14 +252,29 @@ sudo -v || die "sudo authentication failed"
 
 if (( OFFLINE )); then
     log "Installing packages from $BUNDLE_DIR/debs/ (offline) …"
+    # Build the .deb list strictly from regular non-symlink files (never a
+    # wildcard glob that could follow symlinks).  When manifest.sha256 was
+    # checked, take only verified `debs/*.deb` entries from manifest.sha256.
+    declare -a _bundle_debs=()
+    if [[ "${INSTALL_SKIP_BUNDLE_CHECK:-}" != "1" && -f "$BUNDLE_DIR/manifest.sha256" ]]; then
+        while IFS= read -r _rel_deb; do
+            [[ -n "$_rel_deb" ]] || continue
+            _full_deb="$BUNDLE_DIR/$_rel_deb"
+            [[ ! -L "$_full_deb" && -f "$_full_deb" ]] || die "Manifest .deb is missing or symlink: $_rel_deb"
+            _bundle_debs+=("$_full_deb")
+        done < <(awk '{sub(/^[^ ]+ [ *]/, ""); sub(/^\.\//, ""); if ($0 ~ /^debs\/[^\/]+\.deb$/) print}' "$BUNDLE_DIR/manifest.sha256")
+    else
+        while IFS= read -r -d '' _full_deb; do
+            [[ ! -L "$_full_deb" && -f "$_full_deb" ]] || die "Refusing symlink .deb: $_full_deb"
+            _bundle_debs+=("$_full_deb")
+        done < <(find "$BUNDLE_DIR/debs" -maxdepth 1 -type f -name '*.deb' -print0)
+    fi
+    (( ${#_bundle_debs[@]} > 0 )) || die "No verified regular .deb files found under $BUNDLE_DIR/debs/"
     # `apt-get install ./*.deb` is preferred over plain `dpkg -i`
-    # because apt resolves dep order automatically.  Glob-expand inside
-    # the command so the shell builds the argv (apt's own `*.deb`
-    # globbing differs across versions).  ARG_MAX risk is real only
-    # with thousands of debs — a typical shell-only bundle has <500.
+    # because apt resolves dep order automatically.
     if sudo apt-get install -y --no-install-recommends \
-           "$BUNDLE_DIR"/debs/*.deb >/dev/null 2>&1; then
-        ok "apt installed $(find "$BUNDLE_DIR"/debs -name '*.deb' | wc -l) packages from bundle"
+           "${_bundle_debs[@]}" >/dev/null 2>&1; then
+        ok "apt installed ${#_bundle_debs[@]} verified packages from bundle"
     else
         # Fallback: dpkg -i bypasses apt's dep solver and just unpacks +
         # configures.  If transitive deps are missing, dpkg leaves
@@ -244,7 +290,7 @@ if (( OFFLINE )); then
         warn "Falling back to dpkg -i (which doesn't need apt cache) …"
         # mktemp -t per finding #5 of the project-wide security review.
         _dpkg_log="$(mktemp -t install-shell-dpkg.XXXXXX.log)"
-        if sudo dpkg -i "$BUNDLE_DIR"/debs/*.deb >"$_dpkg_log" 2>&1; then
+        if sudo dpkg -i "${_bundle_debs[@]}" >"$_dpkg_log" 2>&1; then
             ok "dpkg -i succeeded — packages installed from bundle"
         else
             err "dpkg -i could not install all bundled packages — likely missing"
@@ -333,10 +379,10 @@ if (( WANT_OMZ )); then
     fi
 fi
 
-# ── Step 4: tpm ────────────────────────────────────────────────────
+# ── Step 4: tpm + pinned tmux plugins ──────────────────────────────
 if (( OFFLINE )); then
     [[ -d "$BUNDLE_DIR/git/tpm" ]] || die "bundle/git/tpm missing"
-    common_install_tpm "$BUNDLE_DIR/git/tpm"
+    OFFLINE=1 common_install_tpm "$BUNDLE_DIR/git"
 else
     common_install_tpm
 fi
@@ -347,7 +393,7 @@ mkdir -p "$HOME/.config"
 [[ -f "$REPO_DIR/config/zsh/.zshrc" ]] \
     && cp "$REPO_DIR/config/zsh/.zshrc" "$HOME/.zshrc" \
     && ok "  ~/.zshrc"
-for d in starship tmux $( ((WANT_NVIM)) && echo nvim ); do
+for d in starship tmux conky $( ((WANT_NVIM)) && echo nvim ); do
     src="$REPO_DIR/config/$d"
     if [[ -d "$src" ]]; then
         rsync -a --delete \
@@ -357,6 +403,26 @@ for d in starship tmux $( ((WANT_NVIM)) && echo nvim ); do
         ok "  ~/.config/$d/"
     fi
 done
+# Wire interactive terminal security console (`sectop`) + provenance boot auto-baseliner
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/dotfiles/securitypanel"
+if [[ -f "$HOME/.config/conky/sectop.py" ]]; then
+    chmod 0755 "$HOME/.config/conky/"*.py 2>/dev/null || true
+    ln -sf "$HOME/.config/conky/sectop.py" "$HOME/.local/bin/sectop"
+    ln -sf "$HOME/.config/conky/sectop.py" "$HOME/.local/bin/secpanel"
+    ok "  ~/.local/bin/sectop + secpanel (live SSH/tmux security console)"
+fi
+if [[ -f "$REPO_DIR/config/plasma/securitypanel/auto_baseline.py" ]]; then
+    install -m 0755 "$REPO_DIR/config/plasma/securitypanel/auto_baseline.py" \
+        "$HOME/.local/share/dotfiles/securitypanel/auto_baseline.py"
+    ok "  ~/.local/share/dotfiles/securitypanel/auto_baseline.py"
+fi
+if [[ -f "$REPO_DIR/scripts/sandbox-run.sh" ]]; then
+    install -D -m 0755 "$REPO_DIR/scripts/sandbox-run.sh" \
+        "$HOME/.local/share/dotfiles/sandbox-run.sh"
+    ln -sf "../share/dotfiles/sandbox-run.sh" "$HOME/.local/bin/dotfiles-sandbox"
+    ln -sf "../share/dotfiles/sandbox-run.sh" "$HOME/.local/bin/sbx"
+    ok "  ~/.local/bin/sbx (Bubblewrap credential/persistence sandbox)"
+fi
 
 # ── Step 6: nvim plugin sync (skipped offline by default) ─────────
 if (( WANT_NVIM )); then

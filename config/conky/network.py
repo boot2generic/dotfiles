@@ -101,6 +101,21 @@ def read_counters(iface: str) -> tuple[int, int]:
     return rx, tx
 
 
+_SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+
+
+def _spark(vals: list[float]) -> str:
+    if not vals:
+        return ""
+    hi = max(vals)
+    if hi <= 0:
+        return _SPARK_BLOCKS[0] * len(vals)
+    return "".join(
+        _SPARK_BLOCKS[min(7, int(max(0.0, v) / hi * 7.999))]
+        for v in vals
+    )
+
+
 def humanise(bps: float) -> str:
     """Human-readable bytes/sec — matches conky's own format roughly."""
     for unit in ("B", "KiB", "MiB", "GiB"):
@@ -145,23 +160,41 @@ def collect(state_dir: str | Path | None = None) -> list[dict]:
             rx_rate = 0.0
             tx_rate = 0.0
 
-        new[iface] = {"t": now, "rx": rx, "tx": tx}
+        tx_hist = list(prev_iface.get("tx_hist") or [])[-11:]
+        rx_hist = list(prev_iface.get("rx_hist") or [])[-11:]
+        tx_hist.append(tx_rate)
+        rx_hist.append(rx_rate)
+
+        new[iface] = {"t": now, "rx": rx, "tx": tx, "tx_hist": tx_hist, "rx_hist": rx_hist}
         rows.append({"iface": iface, "addr": addr,
                      "tx_rate": tx_rate, "rx_rate": rx_rate,
                      "tx_human": humanise(tx_rate).strip(),
-                     "rx_human": humanise(rx_rate).strip()})
+                     "rx_human": humanise(rx_rate).strip(),
+                     "tx_spark": _spark(tx_hist),
+                     "rx_spark": _spark(rx_hist)})
 
     # Persist updated counters for next tick.  The original script
     # skipped the write entirely when there was no default route —
     # keep that (no stray empty cache file on headless boots).
     if rows:
+        tmp = cache.with_name(f"{cache.name}.tmp.{os.getpid()}")
         try:
-            cache.write_text(json.dumps(new))
-            os.chmod(cache, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(new, f)
+            os.replace(tmp, cache)
         except OSError:
-            pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     return rows
+
+
+def _ce(val: object) -> str:
+    s = str(val if val is not None else "").replace("\r", " ").replace("\n", " ").replace("\x00", "")
+    return "".join(c if c.isprintable() else "?" for c in s).replace("$", "$$").replace("#", "\\#")
 
 
 def render_conky(rows: list[dict]) -> str:
@@ -173,10 +206,12 @@ def render_conky(rows: list[dict]) -> str:
         return f"{C_LABEL}(no default route){C_VAL}"
     lines: list[str] = []
     for r in rows:
-        addr_str = r["addr"] if r["addr"] else "(no IPv4)"
-        lines.append(f"{C_LABEL}{r['iface']:<7}{C_VAL}{addr_str}")
-        lines.append(f"{C_LABEL}  ▲ {C_UP}{humanise(r['tx_rate'])}"
-                     f"  {C_LABEL}▼ {C_DOWN}{humanise(r['rx_rate'])}{C_VAL}")
+        addr_str = _ce(r["addr"]) if r["addr"] else "(no IPv4)"
+        tx_sp = f" {_ce(r['tx_spark'])}" if r.get("tx_spark") else ""
+        rx_sp = f" {_ce(r['rx_spark'])}" if r.get("rx_spark") else ""
+        lines.append(f"{C_LABEL}{_ce(str(r['iface']).ljust(7))}{C_VAL}{addr_str}")
+        lines.append(f"{C_LABEL}  ▲ {C_UP}{_ce(humanise(r['tx_rate']))}{tx_sp}"
+                     f"  {C_LABEL}▼ {C_DOWN}{_ce(humanise(r['rx_rate']))}{rx_sp}{C_VAL}")
     return "\n".join(lines)
 
 

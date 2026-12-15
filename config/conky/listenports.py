@@ -38,7 +38,18 @@ markup.  `python3 listenports.py` is byte-identical to the pre-split
 script.  The Plasma aggregator imports collect(state_dir=…) to run the
 same logic with its own baseline file.
 """
-import subprocess, re, json, os, time
+import subprocess, re, json, os, sys, time
+
+sys.dont_write_bytecode = True
+sys.pycache_prefix = "/dev/null/no-pyc"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+try:
+    import proc_forensics as _pf
+except Exception:
+    _pf = None  # type: ignore
 
 # Tuning knobs — match netstat.py's semantics where relevant.
 NEW_HIGHLIGHT_SECONDS = 10 * 60   # how long a new port stays starred
@@ -46,10 +57,7 @@ WARMUP_SECONDS        = 60        # post-baseline grace where new ports
                                   # auto-join the baseline silently
 
 
-def _state_file(state_dir: str | None = None) -> str:
-    """Per-user, mode-0700 state dir.  Mirrors netstat.py's pattern;
-    `state_dir` (aggregator) overrides the whole base, None keeps
-    today's conky defaults."""
+def _base_dir(state_dir: str | None = None) -> str:
     if state_dir:
         base = state_dir
     else:
@@ -59,7 +67,14 @@ def _state_file(state_dir: str | None = None) -> str:
         else:
             base = os.path.join(os.path.expanduser("~/.cache"), "conky")
     os.makedirs(base, mode=0o700, exist_ok=True)
-    return os.path.join(base, "listenports-baseline.json")
+    return base
+
+
+def _state_file(state_dir: str | None = None) -> str:
+    """Per-user, mode-0700 state dir.  Mirrors netstat.py's pattern;
+    `state_dir` (aggregator) overrides the whole base, None keeps
+    today's conky defaults."""
+    return os.path.join(_base_dir(state_dir), "listenports-baseline.json")
 
 
 def _try(cmd):
@@ -70,15 +85,27 @@ def _try(cmd):
         return None
 
 
-def run_ss(flags):
-    """Run `ss <flags> -nlp`, preferring sudo for full process visibility."""
+def run_ss(flags, state_dir: str | None = None):
+    """Run `ss <flags> -nlp`, preferring sudo for full process visibility.
+    Caches sudo denial for 300s so an unconfigured box doesn't spam sudo
+    auth-failure journal entries on every poll."""
     base = flags + ["-nlp"]
-    # First try with sudo -n (no prompt).  /usr/bin/ss is on the broad
-    # NOPASSWD ALL list (install mode) and the narrow allowlist (post-
-    # harden mode), so this should succeed on any properly-set-up box.
-    out = _try(["sudo", "-n", "/usr/bin/ss", *base])
-    if out is not None:
-        return out
+    deny_file = os.path.join(_base_dir(state_dir), "ss-sudo-denied")
+    denied_recently = False
+    try:
+        if os.path.exists(deny_file) and (time.time() - os.path.getmtime(deny_file)) < 300:
+            denied_recently = True
+    except OSError:
+        pass
+    if not denied_recently:
+        out = _try(["sudo", "-n", "/usr/bin/ss", *base])
+        if out is not None:
+            return out
+        try:
+            fd = os.open(deny_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
+        except OSError:
+            pass
     # Fall back to plain ss — graceful degradation when sudo is denied.
     out = _try(["ss", *base])
     return out or ""
@@ -96,9 +123,23 @@ _STATES = {"LISTEN", "UNCONN"}
 # is actually a system install root on your box.
 _SYSTEM_PATH_SUBSTRS = (
     "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/usr/lib/",
+    "/usr/local/bin/", "/usr/local/sbin/", "/usr/share/librewolf/",
     "/bin/", "/sbin/", "/lib/",
     "/snap/", "/var/lib/flatpak/",
 )
+
+
+def _ephemeral_port_range() -> tuple[int, int]:
+    """Read Linux kernel ephemeral client port range (default 32768..60999)."""
+    try:
+        parts = open("/proc/sys/net/ipv4/ip_local_port_range", encoding="utf-8").read().split()
+        if len(parts) >= 2:
+            lo, hi = int(parts[0]), int(parts[1])
+            if 1024 <= lo <= hi <= 65535:
+                return (lo, hi)
+    except (OSError, ValueError):
+        pass
+    return (32768, 60999)
 
 
 def _resolve_exe(pid: str) -> str:
@@ -116,18 +157,17 @@ def _resolve_exe(pid: str) -> str:
         return "?"
 
 
-def _is_system_path(exe: str) -> bool:
-    """True if the exe lives in a trusted system location.
-
-    Lowercase substring match (mirrors health.py); a `(deleted)` suffix
-    does NOT count as system — that's the unlink-after-start signal.
-    """
+def _is_system_path(exe: str, mounts: dict[str, str] | None = None) -> bool:
+    """True if the exe is a live verified system binary or verified read-only
+    root-owned AppImage FUSE mount binary. A `(deleted)` suffix never counts."""
     if not exe or exe == "?":
         return False
     if exe.endswith("(deleted)"):
         return False
+    if _pf is not None:
+        return _pf.is_verified_system_or_appimage_exe(exe, mounts)
     low = exe.lower()
-    return any(s in low for s in _SYSTEM_PATH_SUBSTRS)
+    return any(low.startswith(s) for s in _SYSTEM_PATH_SUBSTRS)
 
 
 def parse_listen(raw, proto):
@@ -147,30 +187,31 @@ def parse_listen(raw, proto):
             i += 1
             continue
         parts = line.split()
-        local = parts[3] if parts[0] in _STATES else parts[2]
+        if parts[0] in _STATES:
+            if len(parts) < 4:
+                i += 1
+                continue
+            local = parts[3]
+        else:
+            if len(parts) < 3:
+                i += 1
+                continue
+            local = parts[2]
         port = local.rsplit(":", 1)[-1]
-        # The `users:(("name", ...))` field lives at the END of the
-        # connection line itself (the Process column when -p is used),
-        # NOT on the indented info line that -i adds.  Earlier versions
-        # of this script searched i+1 — wrong, the proc column always
-        # came back "-".
+        bind = local.rsplit(":", 1)[0].strip("[]") or "*"
         proc = "-"
         exe  = "?"
+        pid  = None
         m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', line)
         if m:
-            # Linux process names from /proc/<pid>/comm are at most 15
-            # chars (TASK_COMM_LEN-1).  Truncate at 24 to give headroom
-            # for any name that survives unscathed without forcing the
-            # column to be wider than the panel can hold.
-            proc = m.group(1)[:24]
-            exe  = _resolve_exe(m.group(2))
-        # If -i added an indented stats line, skip it so we don't try
-        # to parse it as the next connection.
+            proc = m.group(1)[:48]
+            pid  = m.group(2)
+            exe  = _resolve_exe(pid)
         if i + 1 < len(lines) and lines[i + 1][:1].isspace():
             i += 1
         if port.isdigit():
             if port not in ports:
-                ports[port] = (proc, proto, exe)
+                ports[port] = (proc, proto, exe, bind, pid)
         i += 1
     return ports
 
@@ -204,17 +245,49 @@ def collect(state_dir: str | None = None) -> list[dict]:
     baseline load → current-keys build → stale-keys drop → baseline
     save → warmup decision → seclog.note("rogue_listener", …).
     """
-    tcp = parse_listen(run_ss(["-tl"]), "TCP")
-    udp = parse_listen(run_ss(["-ul"]), "UDP")
+    tcp = parse_listen(run_ss(["-tl"], state_dir), "TCP")
+    udp = parse_listen(run_ss(["-ul"], state_dir), "UDP")
 
-    # Merge; label as T+U when the same port listens on both
+    mounts = _pf.get_verified_appimage_mounts() if _pf else {}
+    ephem_lo, ephem_hi = _ephemeral_port_range()
+
+    def _is_suspect(exe: str) -> bool:
+        return exe != "?" and (exe.endswith("(deleted)") or not _is_system_path(exe, mounts))
+
+    # Drop ephemeral UDP client UNCONN sockets opened by verified browsers
+    # (HTTP/3 QUIC, WebRTC STUN/ICE) so tab browsing does not flood LISTENING
+    # PORTS / RECENT ALERTS.  TCP listeners, low UDP ports (< ephem_lo), and
+    # unverified binaries (e.g. /tmp/zen) are NEVER filtered.
+    if _pf:
+        filtered_udp = {}
+        for port, entry in udp.items():
+            proc, proto, exe, bind, pid = entry
+            p_i = int(port)
+            if (
+                ephem_lo <= p_i <= ephem_hi
+                and pid is not None
+                and _pf.classify_browser_pid(pid, proc, mounts) is not None
+            ):
+                continue
+            filtered_udp[port] = entry
+        udp = filtered_udp
+
+    # Merge; label as T+U when the same port listens on both.  If one
+    # protocol is bound by a suspect binary and the other is benign (or
+    # unresolved), keep the suspect (proc, exe) so a malicious UDP
+    # listener sharing a TCP port is never masked.
     merged = {}
-    for port, (proc, proto, exe) in {**udp, **tcp}.items():
-        merged[port] = [proc, proto, exe]
-
-    for port, (proc, proto, exe) in udp.items():
-        if port in tcp:
-            merged[port][1] = "T+U"
+    for port, (proc, proto, exe, bind, pid) in udp.items():
+        merged[port] = [proc, proto, exe, bind, pid]
+    for port, (proc, proto, exe, bind, pid) in tcp.items():
+        if port in merged:
+            u_proc, _u_proto, u_exe, u_bind, u_pid = merged[port]
+            if _is_suspect(u_exe) and not _is_suspect(exe):
+                merged[port] = [u_proc, "T+U", u_exe, u_bind, u_pid]
+            else:
+                merged[port] = [proc, "T+U", exe, bind, pid]
+        else:
+            merged[port] = [proc, proto, exe, bind, pid]
 
     if not merged:
         return []
@@ -239,7 +312,7 @@ def collect(state_dir: str | None = None) -> list[dict]:
     # Build the current key set; record first-seen timestamps for anything
     # we don't already know about.
     current_keys = {}
-    for port, (proc, proto, _exe) in merged.items():
+    for port, (proc, proto, _exe, _bind, _pid) in merged.items():
         key = f"{proto}:{port}:{proc}"
         current_keys[key] = (proto, port, proc)
         if key not in seen:
@@ -253,7 +326,7 @@ def collect(state_dir: str | None = None) -> list[dict]:
     # Persist the (possibly updated) state.  Mode-0600; tmp+rename so a
     # mid-write kill (poller 45 s timeout) can't truncate the live file
     # and force a full 60 s baseline re-warmup next tick.
-    tmp = state_file + ".tmp"
+    tmp = f"{state_file}.tmp.{os.getpid()}"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -275,42 +348,35 @@ def collect(state_dir: str | None = None) -> list[dict]:
     _suspect_listeners: list[dict] = []
 
     rows: list[dict] = []
+    pf_cache: dict[int, dict] = {}
     # Render order — sorted numerically by port so the column reads cleanly.
-    for port, (proc, proto, exe) in sorted(merged.items(), key=lambda x: int(x[0])):
+    for port, (proc, proto, exe, bind, pid) in sorted(merged.items(), key=lambda x: int(x[0])):
         key = f"{proto}:{port}:{proc}"
         age = now - seen.get(key, now)
         is_new = (not warmup_active) and (age < NEW_HIGHLIGHT_SECONDS) \
                  and (seen.get(key, baseline_set_at) > baseline_set_at)
 
-        # Exe-path classification.  Two failure modes both deserve red:
-        #   • path NOT under a system-prefix — dropper in /tmp/, /home/, etc.
-        #   • path ending in `(deleted)` — binary unlinked after process
-        #     started.  For a LISTENER this is much more alarming than the
-        #     generic post-upgrade restart-needed case health.py covers, so
-        #     we always flag it regardless of original prefix.
-        # `?` (readlink failed: no perm or PID died) is NOT flagged — on a
-        # box where sudo isn't allowed for ss, half the ports would render
-        # red and the signal would drown in noise.  The user already has
-        # health.py's broader process audit for that case.
         exe_deleted = exe.endswith("(deleted)")
-        exe_suspect = exe != "?" and (exe_deleted or not _is_system_path(exe))
+        exe_suspect = _is_suspect(exe)
         if exe_suspect:
             _suspect_listeners.append({"proto": proto, "port": port,
                                        "proc": proc, "exe": exe,
                                        "deleted": exe_deleted})
-        # A rogue listener (non-packaged or unlinked binary) is a strong
-        # post-exploit signal, so it is the "bad" row with a ⚠ marker
-        # (★ when also newly-appeared); a newly-seen port is "warn";
-        # steady-state is "ok" (the section-default green in conky).
         if exe_suspect:
             marker, sev = ("★" if is_new else "⚠"), "bad"
         elif is_new:
             marker, sev = "★", "warn"
         else:
             marker, sev = " ", "ok"
+        extra_l = [f"bind: {bind}:{port} ({proto})" + (f"  pid={pid}" if pid else "")]
+        meta = _pf.describe_pid(pid, pf_cache) if (_pf and pid) else {}
+        if exe and exe != "?" and not meta.get("exe"):
+            meta["exe"] = exe
+        detail_s = _pf.format_detail(meta, extra_l) if _pf else extra_l[0]
+        cmd_s = f"sudo ss -tulpn 'sport = :{port}'"
         rows.append({"proto": proto, "port": int(port), "proc": proc,
-                     "exe": exe, "sev": sev, "new": is_new,
-                     "marker": marker})
+                     "exe": exe, "bind": bind, "sev": sev, "new": is_new,
+                     "marker": marker, "detail": detail_s, "cmd": cmd_s})
 
     # ── Security event log: record listeners bound by a non-packaged or
     # unlinked ("(deleted)") binary — a classic dropped-implant signature.
@@ -330,6 +396,13 @@ def collect(state_dir: str | None = None) -> list[dict]:
     return rows
 
 
+def _ce(val: object) -> str:
+    if _pf is not None and hasattr(_pf, "conky_escape"):
+        return _pf.conky_escape(val)
+    s = str(val if val is not None else "").replace("\r", " ").replace("\n", " ").replace("\x00", "")
+    return "".join(c if c.isprintable() else "?" for c in s).replace("$", "$$").replace("#", "\\#")
+
+
 def render_conky(rows: list[dict]) -> str:
     """Rebuild the exact conky markup.  (Conky's ${color} resets to the
     section default — no nested-colour stack — so each row carries
@@ -338,14 +411,18 @@ def render_conky(rows: list[dict]) -> str:
         return "  none"
     lines: list[str] = []
     for r in rows:
-        exe_short = _shorten_exe(r["exe"])
+        exe_short = _ce(_shorten_exe(r["exe"]))
+        mk = _ce(r["marker"])
+        pr = _ce(f"{r['proto']:<3}")
+        pt = _ce(f"{r['port']:<5}")
+        pc = _ce(f"{r['proc']:<16}")
         if r["sev"] == "bad":
-            lines.append(f"${{color5}} {r['marker']} {r['proto']:<3}  :{r['port']:<5}  {r['proc']:<16}  {exe_short}${{color}}")
+            lines.append(f"${{color5}} {mk} {pr}  :{pt}  {pc}  {exe_short}${{color}}")
         elif r["sev"] == "warn":
             # ★ + colour3 (yellow) override the section's default (green).
-            lines.append(f"${{color3}} {r['marker']} {r['proto']:<3}  :{r['port']:<5}  {r['proc']:<16}${{color}} {exe_short}")
+            lines.append(f"${{color3}} {mk} {pr}  :{pt}  {pc}${{color}} {exe_short}")
         else:
-            lines.append(f"   {r['proto']:<3}  :{r['port']:<5}  {r['proc']:<16} {exe_short}")
+            lines.append(f"   {pr}  :{pt}  {pc} {exe_short}")
     return "\n".join(lines)
 
 

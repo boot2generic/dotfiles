@@ -51,23 +51,15 @@ trap 'rm -f "$tmp"' EXIT INT TERM
 # Wallhaven's CDN occasionally rate-limits or blocks default User-Agents,
 # so set a vanilla browser UA.  --max-time bounded so the install pipeline
 # can't hang on a stuck CDN connection.
-if ! curl -fsSL --max-time 60 \
+if ! curl --proto '=https' --tlsv1.2 -fsSL --max-time 60 \
         -H "User-Agent: Mozilla/5.0 dotfiles-installer" \
         "$URL" -o "$tmp"; then
     echo "wallpaper download failed (URL=$URL)" >&2
     exit 1
 fi
 
-# Sanity-check the file is actually a renderable image, not e.g. an
-# error page or a 0-byte response.  `convert -ping` reads only the
-# header so it's cheap.
-if ! convert -ping "$tmp" -format '%wx%h' info: >/dev/null 2>&1; then
-    echo "wallpaper download produced a non-image (URL=$URL)" >&2
-    exit 1
-fi
-
-# SHA-256 pin (override with WP_SHA256_SKIP=1 if the upstream image
-# has been re-encoded and you trust the new bitstream).
+# SHA-256 pin FIRST — never feed untrusted downloaded bytes to ImageMagick
+# before verifying the cryptographic hash!
 if [[ -n "$EXPECTED_SHA" && -z "${WP_SHA256_SKIP:-}" ]]; then
     actual="$(sha256sum < "$tmp" | awk '{print $1}')"
     if [[ "$actual" != "$EXPECTED_SHA" ]]; then
@@ -78,6 +70,12 @@ if [[ -n "$EXPECTED_SHA" && -z "${WP_SHA256_SKIP:-}" ]]; then
         echo "or update DEFAULT_SHA in this script."                    >&2
         exit 1
     fi
+fi
+
+# Sanity-check the verified file is actually a renderable image.
+if ! identify -ping -format '%wx%h' "$tmp" >/dev/null 2>&1; then
+    echo "wallpaper download produced a non-image (URL=$URL)" >&2
+    exit 1
 fi
 
 # When the download is already a PNG (Wallhaven preserves the source

@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -68,6 +69,7 @@ CONKY_DIR = Path.home() / ".config" / "conky"
 MANIFEST = CONKY_DIR / ".integrity-paths"
 BASELINE = CONKY_DIR / "baseline-integrity.txt"
 TOKEN_FILE = CONKY_DIR / ".integrity-id"
+TRIPPED_FILE = CONKY_DIR / ".integrity-tripped.json"
 
 # Audit key used by the hardened watch (see local_setup.sh).  Bland on
 # purpose — "integrity" reads as ordinary FIM, not a trap.
@@ -105,9 +107,10 @@ def _token() -> str:
     # tmp+rename: a kill mid-write would leave a partial token file,
     # the next run would rotate the token, and every sentinel's
     # content would then mismatch → mass "modified" events.
-    tmp = TOKEN_FILE + ".tmp"
+    tmp = TOKEN_FILE.with_name(f"{TOKEN_FILE.name}.tmp.{os.getpid()}")
     try:
-        CONKY_DIR.mkdir(parents=True, exist_ok=True)
+        CONKY_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(CONKY_DIR, 0o700)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(t + "\n")
@@ -248,22 +251,45 @@ def _proc_openers(path: Path) -> list[str]:
 def _audit_actor(path: Path) -> str | None:
     """Authoritative attribution from the kernel audit trail (hardened).
     Returns 'comm[pid] uid=N' for the most recent access of `path` under
-    the integrity watch, or None when auditd/sudo isn't available."""
-    try:
-        out = subprocess.run(
-            ["sudo", "-n", "ausearch", "-k", AUDIT_KEY,
-             "-f", str(path), "-ts", "recent", "-i"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=4,
-        ).stdout
-    except Exception:
-        return None
+    the integrity watch, or None when auditd/sudo isn't available.
+    Uses a fixed-arg ausearch invocation matching the exact narrow
+    sudoers rule (no wildcard flags that could pass --input <file>),
+    and filters by path in Python."""
+    out = ""
+    for ausearch_bin in ("/usr/sbin/ausearch", "/usr/bin/ausearch"):
+        if not os.path.exists(ausearch_bin):
+            continue
+        try:
+            r = subprocess.run(
+                ["sudo", "-n", ausearch_bin, "--input-logs", "-i",
+                 "-k", AUDIT_KEY, "-ts", "recent"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=4,
+            )
+            if r.returncode == 0 and r.stdout:
+                out = r.stdout
+                break
+        except Exception:
+            continue
     if not out:
         return None
-    syscalls = [ln for ln in out.splitlines() if "type=SYSCALL" in ln]
-    if not syscalls:
+    target_paths = {str(path)}
+    try:
+        target_paths.add(os.path.realpath(path))
+    except OSError:
+        pass
+    # ausearch separates events with "----" lines. Keep only events that
+    # reference this sentinel path (or its basename if relative).
+    matched_syscalls: list[str] = []
+    for block in out.split("----"):
+        if not any(tp in block for tp in target_paths):
+            continue
+        for ln in block.splitlines():
+            if "type=SYSCALL" in ln:
+                matched_syscalls.append(ln)
+    if not matched_syscalls:
         return None
-    last = syscalls[-1]               # ausearch prints oldest → newest
+    last = matched_syscalls[-1]        # ausearch prints oldest → newest
     def grab(pat: str) -> str:
         m = re.search(pat, last)
         return m.group(1) if m else ""
@@ -305,11 +331,16 @@ def _sentinels() -> list[Path]:
     except OSError:
         pass
     try:
-        CONKY_DIR.mkdir(parents=True, exist_ok=True)
-        MANIFEST.write_text(
-            "# Monitored file-integrity paths — one per line.\n"
-            + "\n".join(DEFAULT_SENTINELS) + "\n"
-        )
+        CONKY_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(CONKY_DIR, 0o700)
+        tmp = MANIFEST.with_name(f"{MANIFEST.name}.tmp.{os.getpid()}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(
+                "# Monitored file-integrity paths — one per line.\n"
+                + "\n".join(DEFAULT_SENTINELS) + "\n"
+            )
+        os.replace(tmp, MANIFEST)
     except OSError:
         pass
     return [_expand(p) for p in DEFAULT_SENTINELS]
@@ -329,17 +360,50 @@ def _load_baseline() -> dict[str, str]:
 
 def _save_baseline(base: dict[str, str]) -> None:
     # tmp+rename: this runs on every poll whose baseline changed —
-    # exactly the window where the poller's 45 s timeout-kill lands.
+    # exactly the window where the poller's timeout-kill lands.
     # A truncated baseline re-seeds missing entries silently next
     # tick (self-healing, but worth not churning).
-    tmp = BASELINE + ".tmp"
+    tmp = BASELINE.with_name(f"{BASELINE.name}.tmp.{os.getpid()}")
     try:
-        CONKY_DIR.mkdir(parents=True, exist_ok=True)
+        CONKY_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(CONKY_DIR, 0o700)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             for p in sorted(base):
                 f.write(f"{p}\t{base[p]}\n")
         os.replace(tmp, BASELINE)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _load_tripped() -> dict[str, dict]:
+    try:
+        data = json.loads(TRIPPED_FILE.read_text())
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_tripped(tripped: dict[str, dict]) -> None:
+    if not tripped:
+        try:
+            TRIPPED_FILE.unlink()
+        except OSError:
+            pass
+        return
+    tmp = TRIPPED_FILE.with_name(f"{TRIPPED_FILE.name}.tmp.{os.getpid()}")
+    try:
+        CONKY_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(CONKY_DIR, 0o700)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(tripped, f, separators=(",", ":"))
+        os.replace(tmp, TRIPPED_FILE)
     except OSError:
         try:
             os.unlink(tmp)
@@ -381,8 +445,11 @@ def count() -> int:
 def scan() -> list[dict]:
     """Check every sentinel; return trip events (empty == clean).  Each
     event: {path, kind: read|modified|deleted, [atime], + attribution}.
-    Re-arms every intact sentinel as a side effect."""
+    Persists read trips in TRIPPED_FILE so a one-shot read stays red on
+    the panel until the operator investigates and runs `--reset`."""
     base = _load_baseline()
+    tripped = _load_tripped()
+    tripped_changed = False
     events: list[dict] = []
     changed_base = False
     for p in _sentinels():
@@ -416,10 +483,17 @@ def scan() -> list[dict]:
                   "atime": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                          time.gmtime(atime))}
             ev.update(_actor(p))
+            tripped[sp] = ev
+            tripped_changed = True
             events.append(ev)
+        elif sp in tripped:
+            # Previously read and not yet cleared via --reset.
+            events.append(tripped[sp])
         _rearm(p, st.st_mtime_ns)
     if changed_base:
         _save_baseline(base)
+    if tripped_changed:
+        _save_tripped(tripped)
     return events
 
 
@@ -449,6 +523,7 @@ def reset() -> dict:
         except OSError:
             pass
     _save_baseline(base)
+    _save_tripped({})
     return {"regenerated": regenerated}
 
 

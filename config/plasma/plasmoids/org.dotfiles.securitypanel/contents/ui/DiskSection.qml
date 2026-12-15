@@ -22,6 +22,8 @@ Column {
 
     required property var doc
 
+    readonly property real _barW: Math.max(120, Math.min(root.width - 16, Math.round(root.width * 0.65)))
+
     SectionHeader { title: "  DISK"; topSpacing: 12 }
 
     Repeater {
@@ -34,6 +36,7 @@ Column {
                 spacing: 0
                 Cell { text: modelData.mount.padEnd(7); chars: 7; color: PlasmaCore.Theme.disabledTextColor }
                 Text {
+                    textFormat: Text.PlainText
                     text: modelData.used + " / " + modelData.size + "  (" + modelData.pct + "%)"
                     color: PlasmaCore.Theme.textColor
                     font.family: DataConstants.font
@@ -57,18 +60,18 @@ Column {
             // y=15 and the Column totals 19 px). Do not "simplify" this
             // away.
             Item {
-                width: 210
+                width: root._barW
                 height: 4
                 implicitHeight: 4
                 Row {
                     spacing: 0
                     Rectangle {
-                        width: Math.min(210 * modelData.pct / 100, 210)
+                        width: Math.min(root._barW * modelData.pct / 100, root._barW)
                         height: 4
                         color: PlasmaCore.Theme.positiveTextColor
                     }
                     Rectangle {
-                        width: Math.max(210 - 210 * modelData.pct / 100, 0)
+                        width: Math.max(root._barW - root._barW * modelData.pct / 100, 0)
                         height: 4
                         color: PlasmaCore.Theme.disabledTextColor
                     }
@@ -84,8 +87,17 @@ Column {
 
         Cell { text: "I/O    "; chars: 7; color: PlasmaCore.Theme.disabledTextColor }
         Text {
+            textFormat: Text.PlainText
             text: parent.visible ? "▲ " + humanBps(root.doc.disk.io.write_bps) + "  ▼ " + humanBps(root.doc.disk.io.read_bps) : ""
             color: PlasmaCore.Theme.textColor
+            font.family: DataConstants.font
+            font.pointSize: DataConstants.bodyPointSize
+        }
+        Text {
+            textFormat: Text.PlainText
+            visible: parent.visible && root.doc.disk.io.spark !== undefined && root.doc.disk.io.spark !== ""
+            text: visible ? "  " + root.doc.disk.io.spark : ""
+            color: PlasmaCore.Theme.disabledTextColor
             font.family: DataConstants.font
             font.pointSize: DataConstants.bodyPointSize
         }

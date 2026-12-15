@@ -46,6 +46,7 @@ QT_CTRL        = 0x04000000
 QT_ALT         = 0x08000000
 QT_META        = 0x10000000
 
+QT_KEY_TAB     = 0x01000001
 QT_KEY_RETURN  = 0x01000004
 QT_KEY_F1      = 0x01000030   # F1..F4 = F1, F1+1, F1+2, F1+3
 QT_KEY_LEFT    = 0x01000012
@@ -53,7 +54,10 @@ QT_KEY_RIGHT   = 0x01000014
 QT_KEY_COMMA   = 0x2c
 QT_KEY_PERIOD  = 0x2e
 QT_KEY_SLASH   = 0x2f
+QT_KEY_N       = 0x4e
 QT_KEY_Q       = 0x51
+QT_KEY_T       = 0x54
+QT_KEY_W       = 0x57
 # Digits 1..4 → 0x31..0x34
 
 # Flag values (kglobalaccel/src/runtime/component.cpp):
@@ -88,18 +92,18 @@ def build_bindings():
                 "plasmashell", "Show Activity Switcher", [0]))
     out.append(("org.kde.plasma.emojier.desktop", "_launch",
                 "Emoji Selector", "Emoji Selector", [0]))
-    # Konsole's _launch owns Ctrl+Return on installed systems; clear it
+    # Konsole's _launch owns Ctrl+Alt+T on installed systems; clear it
     # so the Alacritty secondary binding below can take the key.
     out.append(("org.kde.konsole.desktop", "_launch",
                 "Konsole", "Konsole", [0]))
 
-    # 2) Switch to Desktop N → Meta+N (primary), Ctrl+F[N] (secondary).
+    # 2) Switch to Desktop N → Meta+N only (single primary; matches
+    #    kglobalshortcutsrc where multi-binding regressed Meta+N).
     for n in range(1, 5):
-        primary   = QT_META | (0x30 + n)
-        secondary = QT_CTRL | (QT_KEY_F1 - 1 + n)
+        primary = QT_META | (0x30 + n)
         out.append(("kwin", "Switch to Desktop %d" % n,
                     "KWin", "Switch to Desktop %d" % n,
-                    [primary, secondary]))
+                    [primary]))
 
     # 3) Window to Desktop N → Meta+Shift+N (no secondary).
     for n in range(1, 5):
@@ -118,24 +122,36 @@ def build_bindings():
                 [QT_META | QT_KEY_PERIOD,
                  QT_META | QT_CTRL | QT_KEY_RIGHT]))
 
+    # 4b) Overview → Meta+Tab / Meta+W.
+    out.append(("kwin", "Overview",
+                "KWin", "Toggle Overview",
+                [QT_META | QT_KEY_TAB,
+                 QT_META | QT_KEY_W]))
+
     # 5) Close window → Meta+Q (primary), Alt+F4 (secondary).
     out.append(("kwin", "Window Close",
                 "KWin", "Close Window",
                 [QT_META | QT_KEY_Q,
                  QT_ALT  | (QT_KEY_F1 + 3)]))
 
-    # 6) Alacritty launcher → Meta+Return (primary), Ctrl+Return
-    #    (secondary — the key Konsole used to own; cleared above).
+    # 6) Alacritty launcher → Meta+Return (primary), Ctrl+Alt+T
+    #    (secondary — Konsole's default hotkey; avoids hijacking Ctrl+Enter).
     out.append(("Alacritty.desktop", "_launch",
                 "Alacritty", "Alacritty",
                 [QT_META | QT_KEY_RETURN,
-                 QT_CTRL | QT_KEY_RETURN]))
+                 QT_CTRL | QT_ALT | QT_KEY_T]))
 
     # 7) Cheatsheet popup → Meta+/.
     out.append(("cyberpunk-cheatsheet.desktop", "_launch",
                 "Cyberpunk hotkey cheatsheet",
                 "Cyberpunk hotkey cheatsheet",
                 [QT_META | QT_KEY_SLASH]))
+
+    # 8) Cyber Notes floating toggle → Meta+Shift+N (mirrors i3 Mod+Shift+n).
+    out.append(("cybernotes.desktop", "_launch",
+                "Cyber Notes",
+                "Cyber Notes",
+                [QT_META | QT_SHIFT | QT_KEY_N]))
 
     return out
 

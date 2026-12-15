@@ -20,11 +20,23 @@ def _state_path() -> str:
     return os.path.join(base, "newprocs")
 
 
-STATE  = _state_path()
 LINGER = 60   # seconds to keep a new proc visible
 MAX_OUT = 8
 
-now = time.time()
+
+def _atomic_write_json(path: str, data: dict) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
 
 def get_procs():
     procs = {}
@@ -38,61 +50,63 @@ def get_procs():
             pass
     return procs
 
-current = get_procs()
 
-first_run = not os.path.exists(STATE)
-state = {}
-if not first_run:
-    try:
-        with open(STATE) as f:
-            state = json.load(f)
-    except Exception:
-        first_run = True
+def main() -> int:
+    state_path = _state_path()
+    now = time.time()
+    current = get_procs()
 
-if first_run:
-    # Seed state with current processes — nothing to show yet
-    new_state = {pid: [name, now] for pid, name in current.items()}
-    try:
-        fd = os.open(STATE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(new_state, f)
-    except Exception:
-        pass
-    print("  watching...")
-    sys.exit(0)
+    first_run = not os.path.exists(state_path)
+    state = {}
+    if not first_run:
+        try:
+            with open(state_path) as f:
+                state = json.load(f)
+        except Exception:
+            first_run = True
 
-prev_pids = set(state.keys())
-curr_pids = set(current.keys())
+    if first_run:
+        # Seed state with current processes — nothing to show yet
+        new_state = {pid: [name, now] for pid, name in current.items()}
+        _atomic_write_json(state_path, new_state)
+        print("  watching...")
+        return 0
 
-# Record newly seen PIDs
-new_pids = curr_pids - prev_pids
-for pid in new_pids:
-    state[pid] = [current[pid], now]
+    prev_pids = set(state.keys())
+    curr_pids = set(current.keys())
 
-# Prune: gone processes past the linger window
-for pid in list(state.keys()):
-    if pid not in curr_pids and now - state[pid][1] > LINGER:
-        del state[pid]
+    # Record newly seen PIDs
+    new_pids = curr_pids - prev_pids
+    for pid in new_pids:
+        state[pid] = [current[pid], now]
 
-try:
-    with open(STATE, "w") as f:
-        json.dump(state, f)
-except Exception:
-    pass
+    # Prune: gone processes past the linger window
+    for pid in list(state.keys()):
+        if pid not in curr_pids and now - state[pid][1] > LINGER:
+            del state[pid]
 
-# Entries to display: only newly seen PIDs within linger window
-entries = []
-for pid in new_pids:
-    if pid in state:
-        name, first_seen = state[pid]
-        age = now - first_seen
-        if age <= LINGER:
-            entries.append((name, pid, age))
+    _atomic_write_json(state_path, state)
 
-entries.sort(key=lambda x: x[2])  # youngest first
+    # Entries to display: only newly seen PIDs within linger window
+    entries = []
+    for pid in new_pids:
+        if pid in state:
+            name, first_seen = state[pid]
+            age = now - first_seen
+            if age <= LINGER:
+                entries.append((name, pid, age))
 
-if not entries:
-    print("  no new processes")
-else:
-    for name, pid, age in entries[:MAX_OUT]:
-        print(f"  {name:<20} pid {pid:<6}  +{age:.0f}s")
+    entries.sort(key=lambda x: x[2])  # youngest first
+
+    if not entries:
+        print("  no new processes")
+    else:
+        for name, pid, age in entries[:MAX_OUT]:
+            safe_n = str(name).replace("\r", " ").replace("\n", " ").replace("\x00", "")
+            safe_n = "".join(c if c.isprintable() else "?" for c in safe_n).replace("$", "$$").replace("#", "\\#")
+            print(f"  {safe_n:<20} pid {pid:<6}  +{age:.0f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

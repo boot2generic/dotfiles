@@ -65,10 +65,71 @@ def _watcher_running() -> bool:
         rc = subprocess.run(
             ["pgrep", "-f", _WATCHER_PATTERN],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5,
         ).returncode
     except (OSError, subprocess.SubprocessError):
         rc = 1
     return rc == 0
+
+
+def _run_out(argv) -> str:
+    """Run argv, return stdout ("" on any error/timeout).  Never raises."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+        return r.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _run_ok(argv) -> bool:
+    """Run argv, return True iff exit code 0.  Never raises."""
+    try:
+        return subprocess.run(
+            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _session_is_wayland() -> bool:
+    """True if the LIVE user session is Wayland.
+
+    The poller runs as a systemd USER service started at boot, whose
+    environment carries neither WAYLAND_DISPLAY nor XDG_SESSION_TYPE
+    (verified: only DOTFILES_REPO).  So our own env is NOT trustworthy —
+    at boot it looks X11 even on a Wayland box.  Probe the running
+    system instead, env vars only as the fast path for CLI / lose runs.
+    Any one of these means "a Wayland session is live for this user":
+      1. env fast path   — WAYLAND_DISPLAY set / XDG_SESSION_TYPE=wayland
+      2. loginctl        — a session of this uid has Type=wayland
+                          (authoritative, works without root for our own
+                          sessions)
+      3. compositor      — a kwin_wayland process is running
+      4. socket          — wayland-* exists in $XDG_RUNTIME_DIR
+    """
+    if os.environ.get("WAYLAND_DISPLAY") \
+            or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        return True
+    uid = str(os.getuid())
+    for ln in _run_out(["loginctl", "list-sessions", "--no-legend"]).splitlines():
+        parts = ln.split()
+        if len(parts) >= 2 and parts[1] == uid:
+            t = _run_out(["loginctl", "show-session", parts[0],
+                          "-p", "Type", "--value"]).strip()
+            if t == "wayland":
+                return True
+    if _run_ok(["pgrep", "-x", "kwin_wayland"]):
+        return True
+    rtd = os.environ.get("XDG_RUNTIME_DIR", "")
+    if rtd and os.path.isdir(rtd):
+        try:
+            if any(n.startswith("wayland-")
+                   for n in os.listdir(rtd)):
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def collect() -> dict:
@@ -77,17 +138,23 @@ def collect() -> dict:
     markup).  Renderer-internal `_timeout` / `_x11` / `_watcher` are kept
     for render_conky() and stripped from the JSON by the aggregator."""
     timeout = _resolve_timeout()
-    x11 = (os.environ.get("XDG_SESSION_TYPE", "") != "wayland"
-           and not os.environ.get("WAYLAND_DISPLAY", ""))
+    # Live session probe, not our own env — the poller service env is
+    # bare at boot (see _session_is_wayland docstring).
+    x11 = not _session_is_wayland()
     watcher = _watcher_running()
     if x11:
-        sev, text = "dim", "auto-clear  n/a (X11 session)"
+        sev, text = "dim", "  auto-clear  n/a (X11 session)"
     elif watcher:
-        sev, text = "ok", f"auto-clear active (wipes {timeout}s after copy)"
+        sev, text = "ok", f"  ● auto-clear active (wipes {timeout}s after copy)"
     else:
-        sev, text = "bad", "auto-clear OFFLINE — clipboard is NOT clearing"
+        sev, text = "bad", "  ⚠ auto-clear OFFLINE — clipboard is NOT clearing"
     return {"sev": sev, "text": text,
             "_timeout": timeout, "_x11": x11, "_watcher": watcher}
+
+
+def _ce(val: object) -> str:
+    s = str(val if val is not None else "").replace("\r", " ").replace("\n", " ").replace("\x00", "")
+    return "".join(c if c.isprintable() else "?" for c in s).replace("$", "$$").replace("#", "\\#")
 
 
 def render_conky(data: dict) -> str:
@@ -98,7 +165,7 @@ def render_conky(data: dict) -> str:
         return "${color4}  auto-clear  n/a (X11 session)${color}"
     if data["_watcher"]:
         return (f"${{color2}}  ● auto-clear active${{color}}  "
-                f"${{color4}}wipes {data['_timeout']}s after copy${{color}}")
+                f"${{color4}}wipes {_ce(data['_timeout'])}s after copy${{color}}")
     return "${color5}  ⚠ auto-clear OFFLINE — clipboard is NOT clearing${color}"
 
 

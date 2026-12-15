@@ -20,24 +20,31 @@ Column {
     required property string title
     property int topSpacing: 0
 
+    SlotMeter { id: _meter; frameWidth: root.width }
+
     Item {
         width: parent.width
         height: root.topSpacing
     }
 
     Text {
+        textFormat: Text.PlainText
         width: parent.width
         text: root.title
         color: PlasmaCore.Theme.linkColor
         font.family: DataConstants.font
         font.pointSize: DataConstants.headerPointSize
         font.bold: true
+        elide: Text.ElideRight
     }
 
     Text {
-        text: "──────────────────────────────"
+        textFormat: Text.PlainText
+        width: parent.width
+        text: "─".repeat(Math.max(12, _meter.slots - 2))
         color: PlasmaCore.Theme.disabledTextColor
         font.family: DataConstants.font
         font.pointSize: DataConstants.bodyPointSize
+        elide: Text.ElideRight
     }
 }

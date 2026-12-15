@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tomllib
 from pathlib import Path
@@ -276,6 +277,7 @@ def main(argv: list[str] | None = None) -> int:
         tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
         with open(tmp_path, "w", encoding="utf-8") as fh:
             fh.write(text)
+        os.chmod(tmp_path, 0o644)
         tmp_path.replace(out_path)
     except OSError as e:
         log(f"could not write {out_path}: {e}")

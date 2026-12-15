@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Cyber Notes
+GenericName=Notes
+Comment=Theme-native plain-Markdown sticky notes (syncs live with desktop widget & notes CLI)
+Keywords=notes;note;sticky;todo;scratch;markdown;cybernotes;
+Exec=@HOME@/.local/bin/notes --gui
+Icon=knotes
+Categories=Utility;TextEditor;
+StartupNotify=false
+Terminal=false

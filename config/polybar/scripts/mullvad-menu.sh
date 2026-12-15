@@ -58,9 +58,8 @@ case "$choice" in
     ;;
 
   *"Settings")
+    # Mullvad retired OpenVPN support in Jan 2026 — WireGuard only.
     settings=(
-      "Tunnel: WireGuard (recommended)"
-      "Tunnel: OpenVPN"
       "LAN access: Allow (printers, casting)"
       "LAN access: Block (default)"
       "Block when disconnected: ON  (kill switch)"
@@ -68,10 +67,8 @@ case "$choice" in
       "Auto-connect on boot: ON"
       "Auto-connect on boot: OFF"
     )
-    s="$(printf '%s\n' "${settings[@]}" | rofi -dmenu -p "Setting" -i)"
+    s="$(printf '%s\n' "${settings[@]}" | rofi -dmenu -no-custom -p "Setting" -i)"
     case "$s" in
-      "Tunnel: WireGuard"*)              mullvad relay set tunnel-protocol wireguard ;;
-      "Tunnel: OpenVPN"*)                mullvad relay set tunnel-protocol openvpn ;;
       "LAN access: Allow"*)              mullvad lan set allow ;;
       "LAN access: Block"*)              mullvad lan set block ;;
       "Block when disconnected: ON"*)    mullvad lockdown-mode set on ;;
