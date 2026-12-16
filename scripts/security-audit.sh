@@ -40,7 +40,9 @@ done
 /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc - "$REPO_DIR" "${GENERIC_OS_DIR}" "$CI_MODE" "$JSON_MODE" "$SKIP_DRIFT" <<'PYEOF'
 from __future__ import annotations
 
+import base64
 import glob
+import hashlib
 import json
 import os
 import py_compile
@@ -58,6 +60,69 @@ json_mode = sys.argv[4] == "1"
 skip_drift = sys.argv[5] == "1"
 
 results: list[dict] = []
+
+
+def _openpgp_primary_fingerprints(path: Path) -> list[str]:
+    """Extract RFC 4880 primary public-key fingerprints (Tag 6) in pure Python stdlib."""
+    raw = path.read_bytes()
+    if b"-----BEGIN PGP PUBLIC KEY BLOCK-----" in raw:
+        lines: list[str] = []
+        in_body = False
+        for ln in raw.decode("ascii", errors="ignore").splitlines():
+            s = ln.strip()
+            if s == "-----BEGIN PGP PUBLIC KEY BLOCK-----":
+                in_body = True
+                continue
+            if s == "-----END PGP PUBLIC KEY BLOCK-----":
+                break
+            if not in_body or not s or ":" in s or s.startswith("="):
+                continue
+            lines.append(s)
+        data = base64.b64decode("".join(lines))
+    else:
+        data = raw
+
+    fps: list[str] = []
+    i = 0
+    n = len(data)
+    while i < n:
+        hdr = data[i]
+        if not (hdr & 0x80):
+            raise ValueError("invalid OpenPGP packet header")
+        i += 1
+        if hdr & 0x40:  # New packet format
+            tag = hdr & 0x3F
+            b0 = data[i]; i += 1
+            if b0 < 192:
+                plen = b0
+            elif b0 < 224:
+                plen = ((b0 - 192) << 8) + data[i] + 192; i += 1
+            elif b0 == 255:
+                plen = int.from_bytes(data[i:i + 4], "big"); i += 4
+            else:
+                raise ValueError("unsupported partial body length")
+        else:  # Old packet format
+            tag = (hdr >> 2) & 0x0F
+            ltype = hdr & 0x03
+            if ltype == 0:
+                plen = data[i]; i += 1
+            elif ltype == 1:
+                plen = int.from_bytes(data[i:i + 2], "big"); i += 2
+            elif ltype == 2:
+                plen = int.from_bytes(data[i:i + 4], "big"); i += 4
+            else:
+                plen = n - i
+        body = data[i:i + plen]
+        i += plen
+        if tag == 6 and body:  # Tag 6 = primary Public-Key (Tag 14 = subkey)
+            ver = body[0]
+            if ver == 4:
+                fps.append(hashlib.sha1(b"\x99" + len(body).to_bytes(2, "big") + body).hexdigest().upper())
+            elif ver == 6:
+                fps.append(hashlib.sha256(b"\x9b" + len(body).to_bytes(4, "big") + body).hexdigest().upper())
+            else:
+                fps.append(f"UNSUPPORTED_VER_{ver}")
+    return fps
 
 
 def record(gate: str, ok: bool, detail: str, findings: list[str] | None = None) -> None:
@@ -672,22 +737,30 @@ def gate_privilege_boundaries() -> None:
     if not nv_kr.is_file():
         findings.append("config/system/etc/apt/keyrings/nvidia-cuda-keyring.asc missing")
     else:
-        r_nv = subprocess.run(
-            ["gpg", "--show-keys", "--with-colons", str(nv_kr)],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-        )
-        nv_fps = []
-        in_pub = False
-        for ln in r_nv.stdout.splitlines():
-            if ln.startswith("pub:"):
-                in_pub = True
-            elif ln.startswith("sub:"):
-                in_pub = False
-            elif ln.startswith("fpr:") and in_pub:
-                nv_fps.append(ln.split(":")[9])
-                in_pub = False
-        if nv_fps != [want_nv_fp]:
-            findings.append(f"nvidia-cuda-keyring.asc fingerprint mismatch: got {nv_fps}, expected [{want_nv_fp}]")
+        try:
+            py_fps = _openpgp_primary_fingerprints(nv_kr)
+        except Exception as exc:
+            py_fps = [f"PARSE_ERROR:{exc}"]
+        if py_fps != [want_nv_fp]:
+            findings.append(f"nvidia-cuda-keyring.asc fingerprint mismatch (RFC4880): got {py_fps}, expected [{want_nv_fp}]")
+        gpg_bin = shutil.which("gpg")
+        if gpg_bin:
+            r_nv = subprocess.run(
+                [gpg_bin, "--show-keys", "--with-colons", str(nv_kr)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            )
+            nv_fps = []
+            in_pub = False
+            for ln in r_nv.stdout.splitlines():
+                if ln.startswith("pub:"):
+                    in_pub = True
+                elif ln.startswith("sub:"):
+                    in_pub = False
+                elif ln.startswith("fpr:") and in_pub:
+                    nv_fps.append(ln.split(":")[9])
+                    in_pub = False
+            if nv_fps != [want_nv_fp]:
+                findings.append(f"nvidia-cuda-keyring.asc fingerprint mismatch (gpg): got {nv_fps}, expected [{want_nv_fp}]")
     for tok in ("NVIDIA_CUDA_KEY_FINGERPRINT", "ensure_nvidia_official_repo", "NVIDIA_PACKAGES_UPSTREAM_OPEN"):
         if tok not in ls_txt:
             findings.append(f"local_setup.sh missing official NVIDIA repo symbol: {tok}")
