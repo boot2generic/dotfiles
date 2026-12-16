@@ -138,7 +138,7 @@ def list_repo_files(root: Path) -> list[Path]:
     """Enumerate all git-tracked + non-ignored untracked files under root."""
     try:
         out = subprocess.check_output(
-            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            ["git", "-c", "safe.directory=*", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             stderr=subprocess.DEVNULL,
         )
         files = []
@@ -150,9 +150,15 @@ def list_repo_files(root: Path) -> list[Path]:
                 files.append(p)
         return files
     except Exception:
+        skip_iso_dirs = {
+            "chroot", "binary", "cache", ".build", "out",
+            "includes.chroot", "includes.chroot_before_packages",
+        }
         files = []
         for p in root.rglob("*"):
-            if ".git" in p.parts:
+            if ".git" in p.parts or ".research" in p.parts or "__pycache__" in p.parts:
+                continue
+            if "iso" in p.parts and any(sd in p.parts for sd in skip_iso_dirs):
                 continue
             if p.is_file() and not p.is_symlink():
                 files.append(p)
@@ -163,10 +169,8 @@ def list_repo_files(root: Path) -> list[Path]:
 def gate_pii_hygiene() -> None:
     findings: list[str] = []
     scan_roots = [repo]
-    if gen_os and gen_os != repo and gen_os != repo.parent:
+    if gen_os and gen_os != repo:
         scan_roots.append(gen_os)
-    elif gen_os and gen_os == repo.parent:
-        scan_roots = [gen_os]
 
     secret_patterns = [
         ("private-key-block", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----")),
@@ -185,8 +189,17 @@ def gate_pii_hygiene() -> None:
         "preflight-wayland.log", "diagnostic.sh", "fix-wayland.sh", "preflight-wayland.sh",
     }
 
+    integrity_path = (repo / "config/conky/integrity.py").resolve()
+    seen_files: set[Path] = set()
     for root in scan_roots:
         for p in list_repo_files(root):
+            try:
+                p_res = p.resolve()
+            except OSError:
+                p_res = p
+            if p_res in seen_files:
+                continue
+            seen_files.add(p_res)
             rel = str(p.relative_to(root))
             # Never allow report logs, .research/, or config/apps/.locks/*.lock
             if p.name in forbidden_names or rel.startswith(".research/") or "/.research/" in rel:
@@ -208,8 +221,13 @@ def gate_pii_hygiene() -> None:
                 continue
             if rel.endswith("scripts/security-audit.sh"):
                 continue
+            is_integrity_py = (
+                p_res == integrity_path
+                or rel == "config/conky/integrity.py"
+                or rel.endswith("/config/conky/integrity.py")
+            )
             for label, pat in secret_patterns:
-                if rel == "config/conky/integrity.py" and label in ("private-key-block", "aws-access-key"):
+                if is_integrity_py and label in ("private-key-block", "aws-access-key"):
                     # Intentional decoy canary generator templates
                     continue
                 if pat.search(txt):
@@ -649,7 +667,7 @@ def gate_privilege_boundaries() -> None:
                 findings.append(f"curl -fsSL without --proto '=https' --tlsv1.2: {cf.relative_to(repo)}:{idx}")
     if gen_os and (gen_os / "dotfiles").is_dir():
         r_lk = subprocess.run(
-            ["git", "-C", str(gen_os / "dotfiles"), "ls-files", "config/apps/.locks"],
+            ["git", "-c", "safe.directory=*", "-C", str(gen_os / "dotfiles"), "ls-files", "config/apps/.locks"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
         if r_lk.returncode == 0 and r_lk.stdout.strip():
@@ -765,6 +783,12 @@ def gate_privilege_boundaries() -> None:
         if tok not in ls_txt:
             findings.append(f"local_setup.sh missing official NVIDIA repo symbol: {tok}")
 
+    # 2af. KDE internal screencast provenance verification (no unverified plasmashell exemption)
+    for rel_cap in ("config/conky/capture_data.py", "config/plasma/securitypanel/poller.py"):
+        cap_t = (repo / rel_cap).read_text(encoding="utf-8", errors="ignore")
+        if "_is_kde_internal_screencast" not in cap_t or "_KDE_SCREENCAST_TRUSTED_EXES" not in cap_t:
+            findings.append(f"{rel_cap} missing provenance-verified _is_kde_internal_screencast helper")
+
     record("2. Privilege-Boundary Static Invariants", len(findings) == 0,
            "all 6 boundary invariants verified" if not findings else f"{len(findings)} violation(s)",
            findings[:25])
@@ -865,13 +889,19 @@ def gate_supply_chain() -> None:
 def gate_permissions() -> None:
     findings: list[str] = []
     scan_roots = [repo]
-    if gen_os and gen_os != repo and gen_os != repo.parent:
+    if gen_os and gen_os != repo:
         scan_roots.append(gen_os)
-    elif gen_os and gen_os == repo.parent:
-        scan_roots = [gen_os]
 
+    seen_perm: set[Path] = set()
     for root in scan_roots:
         for p in list_repo_files(root):
+            try:
+                p_res = p.resolve()
+            except OSError:
+                p_res = p
+            if p_res in seen_perm:
+                continue
+            seen_perm.add(p_res)
             try:
                 mode = os.lstat(p).st_mode
             except OSError:
@@ -900,9 +930,9 @@ def gate_syntax_static() -> None:
             findings.append(f"python syntax error in {pf.relative_to(repo)}:{exc.lineno}: {exc.msg}")
 
     sh_files = [p for p in list_repo_files(repo) if p.suffix == ".sh"]
-    if gen_os and (gen_os / "iso").is_dir():
-        for p in sorted((gen_os / "iso").rglob("*.hook.chroot")):
-            if p.is_file():
+    if gen_os and (gen_os / "iso/config/hooks").is_dir():
+        for p in sorted((gen_os / "iso/config/hooks").rglob("*.hook.chroot")):
+            if p.is_file() and not p.is_symlink():
                 sh_files.append(p)
     for sf in sorted(sh_files):
         first = sf.read_text(encoding="utf-8", errors="ignore").splitlines()[:1]

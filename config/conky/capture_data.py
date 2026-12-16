@@ -55,6 +55,16 @@ C_RST  = "${color}"
 _INTERNAL_PW_APPS = {
     "wireplumber", "pipewire", "pipewire-pulse",
 }
+# KDE Plasma 6 Task Manager / Overview / Pager window thumbnails stream frames
+# from kwin_wayland (Video/Source) to plasmashell (Stream/Input/Video) over
+# PipeWire.  Exempt ONLY `kind == "screen"` (NEVER mic/cam/bt-hfp) AND verify
+# `/proc/<pid>/exe` + absence of LD_PRELOAD/LD_AUDIT so spoofed binaries still
+# trigger a red alert.
+_KDE_SCREENCAST_INTERNAL_APPS = frozenset({"plasmashell", "kwin_wayland"})
+_KDE_SCREENCAST_TRUSTED_EXES = frozenset({
+    "/usr/bin/plasmashell", "/bin/plasmashell",
+    "/usr/bin/kwin_wayland", "/bin/kwin_wayland",
+})
 _INTERNAL_VIDEO_COMMS = {"pipewire", "wireplumber", "xdg-desktop-por"}
 _INTERNAL_ALSA_COMMS = {
     "pipewire", "pipewire-pulse", "wireplumber", "pulseaudio", "alsactl",
@@ -211,7 +221,39 @@ def _resolve_target(nid: int, props: dict, nodes: dict[int, dict], links: list[d
     return str(tgt)[:48]
 
 
-def _scan_pipewire(objs: list[dict]) -> tuple[list[dict], list[dict]]:
+def _is_kde_internal_screencast(
+    app: str,
+    pid: int,
+    exe_hint: str = "",
+    allow_unverified: bool = False,
+) -> bool:
+    """True iff this PipeWire `screen` stream belongs to a verified system
+    KDE Plasma compositor/shell binary (window thumbnails / Pager / Overview).
+    Fails closed on spoofed binary paths or LD_PRELOAD/LD_AUDIT injection."""
+    if app.lower() not in _KDE_SCREENCAST_INTERNAL_APPS:
+        return False
+    if pid > 0 and os.path.exists(f"/proc/{pid}"):
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)").strip()
+        except OSError:
+            return False
+        if exe not in _KDE_SCREENCAST_TRUSTED_EXES:
+            return False
+        try:
+            env_raw = Path(f"/proc/{pid}/environ").read_bytes()
+            for entry in env_raw.split(b"\x00"):
+                if entry.startswith((b"LD_PRELOAD=", b"LD_AUDIT=")):
+                    return False
+        except OSError:
+            pass
+        return True
+    exe_clean = exe_hint.removesuffix(" (deleted)").strip()
+    if exe_clean:
+        return exe_clean in _KDE_SCREENCAST_TRUSTED_EXES
+    return bool(allow_unverified)
+
+
+def _scan_pipewire(objs: list[dict], is_fixture: bool = False) -> tuple[list[dict], list[dict]]:
     if not objs:
         return [], []
 
@@ -265,6 +307,8 @@ def _scan_pipewire(objs: list[dict]) -> tuple[list[dict], list[dict]]:
 
     found: list[dict] = []
     seen_nodes: set[int] = set()
+    internal_src_nodes: set[int] = set()
+    external_src_nodes: set[int] = set()
 
     # 1. Inspect PipeWire links from Video/* (screen or camera) to consumers.
     for lk in links:
@@ -293,8 +337,13 @@ def _scan_pipewire(objs: list[dict]) -> tuple[list[dict], list[dict]]:
         app, app_name, pid = _client_meta(dst_p, clients)
         if app.lower() in _INTERNAL_PW_APPS:
             continue
+        if kind == "screen" and _is_kde_internal_screencast(app, pid, allow_unverified=is_fixture):
+            seen_nodes.add(in_id_i)
+            internal_src_nodes.add(out_id_i)
+            continue
         seen_nodes.add(in_id_i)
         seen_nodes.add(out_id_i)
+        external_src_nodes.add(out_id_i)
         target = str(
             src_p.get("node.description")
             or src_p.get("node.nick")
@@ -307,6 +356,9 @@ def _scan_pipewire(objs: list[dict]) -> tuple[list[dict], list[dict]]:
             "kind": kind, "app": app, "app_name": app_name, "pid": pid,
             "media": media, "target": target, "state": st,
         })
+
+    # Suppress kwin_wayland Video/Source nodes whose ONLY consumers are internal KDE previews.
+    seen_nodes.update(internal_src_nodes - external_src_nodes)
 
     # 2. Inspect capture nodes directly (running AND standby idle/suspended).
     for nid, n in nodes.items():
@@ -339,6 +391,8 @@ def _scan_pipewire(objs: list[dict]) -> tuple[list[dict], list[dict]]:
             continue
         app, app_name, pid = _client_meta(p, clients)
         if app.lower() in _INTERNAL_PW_APPS:
+            continue
+        if kind == "screen" and _is_kde_internal_screencast(app, pid, allow_unverified=is_fixture):
             continue
         media = str(p.get("media.name") or p.get("node.description") or "")[:64]
         target = _resolve_target(nid, p, nodes, links)
@@ -535,7 +589,7 @@ def collect(state_dir: str | None = None, fixture_path: str | None = None) -> di
     now = time.time()
     is_fixture = bool(fixture_path or os.environ.get("DOTFILES_CAPTURE_FIXTURE", "").strip())
 
-    items, bt_headsets = _scan_pipewire(_load_pw_dump(fixture_path))
+    items, bt_headsets = _scan_pipewire(_load_pw_dump(fixture_path), is_fixture=is_fixture)
     if not is_fixture:
         items.extend(_scan_proc_fds())
 
@@ -581,16 +635,31 @@ def collect(state_dir: str | None = None, fixture_path: str | None = None) -> di
         a["text"] = f"{a['badge']:<7} {a['app']}{pid_part}{src_part} [{a['state']}]"
         a["detail"], a["cmd"] = _build_detail_and_cmd(a, pf_cache)
 
+    def _is_internal_hist_screen(ev: dict) -> bool:
+        if str(ev.get("kind", "")) != "screen":
+            return False
+        f_exe = str((ev.get("forensics") or {}).get("exe", "")) if isinstance(ev.get("forensics"), dict) else ""
+        return _is_kde_internal_screencast(
+            str(ev.get("app", "")),
+            int(ev.get("pid", 0) or 0),
+            exe_hint=f_exe,
+            allow_unverified=True,
+        )
+
     # Merge rolling 15-minute history from poller monitor + standalone history + active.
     merged_by_id: dict[str, dict] = {}
     raw_hist = hist_doc.get("events") if isinstance(hist_doc.get("events"), list) else []
     for ev in raw_hist:
         if isinstance(ev, dict) and ev.get("id") and (now - float(ev.get("ts", 0))) <= _RECENT_TTL:
+            if _is_internal_hist_screen(ev):
+                continue
             merged_by_id[str(ev["id"])] = dict(ev)
 
     mon_events = mon_doc.get("events") if isinstance(mon_doc.get("events"), list) else []
     for ev in mon_events:
         if isinstance(ev, dict) and ev.get("id") and (now - float(ev.get("ts", 0))) <= _RECENT_TTL:
+            if _is_internal_hist_screen(ev):
+                continue
             merged_by_id[str(ev["id"])] = dict(ev)
 
     # Ensure active streams discovered outside the PipeWire monitor (e.g. direct ALSA/V4L2

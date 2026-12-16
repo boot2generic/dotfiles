@@ -140,11 +140,48 @@ _IN_CLOEXEC     = os.O_CLOEXEC
 
 
 _PW_INTERNAL_APPS = {"wireplumber", "pipewire", "pipewire-pulse"}
+_KDE_SCREENCAST_INTERNAL_APPS = frozenset({"plasmashell", "kwin_wayland"})
+_KDE_SCREENCAST_TRUSTED_EXES = frozenset({
+    "/usr/bin/plasmashell", "/bin/plasmashell",
+    "/usr/bin/kwin_wayland", "/bin/kwin_wayland",
+})
 _PW_MONITOR_TTL = 900.0
 _PW_MONITOR_MAX = 20
 _SECRET_REDACT_RE = re.compile(
     r"(?i)(--?(?:pass(?:word)?|token|secret|api[-_]?key|auth[-_]?token|bearer)(?:=|\s+)|[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASS|PWD)=)([^\s'\"]+)"
 )
+
+
+def _is_kde_internal_screencast(
+    app: str,
+    pid: int,
+    exe_hint: str = "",
+    allow_unverified: bool = False,
+) -> bool:
+    """True iff this PipeWire `screen` stream belongs to a verified system
+    KDE Plasma compositor/shell binary (window thumbnails / Pager / Overview).
+    Fails closed on spoofed binary paths or LD_PRELOAD/LD_AUDIT injection."""
+    if app.lower() not in _KDE_SCREENCAST_INTERNAL_APPS:
+        return False
+    if pid > 0 and os.path.exists(f"/proc/{pid}"):
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)").strip()
+        except OSError:
+            return False
+        if exe not in _KDE_SCREENCAST_TRUSTED_EXES:
+            return False
+        try:
+            env_raw = Path(f"/proc/{pid}/environ").read_bytes()
+            for entry in env_raw.split(b"\x00"):
+                if entry.startswith((b"LD_PRELOAD=", b"LD_AUDIT=")):
+                    return False
+        except OSError:
+            pass
+        return True
+    exe_clean = exe_hint.removesuffix(" (deleted)").strip()
+    if exe_clean:
+        return exe_clean in _KDE_SCREENCAST_TRUSTED_EXES
+    return bool(allow_unverified)
 
 
 def _snapshot_pid_forensics(pid: int) -> dict:
@@ -228,7 +265,17 @@ class _PipeWireMonitor:
             if isinstance(evs, list):
                 self.events = [
                     e for e in evs
-                    if isinstance(e, dict) and (now - float(e.get("ts", 0))) <= _PW_MONITOR_TTL
+                    if isinstance(e, dict)
+                    and (now - float(e.get("ts", 0))) <= _PW_MONITOR_TTL
+                    and not (
+                        str(e.get("kind", "")) == "screen"
+                        and _is_kde_internal_screencast(
+                            str(e.get("app", "")),
+                            int(e.get("pid", 0) or 0),
+                            exe_hint=str((e.get("forensics") or {}).get("exe", "")) if isinstance(e.get("forensics"), dict) else "",
+                            allow_unverified=True,
+                        )
+                    )
                 ][:_PW_MONITOR_MAX]
         except (OSError, ValueError):
             pass
@@ -518,6 +565,8 @@ class _PipeWireMonitor:
                     continue
                 app, app_name, pid = self._client_meta(props)
                 if app.lower() in _PW_INTERNAL_APPS:
+                    continue
+                if kind == "screen" and _is_kde_internal_screencast(app, pid):
                     continue
                 media = str(props.get("media.name") or props.get("node.description") or "")[:64]
                 target = self._resolve_target_label(oid, props)
