@@ -56,8 +56,8 @@ ensure_detection_tools() {
   if ! command -v lspci >/dev/null 2>&1 || ! command -v dmidecode >/dev/null 2>&1; then
     if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
       log "Installing pciutils + dmidecode (needed for hardware detection) …"
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-        pciutils dmidecode >"${LOG_DIR}/apt_detection_tools.log" 2>&1 || \
+      { sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+          pciutils dmidecode; } >"${LOG_DIR}/apt_detection_tools.log" 2>&1 || \
         warn "could not install detection tools — GPU detection may misread"
     else
       warn "detection tools missing and no sudo — GPU detection may misread"

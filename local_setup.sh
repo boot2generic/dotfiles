@@ -324,15 +324,26 @@ done
 # ============================================================
 # Sanity checks
 # ============================================================
-if [[ $EUID -eq 0 ]]; then
-  die "Run as a regular user — sudo will be invoked where needed."
+_READONLY_CLI=0
+case "${1:-}" in
+  -h|--help|--show-overrides|ebpf-status|security-audit|widget-diag)
+    _READONLY_CLI=1 ;;
+  hardened-malloc|telemetry-mode)
+    [[ "${2:-status}" == "status" ]] && _READONLY_CLI=1 ;;
+  threat-intel)
+    [[ "${2:-status}" == "status" || "${2:-}" == "lookup" ]] && _READONLY_CLI=1 ;;
+esac
+if (( ! _READONLY_CLI )); then
+  if [[ $EUID -eq 0 ]]; then
+    die "Run as a regular user — sudo will be invoked where needed."
+  fi
+  command -v sudo >/dev/null 2>&1 || die "sudo not installed."
 fi
 # Never trust a caller-spoofed USER env var when writing sudoers/ownership/audit rules.
 USER="$(id -un)"
 [[ "$USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "Invalid username from id -un: $USER"
 export USER
 command -v apt-get >/dev/null 2>&1 || die "apt-get not found — Debian only."
-command -v sudo    >/dev/null 2>&1 || die "sudo not installed."
 
 check_repo_trust_boundary() {
   [[ "${VIRT_TYPE:-}" == "physical" ]] || return 0

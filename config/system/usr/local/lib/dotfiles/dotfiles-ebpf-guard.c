@@ -1651,6 +1651,7 @@ static int run_selftest(void) {
     if (sfd < 0) return 1;
 
     /* 4a. Rogue sniffer script (NOT in collector-hashes.sha256) MUST get 0 bytes & trigger TAMPER_SNIFF */
+    char *clean_env[] = { "PATH=/usr/bin:/bin", "LC_ALL=C", NULL };
     int pfd_bad[2];
     if (pipe(pfd_bad) != 0) return 1;
     pid_t pid_bad = fork();
@@ -1659,7 +1660,7 @@ static int run_selftest(void) {
         close(pfd_bad[0]);
         dup2(pfd_bad[1], STDOUT_FILENO);
         close(pfd_bad[1]);
-        execl("/usr/bin/python3", "python3", "-I", "-B", bad_py, sock_p, (char *)NULL);
+        execle("/usr/bin/python3", "python3", "-I", "-B", bad_py, sock_p, (char *)NULL, clean_env);
         _exit(127);
     }
     close(pfd_bad[1]);
@@ -1688,7 +1689,7 @@ static int run_selftest(void) {
         close(pfd_good[0]);
         dup2(pfd_good[1], STDOUT_FILENO);
         close(pfd_good[1]);
-        execl("/usr/bin/python3", "python3", "-I", "-B", good_py, sock_p, (char *)NULL);
+        execle("/usr/bin/python3", "python3", "-I", "-B", good_py, sock_p, (char *)NULL, clean_env);
         _exit(127);
     }
     close(pfd_good[1]);
