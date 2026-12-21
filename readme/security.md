@@ -27,10 +27,24 @@ desktop, KVM VM, or headless/developer server (`--profile=headless` /
 - **Kernel & boot integrity** — Secure Boot custom DKMS MOK signing +
   Linux Kernel Lockdown (`lockdown=integrity`, with an automatic unsigned-DKMS
   safety gate for NVIDIA 3080 Ti hosts so upgrades never black-screen).
-- **Application sandboxing & LSM confinement** — Bubblewrap (`sbx` /
-  `sbx-offline` / `dotfiles-sandbox`) masking `~/.ssh`, `~/.gnupg`, cloud
-  tokens, keyrings, and histories while mounting persistence paths read-only,
-  paired with an AppArmor 4.x viewer policy (`dotfiles-sandboxed-viewers`).
+- **First-party zero-telemetry eBPF event collector & outbound C2 guard** —
+  `dotfiles-ebpf-guard` (`config/system/usr/local/lib/dotfiles/dotfiles-ebpf-guard.c`,
+  compiled with `gcc -Werror` PIE+RELRO, zero third-party telemetry daemons,
+  `RestrictAddressFamilies=AF_UNIX` in systemd) attaches kernel `cgroup/connect4`,
+  `cgroup/connect6`, and `raw_tracepoint/sched_process_exec` hooks to catch
+  sub-millisecond ephemeral connections and `/tmp`/`/dev/shm` execs while
+  synchronously dropping Tier-1 C2/DROP prefixes via kernel `BPF_MAP_TYPE_LPM_TRIE`.
+  Its `/run/dotfiles-ebpf/events.sock` stream enforces kernel `SO_PEERCRED`,
+  `TracerPid==0`, clean `environ`, and in-process SHA-256 verification against
+  root-owned immutable `/etc/dotfiles/collector-hashes.sha256` (`0600 root:root`),
+  returning 0 bytes and firing a `TAMPER_SNIFF` alert on any unauthorized peer.
+- **Application sandboxing, `hardened_malloc` & LSM confinement** — Bubblewrap (`sbx` /
+  `sbx-offline` / `dotfiles-sandbox`, with opt-in `--hardened-malloc` and
+  `./local_setup.sh hardened-malloc install`) masking `~/.ssh`, `~/.gnupg`, cloud
+  tokens, keyrings, histories, and all live security telemetry (`/etc/dotfiles`,
+  `/run/dotfiles-ebpf`, `/var/log/dotfiles`, `/var/lib/dotfiles`) while mounting
+  persistence paths read-only, paired with an AppArmor 4.x viewer policy
+  (`dotfiles-sandboxed-viewers`).
 - **Outbound lateral-pivot containment** — standalone `nftables`
   `table inet dotfiles_egress` blocking unprivileged RFC1918 SYNs to
   SSH/SMB/RDP/WinRM/VNC ports while logging `[DOTFILES PIVOT BLOCK]`.
@@ -648,21 +662,100 @@ The three security-oriented surfaces run continuously while you're
 logged in — the native `org.dotfiles.securitypanel` widget on Plasma, the
 Conky HUD + Polybar `security` pill + `$mod+Shift+s` `sectop` scratchpad on i3,
 and the `btop`-style **`sectop`** (`secpanel`) interactive terminal console over
-SSH / `tmux` on headless and developer servers (with `--once` / `--json` snapshot
-modes and OSC 52 clipboard copy). Same checks, same helper scripts — still under
-`~/.config/conky/` so every profile shares one data layer — and the same state
-files. They're not a replacement for proper EDR — they're cheap visual indicators
-that complement auditd's forensic log, and the same checks are also available
-from the CLI via `scripts/audit.sh` and `scripts/dotfiles-doctor.sh` (see
-[`readme/system.md`](system.md) → "Drift monitoring" and "Security monitoring").
+SSH / `tmux` on headless and developer servers (with `--once` / `--json` / `--mode`
+snapshot modes, `[v]` live raw-socket view toggle, and OSC 52 clipboard copy). Same
+checks, same helper scripts — still under `~/.config/conky/` so every profile shares
+one data layer — and the same state files. They're not a replacement for proper EDR —
+they're cheap visual indicators that complement auditd's forensic log, and the same
+checks are also available from the CLI via `scripts/audit.sh` and
+`scripts/dotfiles-doctor.sh` (see [`readme/system.md`](system.md) → "Drift monitoring"
+and "Security monitoring").
+
+### Telemetry modes (`workstation` vs. `server`) & App Traffic Profiling
+
+Controlled by root-owned `/etc/dotfiles/telemetry-mode` (fallback `~/.config/dotfiles/telemetry-mode`),
+set automatically during install/deploy and switchable anytime via
+`./local_setup.sh telemetry-mode <workstation|server>` or `--telemetry-mode=`:
+
+- **`workstation` mode** (default on `--plasma` / `--i3` with desktop apps):
+  - **Provenance-verified App Traffic Verdicts (`netstat.py` + `proc_forensics.py`):**
+    Browsers (Zen, Firefox, LibreWolf, Mullvad Browser, Chromium/Chrome/Brave/Vivaldi),
+    chat/voice clients (Discord, Signal Desktop, Telegram, Element, Slack), mail clients
+    (Thunderbird, aerc), and desktop apps (Obsidian, VSCodium, Spotify) are verified via
+    `/proc/<pid>/exe` (root-owned immutable binary with a full root-owned non-user-writable
+    ancestor chain under `/usr`, `/usr/share`, `/opt`, `/nix/store`, `/snap`, `/var/lib/flatpak`,
+    a kernel-inode-verified read-only System Flatpak `/app/...` mount, or a device-bound
+    root-owned `.AppImage` FUSE mount supporting modern Type-2 `zstd` `/proc/self/fd/<N>`
+    runtimes) AND runtime integrity (zero `TracerPid`, zero unverified
+    `LD_PRELOAD`/`LD_AUDIT`/`ELECTRON_RUN_AS_NODE`/`NODE_OPTIONS`/`--inspect`).
+  - **Process-name vs. binary anti-masquerading (`verify_process_identity()`):**
+    Validates that every socket-owning and live `/proc` process's visible `comm` and
+    `argv[0]` genuinely match its real `/proc/<pid>/exe` binary — defeating `exec -a`,
+    `prctl(PR_SET_NAME)`, fake kernel threads (`[kworker/0:1]` → `[SPOOF:KTHREAD!]`),
+    unverified `/memfd:` payloads (`[MEMFD!]`), desktop app impersonators (`[FAKE!]zen←python3.13`),
+    and protected system daemon spoofs (`[SPOOF!]`).
+  - **Known local/LAN & `trusted-lan.conf` route awareness:** Parses `/proc/net/route`,
+    `/proc/net/ipv6_route`, `/etc/resolv.conf`, and `/etc/dotfiles/trusted-lan.conf`
+    so authorized local traffic from verified apps (router gateway like `192.168.1.1`,
+    on-link LAN, Proxmox `:8006`, KVM `virbr*`) folds cleanly into `✓ [app ×N · M local]`
+    (toggleable with `expand apps (N) ▾` / `collapse apps ▴` in `ConnectionsSection.qml`),
+    while blocked lateral-movement pivot ports (`:22`, `:445`, `:3389`, `:5432`, etc. →
+    `[PIVOT!]`) and unrecognized off-subnet private IPs (`[LAN?]`) break out immediately.
+  - **Anomalous sockets never fold:** masquerading binaries (`[UNVERIFIED!]` / `[FAKE!]`),
+    runtime hijacks (`ELECTRON_RUN_AS_NODE=1` / `LD_PRELOAD` → `[HIJACK!]`), cleartext ports
+    (`:80` from Discord/Signal → `[CLEAR!:80]`), unexpected ports (`:4444` → `[PORT!:4444]`),
+    blocked LAN pivots (`[PIVOT!]` / `[LAN?]`), Threat-Intel hits (`[TI:C2!]` / `[TI:DROP!]`),
+    VPN bypasses (`[BYP]`), and non-profiled C2 beacons (`⏱`) break out individually at the
+    top of `CONNECTIONS`. Inspect live widget state anytime with `./local_setup.sh widget-diag`.
+  - **Ephemeral `UNCONN` UDP client suppression (`listenports.py`):** drops kernel ephemeral
+    UDP client sockets (`32768..60999`: QUIC, STUN/ICE, DNS, notification fetches) **only**
+    for provenance-verified, runtime-clean binaries. TCP `LISTEN` ports, non-ephemeral UDP
+    ports (`< 32768`), and any unverified or hijacked binary still alert immediately as
+    `ROGUE LISTENER`.
+- **`server` mode** (default on `--headless`, `--dev-server`, `--profile=minimal`,
+  `--no-apps` simple desktops, `install-shell.sh`, and `provision-server.sh`):
+  - **100% raw socket-by-socket visibility:** zero app folding and zero ephemeral UDP
+    filtering. On hardened servers (`/etc/dotfiles-hardened` + root-owned
+    `/etc/dotfiles/telemetry-mode` = `server`), `DOTFILES_TELEMETRY_MODE` and user files
+    cannot downgrade visibility to `workstation` (while workstations can always press `v`
+    in `sectop` or pass `--mode=server` to inspect 100% raw sockets live).
+
+### Local IP/CIDR Threat-Intelligence Engine (`threat_intel.py` + `dotfiles-threat-intel.timer`)
+
+Matches every active public connection (`netstat.py`) and inbound probe (`inbound_data.py`)
+100% locally against a pre-compiled index (`/var/lib/dotfiles/threat-intel/index.json`,
+root-owned `0644`, refreshed every 12 hours over HTTPS TLS 1.2+ by the hardened
+`dotfiles-threat-intel.timer` systemd unit — zero per-IP external API queries, zero browsing
+leakage):
+
+- **Tier 1 (`sev="bad"`, RED `⚠`, OSD alert + breaks out of app folding at bucket 0):**
+  local custom IOCs (`local-deny.conf` `[TI:IOC!]`), abuse.ch Feodo Tracker (`[TI:C2!]`),
+  Spamhaus DROP/DROPv6 (`[TI:DROP!]`), and Proofpoint Emerging Threats Block (`[TI:ET!]`).
+- **Tier 2 (`sev="warn"`, YELLOW `⚠`, breaks out of app folding + `RECENT ALERTS`):**
+  Emerging Threats Compromised IPs (`[TI:COMP]`), CINS Army (`[TI:CINS]`), and
+  Blocklist.de 48h active attackers (`[TI:SCAN]`).
+- **Tier 3 (Context):** Tor Bulk Exit List (`[TI:TOR]`) — annotates inbound probes and
+  non-browser outbound traffic.
+- **Anti-poisoning guards:** Rejects RFC1918/loopback/multicast/overbroad (`< /8` IPv4,
+  `< /19` IPv6) remote feed entries, protects core DNS resolvers (`1.1.1.1`, `9.9.9.9`,
+  `8.8.8.8`), and supports PAM/Policy-Seal-gated custom overrides via:
+  ```bash
+  ./local_setup.sh threat-intel status
+  ./local_setup.sh threat-intel update
+  ./local_setup.sh threat-intel lookup 162.243.103.246
+  ./local_setup.sh threat-intel deny  198.51.100.77
+  ./local_setup.sh threat-intel allow 198.51.100.77
+  ```
 
 ### HEALTH panel — `~/.config/conky/health.py`
 
-Thirty-eight checks total (the `CHECKS` list in `health.py`), including
+Forty checks total (the `CHECKS` list in `health.py`), including
 the full defense-in-depth security stack:
 
 | Check | What it tracks | Conky label |
 |---|---|---|
+| `check_threat_intel` | Verifies freshness & integrity of the local IP/CIDR Threat-Intelligence index (`/var/lib/dotfiles/threat-intel/index.json`, refreshed every 12 h by `dotfiles-threat-intel.timer`) used across `netstat.py` and `inbound_data.py`. | `threat intel` |
+| `check_proc_masquerade` | Scans live `/proc` processes via `proc_forensics.scan_process_masquerades()` to flag `exec -a` / `prctl(PR_SET_NAME)` process-name vs. `/proc/<pid>/exe` mismatches, fake kernel threads (`[SPOOF:KTHREAD!]`), desktop app impersonators (`[FAKE!]`), and protected daemon spoofs (`[SPOOF!]`). | `proc identity` |
 | `check_policy_seal` | Verifies the offline-passphrase Ed25519 signature (`/etc/dotfiles/policy.sig`) over live `critfile-hashes` of all 8 security policy/anchor files and checks `/etc/dotfiles/policy.pub` against `~/.local/state/dotfiles/policy-pubkey.fpr`. Flags unauthorized root edits or file deletions immediately as BAD. | `policy seal` |
 | `check_allowlist_ledger` | Verifies the root-owned append-only (`chattr +a`) HMAC-chained LAN & USB allowlist ledger (`/var/log/dotfiles/allowlist-ledger.jsonl`) and user high-water mirror; flags hit-and-run transient add+remove edits or rollbacks as BAD until `./local_setup.sh allowlist-ack`. | `allowlist log` |
 | `check_critical_file_drift` | sha256 of `/etc/passwd`, `/etc/shadow`, `/etc/sudoers`, every file under `/etc/sudoers.d/`, `/etc/pam.d/sudo`, `/etc/dotfiles/*`, `/etc/nftables.d/dotfiles-egress.nft`, `/etc/usbguard/rules.conf`, `~/.ssh/authorized_keys`, systemd unit files, `/etc/cron.d/` against a stored baseline. Any change is BAD. | `critical files` |

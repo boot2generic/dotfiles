@@ -30,6 +30,11 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+try:
+    import threat_intel as _ti
+except Exception:
+    _ti = None  # type: ignore
+
 C_OK   = "${color2}"
 C_WARN = "${color3}"
 C_BAD  = "${color5}"
@@ -334,9 +339,22 @@ def collect(state_dir: str | None = None, fixture_path: str | None = None) -> di
         else:
             kind, sev = "BLOCK", "warn"
 
+        ti_hit = _ti.lookup_ip(ip) if (_ti is not None and not is_lan) else None
+        if ti_hit is not None and int(ti_hit.get("tier", 3)) == 1:
+            sev = "bad"
+        ti_badge = str(ti_hit["badge"]) if ti_hit else ""
+        disp_kind = kind
+        if ti_badge:
+            short_tag = ti_badge.replace("[TI:", "[").replace("!]", "]")
+            disp_kind = f"{kind}{short_tag}"
+
         port_str = ",".join(str(p) for p in ports[:8]) + ("…" if len(ports) > 8 else "")
         scope = "LAN host" if is_lan else "External host"
-        detail_parts = [f"{scope} {ip} — {kind}"]
+        detail_parts = [f"{scope} {ip} — {disp_kind}"]
+        if ti_hit is not None:
+            detail_parts.append(
+                f"Threat intel: {ti_hit['badge']} {ti_hit['desc']} (matched {ti_hit['matched']})"
+            )
         if rec["hits"]:
             detail_parts.append(f"UFW blocked: {rec['hits']} pkt(s) on ports [{port_str or 'n/a'}]")
         if rec["ssh_hits"]:
@@ -348,7 +366,8 @@ def collect(state_dir: str | None = None, fixture_path: str | None = None) -> di
         sources.append({
             "ip": ip,
             "is_lan": is_lan,
-            "kind": kind,
+            "kind": disp_kind,
+            "threat_badge": ti_badge or None,
             "hits": tot,
             "ports": ports[:12],
             "ports_str": port_str,
@@ -373,11 +392,14 @@ def collect(state_dir: str | None = None, fixture_path: str | None = None) -> di
         ufw_tag = "UFW armed" if ufw_active else "LAN/SYN live"
         summary_text = f"  ● 0 probes (15m)  ·  ARP clean  ·  {ufw_tag}"
     else:
-        n_scans = sum(1 for s in sources if s["kind"] == "SCAN")
+        n_scans = sum(1 for s in sources if str(s.get("kind", "")).startswith("SCAN"))
         n_lan = sum(1 for s in sources if s["is_lan"])
+        n_ti = sum(1 for s in sources if s.get("threat_badge"))
         bits = [f"{len(sources)} source(s) (15m)"]
         if n_scans:
             bits.append(f"{n_scans} scan")
+        if n_ti:
+            bits.append(f"{n_ti} known-bad")
         if total_ssh:
             bits.append(f"{total_ssh} ssh-fail")
         if total_blocked:

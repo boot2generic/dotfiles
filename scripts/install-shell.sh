@@ -410,6 +410,18 @@ if [[ -f "$HOME/.config/conky/sectop.py" ]]; then
     ln -sf "$HOME/.config/conky/sectop.py" "$HOME/.local/bin/sectop"
     ln -sf "$HOME/.config/conky/sectop.py" "$HOME/.local/bin/secpanel"
     ok "  ~/.local/bin/sectop + secpanel (live SSH/tmux security console)"
+    # Shell-only / server installs default to 100% raw socket-by-socket visibility.
+    if [[ ! -f "$HOME/.config/dotfiles/telemetry-mode" ]]; then
+        mkdir -p "$HOME/.config/dotfiles"
+        printf 'server\n' > "$HOME/.config/dotfiles/telemetry-mode"
+        chmod 0644 "$HOME/.config/dotfiles/telemetry-mode" 2>/dev/null || true
+    fi
+    if [[ ! -f /etc/dotfiles/telemetry-mode ]] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        printf 'server\n' | sudo install -D -m 0644 -o root -g root /dev/stdin /etc/dotfiles/telemetry-mode 2>/dev/null || true
+    fi
+    if [[ ! -f /var/lib/dotfiles/threat-intel/index.json && ! -f "$HOME/.local/state/dotfiles/threat-intel/index.json" && -f "$HOME/.config/conky/threat_intel.py" ]]; then
+        /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc "$HOME/.config/conky/threat_intel.py" --update-user --quiet 2>/dev/null || true
+    fi
 fi
 if [[ -f "$REPO_DIR/config/plasma/securitypanel/auto_baseline.py" ]]; then
     install -m 0755 "$REPO_DIR/config/plasma/securitypanel/auto_baseline.py" \

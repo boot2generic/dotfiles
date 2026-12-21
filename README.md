@@ -45,11 +45,27 @@ path).
   `lockdown=integrity` (`enroll-mok`), expanded `auditd` rules, DoT, Tier-2 append-only
   seclog, and an interactive PAM + offline-passphrase Ed25519 Policy Seal gate (`policy-key`).
   [`readme/security.md`](readme/security.md) has the full threat model.
-- **37-check real-time security monitoring** — Plasma native `org.dotfiles.securitypanel`
-  widget, i3 Conky HUD + Polybar `security` pill + `Mod+Shift+s` `sectop` scratchpad,
+- **40-check real-time security monitoring** — Plasma native `org.dotfiles.securitypanel`
+  widget (with one-click `expand apps (N) ▾` / `collapse apps ▴` toggle and `./local_setup.sh widget-diag`),
+  i3 Conky HUD + Polybar `security` pill + `Mod+Shift+s` `sectop` scratchpad,
   and the `btop`-style **`sectop`** interactive terminal console over SSH / `tmux` on
-  headless servers. Tracks live inbound/outbound connections, Ed25519 Policy Seal,
-  critical-file/SUID/pkg/boot drift, reverse shells/pivots, USBGuard blocks, and `auditd` alerts.
+  headless servers. Supports two telemetry modes (`--telemetry-mode=workstation|server`,
+  switchable via `./local_setup.sh telemetry-mode` or `v` in `sectop`): **`workstation`**
+  profiles provenance-verified desktop apps (browsers, Discord, Signal, mail, editors —
+  verifying root-owned binaries, Type-2 `zstd` `/proc/self/fd/<N>` AppImages, and
+  kernel-inode-verified System Flatpaks) into clickable `✓ normal` drawers with known
+  local/LAN & `trusted-lan.conf` route awareness while hoisting anomalous ports,
+  cleartext, `[PIVOT!]` / `[LAN?]`, runtime hijacks, and process-name masquerades
+  (`exec -a` / `prctl(PR_SET_NAME)` / fake kernel threads → `[FAKE!]`, `[SPOOF!]`,
+  `[SPOOF:KTHREAD!]`) to the top in red/yellow; **`server`** (default for `--headless`,
+  `--dev-server`, `--profile=minimal`, `--no-apps` desktops, and
+  `install-shell.sh`/`provision-server.sh`) shows 100% raw sockets with zero app folding
+  or ephemeral UDP filtering. Includes a zero-leak local IP/CIDR Threat-Intelligence engine
+  (`./local_setup.sh threat-intel` — Feodo C2, Spamhaus DROP/DROPv6, Emerging Threats,
+  CINS Army, Blocklist.de, Tor Exits, + custom local IOCs) that matches all live
+  outbound/inbound IPs locally in `<6 ms` and breaks hits out of app folding.
+  Tracks live inbound/outbound connections, Ed25519 Policy Seal, critical-file/SUID/pkg/boot
+  drift, process-identity masquerades, reverse shells/pivots, USBGuard blocks, and `auditd` alerts.
 - **CLI counterparts** — `sectop`, `sbx` / `sbx-offline`, plus
   `scripts/{audit,dotfiles-doctor,policy-auth,egress-lan-ctl,usbguard-ctl,yubikey-pam,secureboot-mok,apps-cli,verify-pins,refresh-pins,refresh-keys}.sh`
   for SSH + cron use.
@@ -135,10 +151,12 @@ What each path supports, at a glance.  Rows are capabilities; cells are `✓` (s
 | **tmux + tpm + plugins** | ✓ | ✓ | ✓ | ✓ |
 | **neovim + lazy.nvim sync** | ✓ | ✓ | ✓ (`--no-nvim` opts out) | ✓ (`--no-nvim` opts out) |
 | **Validate phase (~50 checks)** | ✓ | ✓ | – | – |
-| **Harden / unharden** (narrow sudo + ufw + egress nft + AppArmor + USBGuard + lockdown + auditd + DoT) | ✓ | basic | – | – |
+| **Harden / unharden** (narrow sudo + ufw + egress nft + eBPF C2 guard + AppArmor + USBGuard + lockdown + auditd + DoT) | ✓ | basic | – | – |
+| **First-party zero-telemetry eBPF guard** (`dotfiles-ebpf-guard`, `SO_PEERCRED` + `TAMPER_SNIFF` anti-sniffing) | ✓ (`ebpf-status`) | ✗ | – | – |
 | **Step-up policy auth + Ed25519 Policy Seal** (`policy-auth.sh`, `chattr +i`, `policy-key`) | ✓ | ✗ | – | – |
 | **Hardware PAM U2F YubiKey `sudo`** (`yubikey-enroll` / `yubikey-enable`) | ✓ | ✗ | – | – |
-| **Bubblewrap `sbx` sandbox + `sectop` TUI console** | ✓ | ✗ | ✓ | ✓ |
+| **Bubblewrap `sbx` sandbox (`--hardened-malloc`) + `sectop` TUI console** | ✓ | ✗ | ✓ | ✓ |
+| **Automated regression suite & CI** (`tests/run-tests.sh`: `pytest` + `bats` + 7-gate audit) | ✓ | – | – | – |
 | **Headless / dev-server profiles** (`--profile=headless`, `--profile=dev-server`) | ✓ | ✗ | ✓ | ✓ |
 | **Laptop suspend + dock hooks** (chassis-gated; T14) | ✓ | ✗ | – | – |
 | **NVIDIA Wayland session env + explicit-sync** (NVIDIA-only) | ✓ (`--plasma`) | ✗ | – | – |

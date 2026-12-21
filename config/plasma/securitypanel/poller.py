@@ -850,6 +850,8 @@ def _cell_index(ts: float) -> int:
 
 
 _LAST_QMLCACHE_SWEEP = 0.0
+_LAST_PUBLISHED_TS = 0.0
+_LAST_PUBLISHED_CELL = -1
 
 
 def _prune_cells(data_dir: str, keep_from: int) -> None:
@@ -941,15 +943,30 @@ def _data_dir() -> str:
     return os.path.join(_runtime_dir(), "dotfiles")
 
 
+def _has_cached_health(state_dir: str) -> bool:
+    """True when aggregator.json already holds a cached health section."""
+    try:
+        with open(os.path.join(state_dir, "aggregator.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        return isinstance(data, dict) and isinstance(data.get("health"), dict)
+    except (OSError, ValueError):
+        return False
+
+
 def _tick_once(agg: str, state_dir: str, data_dir: str,
-               force_fast: bool = False, once: bool = False) -> bool:
+               force_fast: bool = False, once: bool = False,
+               fast_boot: bool = False,
+               wait_new_cell: bool = False) -> bool:
     """One publish tick. Returns True iff fresh files were written."""
+    global _LAST_PUBLISHED_TS, _LAST_PUBLISHED_CELL
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if force_fast:
         env["SECURITYPANEL_FORCE_FAST"] = "1"
     if once:
         env["SECURITYPANEL_ONCE"] = "1"
+    if fast_boot:
+        env["SECURITYPANEL_FAST_BOOT"] = "1"
     try:
         proc = subprocess.run(
             [sys.executable, "-I", "-B", "-X", "pycache_prefix=/dev/null/no-pyc", agg, state_dir],
@@ -987,6 +1004,31 @@ def _tick_once(agg: str, state_dir: str, data_dir: str,
              f"publish, keeping last good files")
         return False
 
+    raw_ts = doc.get("ts")
+    if not isinstance(raw_ts, (int, float)) or isinstance(raw_ts, bool):
+        _log("aggregator document has no numeric 'ts' — refusing to "
+             f"publish, keeping last good files")
+        return False
+
+    # After a cold fast-boot publish, ensure the full health-populated doc
+    # lands in a brand-new 5s cell so QQmlEngine's path-keyed component cache
+    # never masks it behind the fast-boot cell.
+    if wait_new_cell and _LAST_PUBLISHED_CELL >= 0:
+        cur_cell = _cell_index(time.time())
+        if cur_cell <= _LAST_PUBLISHED_CELL:
+            next_boundary = (_LAST_PUBLISHED_CELL + 1) * float(CELL_GRID_SECONDS) + 0.05
+            wait_s = next_boundary - time.time()
+            if 0.0 < wait_s <= float(CELL_GRID_SECONDS) + 0.5:
+                time.sleep(wait_s)
+
+    # Stamp publish wall-clock time AFTER collection completes so slow health
+    # ticks (10-20s on busy desktops) always publish to the live wall-clock
+    # cell rather than a stale pre-collection cell outside DataProvider's window.
+    pub_ts = time.time()
+    if pub_ts <= _LAST_PUBLISHED_TS:
+        pub_ts = _LAST_PUBLISHED_TS + 0.001
+    doc["ts"] = pub_ts
+
     try:
         json_text = json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False)
     except ValueError as e:
@@ -997,18 +1039,16 @@ def _tick_once(agg: str, state_dir: str, data_dir: str,
     qml_json = json_text.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     qml_text = ("import QtQuick\n"
                 f"QtObject {{ property var data: {qml_json}\n}}\n")
-    ts = doc.get("ts")
-    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
-        _log("aggregator document has no numeric 'ts' — refusing to "
-             f"publish, keeping last good files")
-        return False
-    cell = _cell_index(ts)
+    cell = _cell_index(pub_ts)
     cell_path = os.path.join(data_dir, WRAPPER_CELL_NAME.format(cell=cell))
     try:
         _atomic_write(os.path.join(data_dir, JSON_NAME), json_text + "\n")
         _atomic_write(os.path.join(data_dir, WRAPPER_STABLE_NAME), qml_text)
-        _atomic_write(cell_path, qml_text)
-        _prune_cells(data_dir, cell - 2)   # keep c{cell}, c{cell-1}, c{cell-2}
+        if cell != _LAST_PUBLISHED_CELL and not os.path.exists(cell_path):
+            _atomic_write(cell_path, qml_text)
+            _LAST_PUBLISHED_CELL = cell
+        _LAST_PUBLISHED_TS = pub_ts
+        _prune_cells(data_dir, cell - 6)   # keep c{cell}..c{cell-6} (~30s window)
     except OSError as e:
         _log(f"failed to write data files ({e!r}) — keeping last good")
         return False
@@ -1052,7 +1092,13 @@ def main(argv: list[str]) -> int:
     watcher = _EventWatcher(state_dir=state_dir)
     try:
         # Publish immediately on service start so widget never waits a full tick.
-        _tick_once(agg, state_dir, data_dir, force_fast=True)
+        # On a cold cache (no health yet), publish all fast sections in <0.35s first,
+        # then populate full 39-check health into the very next 5s cell.
+        if not _has_cached_health(state_dir):
+            _tick_once(agg, state_dir, data_dir, force_fast=True, fast_boot=True)
+            _tick_once(agg, state_dir, data_dir, force_fast=False, wait_new_cell=True)
+        else:
+            _tick_once(agg, state_dir, data_dir, force_fast=True)
         next_tick = time.monotonic() + TICK_SECONDS
         while True:
             sleep_left = max(0.05, next_tick - time.monotonic())

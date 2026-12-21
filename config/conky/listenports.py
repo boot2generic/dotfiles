@@ -124,6 +124,7 @@ _STATES = {"LISTEN", "UNCONN"}
 _SYSTEM_PATH_SUBSTRS = (
     "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/usr/lib/",
     "/usr/local/bin/", "/usr/local/sbin/", "/usr/share/librewolf/",
+    "/opt/", "/nix/store/",
     "/bin/", "/sbin/", "/lib/",
     "/snap/", "/var/lib/flatpak/",
 )
@@ -157,15 +158,16 @@ def _resolve_exe(pid: str) -> str:
         return "?"
 
 
-def _is_system_path(exe: str, mounts: dict[str, str] | None = None) -> bool:
-    """True if the exe is a live verified system binary or verified read-only
-    root-owned AppImage FUSE mount binary. A `(deleted)` suffix never counts."""
+def _is_system_path(exe: str, mounts: dict[str, str] | None = None, pid: str | None = None) -> bool:
+    """True if the exe is a live verified system binary, verified read-only
+    root-owned AppImage FUSE mount binary, or kernel-verified system Flatpak.
+    A `(deleted)` suffix never counts."""
     if not exe or exe == "?":
         return False
     if exe.endswith("(deleted)"):
         return False
     if _pf is not None:
-        return _pf.is_verified_system_or_appimage_exe(exe, mounts)
+        return _pf.is_verified_system_or_appimage_exe(exe, mounts, pid=pid)
     low = exe.lower()
     return any(low.startswith(s) for s in _SYSTEM_PATH_SUBSTRS)
 
@@ -230,16 +232,49 @@ def _shorten_exe(p: str) -> str:
     return "…" + p[-(_EXE_MAX - 1):]
 
 
-def collect(state_dir: str | None = None) -> list[dict]:
+def _classify_listener_exe(exe: str, pid: str | None, mounts: dict[str, str]) -> str:
+    """Classify a listener's executable provenance & runtime integrity.
+
+    Returns:
+      - `"ok"`       — verified system/root-AppImage binary with clean runtime
+                       (or `"?"` when unprivileged without sudo).
+      - `"upgraded"` — `(deleted)` binary under TRUSTED_SYSTEM_PREFIXES whose
+                       root-owned immutable replacement still exists on disk
+                       (benign post-apt/unattended-upgrades restart needed).
+      - `"bad"`      — unverified path, unlinked dropper, or runtime-hijacked
+                       binary (e.g. `LD_PRELOAD`/`LD_AUDIT`/`ELECTRON_RUN_AS_NODE`).
+    """
+    if not exe or exe == "?":
+        return "ok"
+    if exe.endswith(" (deleted)") or exe.endswith("(deleted)"):
+        clean_exe = exe[:-10] if exe.endswith(" (deleted)") else exe[:-9]
+        if _pf is not None:
+            if (
+                any(clean_exe.startswith(p) for p in _pf.TRUSTED_SYSTEM_PREFIXES)
+                and _pf.is_root_owned_immutable_bin(clean_exe)
+            ):
+                return "upgraded"
+        return "bad"
+    if not _is_system_path(exe, mounts, pid=pid):
+        return "bad"
+    if _pf is not None and pid is not None:
+        bname = os.path.basename(exe).lower()
+        cat = "browser" if bname in _pf.BROWSER_BIN_MAP else "server"
+        if _pf.is_pid_runtime_hijacked(pid, exe, mounts, category=cat):
+            return "bad"
+    return "ok"
+
+
+def collect(state_dir: str | None = None, mode: str | None = None) -> list[dict]:
     """Structured listener rows, port-ascending; [] when nothing is
     listening (or ss produced nothing).  Row fields:
         proto  "TCP" | "UDP" | "T+U" (merged, as conky shows it)
         port   int
         proc   comm (≤24) or "-"
         exe    full path readlink gave ("?" when unresolvable)
-        sev    "ok" (steady) | "warn" (★ new) | "bad" (⚠ rogue exe)
+        sev    "ok" (steady) | "warn" (★ new / ↻ upgraded) | "bad" (⚠ rogue exe)
         new    bool — inside the ★ alert window
-        marker " " | "★" | "⚠"
+        marker " " | "★" | "↻" | "⚠"
 
     Side effects (exactly the original's, in the same order):
     baseline load → current-keys build → stale-keys drop → baseline
@@ -250,25 +285,35 @@ def collect(state_dir: str | None = None) -> list[dict]:
 
     mounts = _pf.get_verified_appimage_mounts() if _pf else {}
     ephem_lo, ephem_hi = _ephemeral_port_range()
+    telemetry_mode = (
+        (_pf._normalize_telemetry_mode(mode) or _pf.get_telemetry_mode())
+        if _pf else (mode or "workstation")
+    )
 
-    def _is_suspect(exe: str) -> bool:
-        return exe != "?" and (exe.endswith("(deleted)") or not _is_system_path(exe, mounts))
+    def _is_suspect(exe: str, pid: str | None = None) -> bool:
+        return _classify_listener_exe(exe, pid, mounts) == "bad"
 
-    # Drop ephemeral UDP client UNCONN sockets opened by verified browsers
-    # (HTTP/3 QUIC, WebRTC STUN/ICE) so tab browsing does not flood LISTENING
-    # PORTS / RECENT ALERTS.  TCP listeners, low UDP ports (< ephem_lo), and
-    # unverified binaries (e.g. /tmp/zen) are NEVER filtered.
-    if _pf:
+    # In workstation mode, drop ephemeral UDP client UNCONN sockets
+    # (32768..60999: HTTP/3 QUIC, WebRTC STUN/ICE, DNS/mDNS, notification
+    # media fetches) opened by verified, runtime-clean system or root-AppImage
+    # binaries (Zen, Firefox, Discord, Signal, Thunderbird, KDE helpers, etc.).
+    # NEVER filtered:
+    #   • Any TCP LISTEN socket (regardless of port)
+    #   • Any non-ephemeral UDP port (< ephem_lo or > ephem_hi)
+    #   • Any unverified, unlinked-dropper, or runtime-hijacked binary
+    #   • Anything at all in `server` (raw) telemetry mode.
+    if telemetry_mode == "workstation" and _pf:
         filtered_udp = {}
         for port, entry in udp.items():
             proc, proto, exe, bind, pid = entry
             p_i = int(port)
-            if (
-                ephem_lo <= p_i <= ephem_hi
-                and pid is not None
-                and _pf.classify_browser_pid(pid, proc, mounts) is not None
-            ):
-                continue
+            if ephem_lo <= p_i <= ephem_hi:
+                if pid is not None and exe == "?" and not os.path.exists(f"/proc/{pid}"):
+                    continue
+                if pid is not None and _pf.is_verified_ephemeral_udp_client(pid, exe, mounts):
+                    continue
+                if _classify_listener_exe(exe, pid, mounts) == "upgraded":
+                    continue
             filtered_udp[port] = entry
         udp = filtered_udp
 
@@ -282,7 +327,7 @@ def collect(state_dir: str | None = None) -> list[dict]:
     for port, (proc, proto, exe, bind, pid) in tcp.items():
         if port in merged:
             u_proc, _u_proto, u_exe, u_bind, u_pid = merged[port]
-            if _is_suspect(u_exe) and not _is_suspect(exe):
+            if _is_suspect(u_exe, u_pid) and not _is_suspect(exe, pid):
                 merged[port] = [u_proc, "T+U", u_exe, u_bind, u_pid]
             else:
                 merged[port] = [proc, "T+U", exe, bind, pid]
@@ -357,24 +402,42 @@ def collect(state_dir: str | None = None) -> list[dict]:
                  and (seen.get(key, baseline_set_at) > baseline_set_at)
 
         exe_deleted = exe.endswith("(deleted)")
-        exe_suspect = _is_suspect(exe)
+        exe_cls = _classify_listener_exe(exe, pid, mounts)
+        id_chk = _pf.verify_process_identity(pid, proc, mounts) if (_pf and pid) else {"ok": True}
+        id_spoofed = not id_chk.get("ok", True)
+        exe_suspect = (exe_cls == "bad") or id_spoofed
+        proc_disp = proc
+        if id_spoofed:
+            badge_s = id_chk.get("badge") or "[SPOOF!]"
+            actual_b = id_chk.get("actual_base") or "?"
+            proc_disp = (
+                f"{badge_s}{proc}←{actual_b}"
+                if actual_b.lower() != proc.lower()
+                else f"{badge_s}{proc}"
+            )
         if exe_suspect:
             _suspect_listeners.append({"proto": proto, "port": port,
-                                       "proc": proc, "exe": exe,
-                                       "deleted": exe_deleted})
+                                       "proc": proc_disp, "exe": exe,
+                                       "deleted": exe_deleted,
+                                       "spoofed": id_spoofed})
+        extra_l = [f"bind: {bind}:{port} ({proto})" + (f"  pid={pid}" if pid else "")]
+        if id_spoofed and id_chk.get("reason"):
+            extra_l.append(f"identity: {id_chk['reason']}")
         if exe_suspect:
             marker, sev = ("★" if is_new else "⚠"), "bad"
+        elif exe_cls == "upgraded":
+            marker, sev = "↻", "warn"
+            extra_l.append("note: upgraded system binary on disk — restart service/app")
         elif is_new:
             marker, sev = "★", "warn"
         else:
             marker, sev = " ", "ok"
-        extra_l = [f"bind: {bind}:{port} ({proto})" + (f"  pid={pid}" if pid else "")]
         meta = _pf.describe_pid(pid, pf_cache) if (_pf and pid) else {}
         if exe and exe != "?" and not meta.get("exe"):
             meta["exe"] = exe
         detail_s = _pf.format_detail(meta, extra_l) if _pf else extra_l[0]
         cmd_s = f"sudo ss -tulpn 'sport = :{port}'"
-        rows.append({"proto": proto, "port": int(port), "proc": proc,
+        rows.append({"proto": proto, "port": int(port), "proc": proc_disp,
                      "exe": exe, "bind": bind, "sev": sev, "new": is_new,
                      "marker": marker, "detail": detail_s, "cmd": cmd_s})
 

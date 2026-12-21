@@ -373,6 +373,8 @@ _FIX_HINTS = {
     "hidden_pids":     "ls -l /proc/<pid>/{exe,cmdline} to identify the hidden PID",
     "rogue_listener":  "identify the process (sudo ss -tlnp); kill if you didn't start it",
     "netstat_beacon":  "inspect the remote IP + process; block/kill if unexpected",
+    "netstat_masquerade": "inspect /proc/<pid>/{exe,cmdline,comm}; process is spoofing its name on the network",
+    "proc_masquerade": "inspect /proc/<pid>/{exe,cmdline,comm}; process name/argv[0] does not match its binary",
     "supply_chain":    "run scripts/verify-pins.sh; then scripts/refresh-pins.sh --app <name>",
     "seclog_tamper":   "someone modified the security log — review the diff; investigate the host",
     "fsint":           "a monitored file was accessed — nothing legitimate should touch it. Check the logged actor (audit/open_now); when hardened: sudo ausearch --input-logs -i -k integrity -ts recent. Reset after investigating: python3 ~/.config/conky/integrity.py --reset",

@@ -66,6 +66,12 @@ profile dotfiles_zathura /usr/bin/zathura flags=(attach_disconnected) {
   deny /run/user/@{uid}/openssh_agent rwklmx,
   deny /run/user/@{uid}/pipewire-* rwklmx,
   deny /run/user/@{uid}/pulse/** rwklmx,
+  deny /run/user/@{uid}/dotfiles/** rwklmx,
+  deny /run/dotfiles-ebpf/** rwklmx,
+  deny /run/dotfiles-probe/** rwklmx,
+  deny /var/log/dotfiles/** rwklmx,
+  deny /var/lib/dotfiles/** rwklmx,
+  deny /etc/dotfiles/** rwklmx,
 
   # Explicitly deny planting persistence
   deny @{HOME}/.zshrc wlkmx,
@@ -157,6 +163,12 @@ profile dotfiles_mupdf /usr/bin/mupdf* flags=(attach_disconnected) {
   deny /run/user/@{uid}/openssh_agent rwklmx,
   deny /run/user/@{uid}/pipewire-* rwklmx,
   deny /run/user/@{uid}/pulse/** rwklmx,
+  deny /run/user/@{uid}/dotfiles/** rwklmx,
+  deny /run/dotfiles-ebpf/** rwklmx,
+  deny /run/dotfiles-probe/** rwklmx,
+  deny /var/log/dotfiles/** rwklmx,
+  deny /var/lib/dotfiles/** rwklmx,
+  deny /etc/dotfiles/** rwklmx,
 
   deny @{HOME}/.zshrc wlkmx,
   deny @{HOME}/.zshenv wlkmx,
@@ -245,6 +257,12 @@ profile dotfiles_okular /usr/bin/okular flags=(attach_disconnected) {
   deny /run/user/@{uid}/openssh_agent rwklmx,
   deny /run/user/@{uid}/pipewire-* rwklmx,
   deny /run/user/@{uid}/pulse/** rwklmx,
+  deny /run/user/@{uid}/dotfiles/** rwklmx,
+  deny /run/dotfiles-ebpf/** rwklmx,
+  deny /run/dotfiles-probe/** rwklmx,
+  deny /var/log/dotfiles/** rwklmx,
+  deny /var/lib/dotfiles/** rwklmx,
+  deny /etc/dotfiles/** rwklmx,
 
   deny @{HOME}/.zshrc wlkmx,
   deny @{HOME}/.zshenv wlkmx,

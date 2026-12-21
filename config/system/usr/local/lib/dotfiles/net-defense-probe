@@ -11,18 +11,83 @@ Security properties:
 """
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import ipaddress
 import json
+import lzma
 import os
 import re
+import socket
 import stat
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.pycache_prefix = "/dev/null/no-pyc"
 
 os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
 os.environ["LC_ALL"] = "C"
+
+_ROOT_FORENSICS_DIR = "/usr/local/lib/dotfiles/forensics"
+_ROOT_PF_MOD_PATH = os.path.join(_ROOT_FORENSICS_DIR, "proc_forensics.py")
+_ROOT_PF_CACHE: object | None = None
+_ROOT_PF_LOADED = False
+
+
+def _is_root_dir_chain_safe(path: str) -> bool:
+    """Verify path and every ancestor directory up to / is root-owned and not group/world-writable."""
+    try:
+        cur = os.path.abspath(path)
+        for _ in range(32):
+            st = os.lstat(cur)
+            if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+                return False
+            if cur == "/":
+                return True
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        return False
+    except OSError:
+        return False
+
+
+def _load_verified_root_proc_forensics(mod_path: str = _ROOT_PF_MOD_PATH):
+    """Load root-owned non-writable `/usr/local/lib/dotfiles/forensics/proc_forensics.py`
+    so `net-defense-probe` shares a single source of truth with `proc_forensics.py`
+    without ever importing from user-writable or repo paths."""
+    global _ROOT_PF_CACHE, _ROOT_PF_LOADED
+    if mod_path == _ROOT_PF_MOD_PATH and _ROOT_PF_LOADED:
+        return _ROOT_PF_CACHE
+    try:
+        st = os.lstat(mod_path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            if mod_path == _ROOT_PF_MOD_PATH:
+                _ROOT_PF_LOADED = True
+            return None
+        if not _is_root_dir_chain_safe(os.path.dirname(mod_path)):
+            if mod_path == _ROOT_PF_MOD_PATH:
+                _ROOT_PF_LOADED = True
+            return None
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_dotfiles_root_pf", mod_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if mod_path == _ROOT_PF_MOD_PATH:
+            _ROOT_PF_CACHE = mod
+            _ROOT_PF_LOADED = True
+        return mod
+    except Exception:
+        if mod_path == _ROOT_PF_MOD_PATH:
+            _ROOT_PF_LOADED = True
+        return None
 
 _UFW_SRC_RE = re.compile(r"\bSRC=([^\s]+)")
 _UFW_DST_RE = re.compile(r"\bDST=([^\s]+)")
@@ -227,20 +292,93 @@ def _is_verified_seclog_helper_event(ev: dict) -> bool:
 _TRUSTED_APPIMAGE_DIRS = ("/usr/local/bin/", "/opt/", "/usr/bin/")
 
 
+_GROUP_POLICY_CACHE: tuple[bool, int | None] | None = None
+
+
+def _load_group_policy() -> tuple[bool, int | None]:
+    global _GROUP_POLICY_CACHE
+    if _GROUP_POLICY_CACHE is not None:
+        return _GROUP_POLICY_CACHE
+    gid0_clean = True
+    nixbld_gid: int | None = None
+    try:
+        with open("/etc/group", encoding="utf-8", errors="ignore") as gf:
+            for ln in gf:
+                parts = ln.strip().split(":")
+                if len(parts) < 4:
+                    continue
+                gname, _, gid_s, members_s = parts[0], parts[1], parts[2], parts[3]
+                if not gid_s.isdigit():
+                    continue
+                gid_i = int(gid_s)
+                members = [m.strip() for m in members_s.split(",") if m.strip()]
+                if gid_i == 0:
+                    if any(m != "root" for m in members):
+                        gid0_clean = False
+                elif gname == "nixbld":
+                    if all(m.startswith("nixbld") for m in members):
+                        nixbld_gid = gid_i
+    except OSError:
+        gid0_clean = False
+        nixbld_gid = None
+    _GROUP_POLICY_CACHE = (gid0_clean, nixbld_gid)
+    return _GROUP_POLICY_CACHE
+
+
+def _group_write_safe_for_root(gid: int, path_s: str, mode: int) -> bool:
+    if (mode & 0o002) != 0:
+        return False
+    if (mode & 0o020) == 0:
+        return True
+    gid0_clean, nixbld_gid = _load_group_policy()
+    if gid == 0 and gid0_clean:
+        return True
+    if (
+        path_s == "/nix/store"
+        and stat.S_ISDIR(mode)
+        and (mode & stat.S_ISVTX) != 0
+        and nixbld_gid is not None
+        and gid == nixbld_gid
+    ):
+        return True
+    return False
+
+
+def _is_root_owned_immutable_path(path_s: str) -> bool:
+    if not path_s or not path_s.startswith("/") or ".." in path_s.split("/"):
+        return False
+    try:
+        real = os.path.realpath(path_s)
+        if not real or not real.startswith("/"):
+            return False
+        st = os.stat(real)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or not _group_write_safe_for_root(st.st_gid, real, st.st_mode):
+            return False
+        cur = os.path.dirname(real)
+        seen: set[str] = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            pst = os.stat(cur)
+            if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != 0 or not _group_write_safe_for_root(pst.st_gid, cur, pst.st_mode):
+                return False
+            if cur == "/":
+                return True
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        return False
+    except OSError:
+        return False
+
+
 def _is_root_owned_appimage(path: str) -> bool:
     clean = path[:-10] if path.endswith(" (deleted)") else path
     if not clean.lower().endswith(".appimage"):
         return False
     if not any(clean.startswith(d) for d in _TRUSTED_APPIMAGE_DIRS):
         return False
-    try:
-        st = os.stat(clean)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
-            return False
-        pst = os.stat(os.path.dirname(clean))
-        return pst.st_uid == 0 and (pst.st_mode & 0o022) == 0
-    except OSError:
-        return False
+    return _is_root_owned_immutable_path(clean)
 
 
 _LINKER_HIJACK_VARS = (
@@ -264,51 +402,155 @@ _LINKER_HIJACK_VARS = (
     b"RUBYOPT=",
 )
 
-_APPIMAGE_RUNTIME_CACHE: dict[tuple[str, int, int], bytes] = {}
+_APPIMAGE_RUNTIME_CACHE: dict[tuple[str, int, int, int], tuple[bytes, frozenset[str]]] = {}
+_ZSTD_LIB: ctypes.CDLL | None = None
+_ZSTD_INIT = False
 
 
-def _memfd_matches_appimage_runtime(pid_s: str | int, appimage_path: str) -> bool:
-    """Cryptographically/byte-identically verify that `/proc/<pid>/exe` (the
-    `/memfd:squashfuse*` ELF) is verbatim embedded inside the runtime prefix
-    (before SquashFS `hsqs`) of the root-owned `.AppImage` binary on disk."""
+def _get_zstd() -> ctypes.CDLL | None:
+    global _ZSTD_LIB, _ZSTD_INIT
+    if _ZSTD_INIT:
+        return _ZSTD_LIB
+    _ZSTD_INIT = True
     try:
-        with open(f"/proc/{pid_s}/exe", "rb") as ef:
-            memfd_bytes = ef.read(4 * 1024 * 1024 + 1)
-    except OSError:
-        return False
-    if len(memfd_bytes) < 4096 or len(memfd_bytes) > 4 * 1024 * 1024 or not memfd_bytes.startswith(b"\x7fELF"):
-        return False
+        lib = ctypes.CDLL("libzstd.so.1")
+        lib.ZSTD_findFrameCompressedSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.ZSTD_findFrameCompressedSize.restype = ctypes.c_size_t
+        lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        lib.ZSTD_decompress.restype = ctypes.c_size_t
+        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_isError.restype = ctypes.c_uint
+        _ZSTD_LIB = lib
+    except Exception:
+        _ZSTD_LIB = None
+    return _ZSTD_LIB
+
+
+def _extract_squashfuse_offset(tokens: list[str]) -> int:
+    for tok in tokens:
+        for seg in tok.split(","):
+            seg = seg.strip()
+            if seg.startswith("offset="):
+                val = seg.split("=", 1)[1].strip()
+                if val.isdigit():
+                    off = int(val)
+                    if 4096 <= off <= 16 * 1024 * 1024:
+                        return off
+    return 0
+
+
+def _extract_embedded_appimage_elf_hashes(
+    appimage_path: str,
+    prefix_limit: int = 0,
+) -> tuple[bytes, frozenset[str]] | None:
     try:
         st = os.stat(appimage_path)
-        key = (appimage_path, st.st_mtime_ns, st.st_size)
-        prefix = _APPIMAGE_RUNTIME_CACHE.get(key)
-        if prefix is None:
-            with open(appimage_path, "rb") as af:
-                chunk = af.read(4 * 1024 * 1024)
-            sq_off = chunk.find(b"hsqs")
-            prefix = chunk[:sq_off] if sq_off > 0 else chunk
-            if len(_APPIMAGE_RUNTIME_CACHE) > 16:
-                _APPIMAGE_RUNTIME_CACHE.clear()
-            _APPIMAGE_RUNTIME_CACHE[key] = prefix
+    except OSError:
+        return None
+    eff_limit = prefix_limit if 4096 <= prefix_limit <= 16 * 1024 * 1024 else min(st.st_size, 4 * 1024 * 1024)
+    key = (appimage_path, st.st_mtime_ns, st.st_size, eff_limit)
+    cached = _APPIMAGE_RUNTIME_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        with open(appimage_path, "rb") as af:
+            prefix = af.read(eff_limit)
+    except OSError:
+        return None
+    hashes: set[str] = set()
+    max_decomp = 8 * 1024 * 1024
+
+    zstd = _get_zstd()
+    if zstd is not None:
+        z_magic = b"\x28\xb5\x2f\xfd"
+        pos = 0
+        hits = 0
+        while hits < 24:
+            idx = prefix.find(z_magic, pos)
+            if idx < 0:
+                break
+            pos = idx + 4
+            hits += 1
+            rem = prefix[idx:]
+            if len(rem) < 16:
+                continue
+            try:
+                src_buf = (ctypes.c_char * len(rem)).from_buffer_copy(rem)
+                csz = zstd.ZSTD_findFrameCompressedSize(src_buf, len(rem))
+                if zstd.ZSTD_isError(csz) or csz < 16 or csz > len(rem):
+                    continue
+                out_buf = ctypes.create_string_buffer(max_decomp)
+                dsz = zstd.ZSTD_decompress(out_buf, max_decomp, src_buf, csz)
+                if not zstd.ZSTD_isError(dsz) and 4096 <= dsz <= max_decomp:
+                    raw = out_buf.raw[:dsz]
+                    if raw.startswith(b"\x7fELF"):
+                        hashes.add(hashlib.sha256(raw).hexdigest())
+            except Exception:
+                continue
+
+    pos = 0
+    hits = 0
+    while hits < 12:
+        idx = prefix.find(b"\x1f\x8b\x08", pos)
+        if idx < 0:
+            break
+        pos = idx + 3
+        hits += 1
+        try:
+            dc = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            raw = dc.decompress(prefix[idx:], max_decomp + 1)
+            if 4096 <= len(raw) <= max_decomp and raw.startswith(b"\x7fELF"):
+                hashes.add(hashlib.sha256(raw).hexdigest())
+        except Exception:
+            continue
+
+    pos = 0
+    hits = 0
+    while hits < 8:
+        idx = prefix.find(b"\xfd7zXZ\x00", pos)
+        if idx < 0:
+            break
+        pos = idx + 6
+        hits += 1
+        try:
+            dc_xz = lzma.LZMADecompressor()
+            raw = dc_xz.decompress(prefix[idx:], max_length=max_decomp + 1)
+            if 4096 <= len(raw) <= max_decomp and raw.startswith(b"\x7fELF"):
+                hashes.add(hashlib.sha256(raw).hexdigest())
+        except Exception:
+            continue
+
+    res = (prefix, frozenset(hashes))
+    if len(_APPIMAGE_RUNTIME_CACHE) > 16:
+        _APPIMAGE_RUNTIME_CACHE.clear()
+    _APPIMAGE_RUNTIME_CACHE[key] = res
+    return res
+
+
+def _memfd_matches_appimage_runtime(pid_s: str | int, appimage_path: str, prefix_limit: int = 0) -> bool:
+    """Cryptographically/byte-identically verify that `/proc/<pid>/exe` (the
+    `/memfd:squashfuse*` ELF) is embedded (raw or zstd/gzip/xz-compressed)
+    inside the runtime prefix of the root-owned `.AppImage` binary on disk."""
+    try:
+        with open(f"/proc/{pid_s}/exe", "rb") as ef:
+            memfd_bytes = ef.read(8 * 1024 * 1024 + 1)
     except OSError:
         return False
+    if len(memfd_bytes) < 4096 or len(memfd_bytes) > 8 * 1024 * 1024 or not memfd_bytes.startswith(b"\x7fELF"):
+        return False
+    extracted = _extract_embedded_appimage_elf_hashes(appimage_path, prefix_limit=prefix_limit)
+    if extracted is None:
+        return False
+    prefix, hashes = extracted
+    if hashlib.sha256(memfd_bytes).hexdigest() in hashes:
+        return True
     return memfd_bytes in prefix
 
 _SMAPS_HDR_RE = re.compile(r"^[0-9a-f]+-[0-9a-f]+\s+(\S+)\s+\S+\s+([0-9a-f]+):([0-9a-f]+)\s+(\d+)(?:\s+(.*))?$")
 
 
 def _is_root_owned_exec_file(path_s: str) -> bool:
-    if not path_s.startswith("/") or ".." in path_s.split("/"):
-        return False
-    try:
-        real = os.path.realpath(path_s)
-        st = os.stat(real)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
-            return False
-        pst = os.stat(os.path.dirname(real))
-        return pst.st_uid == 0 and (pst.st_mode & 0o022) == 0
-    except OSError:
-        return False
+    return _is_root_owned_immutable_path(path_s)
 
 
 def _proc_runtime_compromised(pid_s: str | int, *, allow_memfd_squashfuse: bool = False) -> bool:
@@ -548,11 +790,115 @@ def _payload_children_bound_to_dev(
     return matched_any
 
 
+def _is_systemd_subreaper_ppid(ppid: int) -> bool:
+    if ppid == 1:
+        return True
+    try:
+        pexe = os.readlink(f"/proc/{ppid}/exe")
+        pclean = pexe[:-10] if pexe.endswith(" (deleted)") else pexe
+        if pclean and os.path.realpath(pclean).endswith("/systemd"):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _any_live_payload_bound_to_dev(
+    daemon_pid: int,
+    mp_cand: str,
+    want_dev: tuple[int, int],
+) -> bool:
+    prefix = mp_cand + "/"
+    matched_any = False
+    try:
+        for ent in os.scandir("/proc"):
+            if not ent.name.isdigit():
+                continue
+            tpid = int(ent.name)
+            if tpid == daemon_pid:
+                continue
+            try:
+                texe = os.readlink(os.path.join(ent.path, "exe"))
+            except OSError:
+                continue
+            if texe.endswith(" (deleted)"):
+                texe = texe[:-10]
+            if not texe.startswith(prefix):
+                continue
+            try:
+                maps_txt = Path(os.path.join(ent.path, "maps")).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for ln in maps_txt.splitlines():
+                m = _SMAPS_HDR_RE.match(ln)
+                if not m or "x" not in m.group(1):
+                    continue
+                p = (m.group(5) or "").strip()
+                if p.endswith(" (deleted)"):
+                    p = p[:-10]
+                if not p.startswith(prefix):
+                    continue
+                v_dev = (int(m.group(2), 16), int(m.group(3), 16))
+                if v_dev != want_dev:
+                    return False
+                matched_any = True
+    except OSError:
+        return False
+    return matched_any
+
+
+def _tokens_reference_appimage(
+    tokens: list[str],
+    appimage_path: str,
+    appimage_fds: set[int],
+    pid_s: str | int,
+) -> bool:
+    if not tokens or not appimage_path:
+        return False
+    if appimage_path in tokens:
+        return True
+    for fd_n in appimage_fds:
+        if (
+            f"/proc/self/fd/{fd_n}" in tokens
+            or f"/dev/fd/{fd_n}" in tokens
+            or f"/proc/{pid_s}/fd/{fd_n}" in tokens
+        ):
+            return True
+    try:
+        ap_real = os.path.realpath(appimage_path)
+    except OSError:
+        ap_real = appimage_path
+    for tok in tokens:
+        if tok.startswith("/") and not tok.startswith(("/proc/", "/dev/fd/")):
+            try:
+                if os.path.realpath(tok) == ap_real:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def _verified_appimage_state() -> tuple[dict[str, str], dict[str, list[int]], dict[str, list[int]]]:
     """Return `(verified_mounts, verified_daemons, verified_mount_devs)` for active
     `/tmp/.mount_*` FUSE mounts verified via /proc/self/mountinfo (`ro`, `fuse*`,
     `0:<minor>`, `user_id=<uid>`) + a live verified AppImage FUSE daemon + live
-    payload child device binding (defeats lazy-unmount + remount and root EACCES)."""
+    payload child device binding (defeats lazy-unmount + remount and root EACCES).
+    Delegates to verified root-owned `/usr/local/lib/dotfiles/forensics/proc_forensics.py`
+    when installed so forensics logic never drifts."""
+    root_pf = _load_verified_root_proc_forensics()
+    if root_pf is not None and hasattr(root_pf, "_collect_verified_appimage_state"):
+        try:
+            mounts, daemons, devs = root_pf._collect_verified_appimage_state()
+            return (
+                dict(mounts),
+                {
+                    "ok": sorted(daemons.get("ok", set())),
+                    "stale": sorted(daemons.get("stale", set())),
+                },
+                {mp: [int(maj), int(mnr)] for mp, (maj, mnr) in devs.items()},
+            )
+        except Exception:
+            pass
     candidates = _parse_mountinfo_fuse_candidates()
     if not candidates:
         return {}, {"ok": [], "stale": []}, {}
@@ -571,6 +917,7 @@ def _verified_appimage_state() -> tuple[dict[str, str], dict[str, list[int]], di
     verified_mounts: dict[str, str] = {}
     verified_devs: dict[str, list[int]] = {}
     daemons_ok: list[int] = []
+    daemons_stale: list[int] = []
     try:
         for entry in os.scandir("/proc"):
             if not entry.name.isdigit():
@@ -578,6 +925,9 @@ def _verified_appimage_state() -> tuple[dict[str, str], dict[str, list[int]], di
             pid_s = entry.name
             has_fuse = False
             appimage_path = ""
+            appimage_fds: set[int] = set()
+            has_live_fd = False
+            has_deleted_root_fd = False
             extra_high_fd = False
             try:
                 for fd_ent in os.scandir(os.path.join(entry.path, "fd")):
@@ -590,17 +940,41 @@ def _verified_appimage_state() -> tuple[dict[str, str], dict[str, list[int]], di
                         continue
                     if tgt == "/dev/fuse":
                         has_fuse = True
-                    elif _is_root_owned_appimage(tgt):
-                        tc = tgt[:-10] if tgt.endswith(" (deleted)") else tgt
-                        if not appimage_path:
-                            appimage_path = tc
-                        elif appimage_path != tc:
+                    else:
+                        was_del = tgt.endswith(" (deleted)")
+                        tc = tgt[:-10] if was_del else tgt
+                        trusted_ap = _is_root_owned_appimage(tgt)
+                        if (
+                            not trusted_ap
+                            and was_del
+                            and tc.lower().endswith(".appimage")
+                            and any(tc.startswith(d) for d in _TRUSTED_APPIMAGE_DIRS)
+                        ):
+                            try:
+                                fst = os.stat(fd_ent.path)
+                                trusted_ap = stat.S_ISREG(fst.st_mode) and fst.st_uid == 0 and (fst.st_mode & 0o022) == 0
+                            except OSError:
+                                trusted_ap = False
+                        if trusted_ap:
+                            if not appimage_path:
+                                appimage_path = tc
+                            elif appimage_path != tc:
+                                extra_high_fd = True
+                            appimage_fds.add(fd_num)
+                            if was_del:
+                                try:
+                                    fst = os.stat(fd_ent.path)
+                                    if stat.S_ISREG(fst.st_mode) and fst.st_uid == 0 and (fst.st_mode & 0o022) == 0:
+                                        has_deleted_root_fd = True
+                                except OSError:
+                                    pass
+                            else:
+                                has_live_fd = True
+                        elif fd_num >= 3 and not tgt.startswith(("/memfd:squashfuse", "memfd:squashfuse")):
                             extra_high_fd = True
-                    elif fd_num >= 3 and not tgt.startswith(("/memfd:squashfuse", "memfd:squashfuse")):
-                        extra_high_fd = True
             except OSError:
                 continue
-            if not (has_fuse and appimage_path):
+            if not (has_fuse and appimage_path and (has_live_fd or has_deleted_root_fd)):
                 continue
 
             try:
@@ -617,55 +991,97 @@ def _verified_appimage_state() -> tuple[dict[str, str], dict[str, list[int]], di
                 continue
             daemon_clean = daemon_exe[:-10] if daemon_exe.endswith(" (deleted)") else daemon_exe
             ppid = _read_ppid(pid_s)
-            if ppid <= 1:
+            if ppid < 1:
                 continue
+            mp_cand = next((t for t in tokens if t in candidates), "")
+            if not mp_cand:
+                continue
+            cand_info = candidates.get(mp_cand)
+            if cand_info is None:
+                continue
+            dev_maj, dev_min, mount_uid = cand_info
             try:
-                pexe = os.readlink(f"/proc/{ppid}/exe")
+                if os.stat(entry.path).st_uid != mount_uid:
+                    continue
             except OSError:
                 continue
-            pclean = pexe[:-10] if pexe.endswith(" (deleted)") else pexe
 
             is_memfd_sq = daemon_exe.startswith(("/memfd:squashfuse", "memfd:squashfuse"))
-            is_sq_helper = False
-            if is_memfd_sq:
-                is_sq_helper = _memfd_matches_appimage_runtime(pid_s, appimage_path)
-            elif daemon_clean in ("/usr/bin/squashfuse", "/usr/bin/squashfuse_ll") and appimage_path in tokens[:-1]:
-                try:
-                    st = os.stat(daemon_clean)
-                    if stat.S_ISREG(st.st_mode) and st.st_uid == 0 and (st.st_mode & 0o022) == 0:
-                        is_sq_helper = True
-                except OSError:
-                    pass
-            if not is_sq_helper:
-                continue
-            if not (
-                pclean == appimage_path
-                and _is_root_owned_appimage(pclean)
-                and not _proc_runtime_compromised(pid_s, allow_memfd_squashfuse=is_memfd_sq)
-                and not _proc_runtime_compromised(ppid, allow_memfd_squashfuse=False)
-            ):
+            ref_ok = _tokens_reference_appimage(tokens, appimage_path, appimage_fds, pid_s)
+            if not has_live_fd:
+                # Upgraded-on-disk lingering AppImage FUSE daemon: verify unlinked
+                # root-owned inode directly and record as stale (never active mount).
+                if (
+                    is_memfd_sq
+                    and ref_ok
+                    and appimage_fds
+                    and _is_systemd_subreaper_ppid(ppid)
+                    and not children_map.get(int(pid_s))
+                    and _memfd_matches_appimage_runtime(
+                        pid_s,
+                        f"/proc/{pid_s}/fd/{min(appimage_fds)}",
+                        prefix_limit=_extract_squashfuse_offset(tokens),
+                    )
+                    and not _proc_runtime_compromised(pid_s, allow_memfd_squashfuse=True)
+                ):
+                    daemons_stale.append(int(pid_s))
                 continue
 
-            mp_cand = tokens[-1]
-            cand_info = candidates.get(mp_cand)
-            if cand_info is not None:
-                dev_maj, dev_min, mount_uid = cand_info
+            is_sq_helper = False
+            if is_memfd_sq:
+                is_sq_helper = (
+                    ref_ok
+                    and _memfd_matches_appimage_runtime(
+                        pid_s, appimage_path, prefix_limit=_extract_squashfuse_offset(tokens)
+                    )
+                )
+            elif daemon_clean in ("/usr/bin/squashfuse", "/usr/bin/squashfuse_ll") and ref_ok:
+                if _is_root_owned_immutable_path(daemon_clean):
+                    is_sq_helper = True
+            if not is_sq_helper:
+                continue
+            if _proc_runtime_compromised(pid_s, allow_memfd_squashfuse=is_memfd_sq):
+                continue
+
+            pclean = ""
+            if ppid > 1:
                 try:
-                    if os.stat(entry.path).st_uid != mount_uid:
-                        continue
+                    pexe = os.readlink(f"/proc/{ppid}/exe")
+                    pclean = pexe[:-10] if pexe.endswith(" (deleted)") else pexe
                 except OSError:
+                    pclean = ""
+
+            p_matches_ap = False
+            if pclean:
+                if pclean == appimage_path:
+                    p_matches_ap = True
+                else:
+                    try:
+                        p_matches_ap = os.path.realpath(pclean) == os.path.realpath(appimage_path)
+                    except OSError:
+                        p_matches_ap = False
+
+            if p_matches_ap and _is_root_owned_appimage(pclean):
+                if _proc_runtime_compromised(ppid, allow_memfd_squashfuse=False):
                     continue
-                if not _payload_children_bound_to_dev(
+                bound = _payload_children_bound_to_dev(
                     ppid, int(pid_s), mp_cand, (dev_maj, dev_min), children_map
-                ):
+                ) or _any_live_payload_bound_to_dev(int(pid_s), mp_cand, (dev_maj, dev_min))
+                if not bound:
                     continue
-                verified_mounts[mp_cand] = appimage_path
-                verified_devs[mp_cand] = [dev_maj, dev_min]
-                if is_memfd_sq:
-                    daemons_ok.append(int(pid_s))
+            elif _is_systemd_subreaper_ppid(ppid):
+                if not _any_live_payload_bound_to_dev(int(pid_s), mp_cand, (dev_maj, dev_min)):
+                    continue
+            else:
+                continue
+
+            verified_mounts[mp_cand] = appimage_path
+            verified_devs[mp_cand] = [dev_maj, dev_min]
+            if is_memfd_sq:
+                daemons_ok.append(int(pid_s))
     except OSError:
         pass
-    return verified_mounts, {"ok": sorted(set(daemons_ok)), "stale": []}, verified_devs
+    return verified_mounts, {"ok": sorted(set(daemons_ok)), "stale": sorted(set(daemons_stale))}, verified_devs
 
 
 def _parse_audit_alerts(
@@ -1188,6 +1604,90 @@ def _collect_allowlists_ledger() -> dict | None:
         return None
 
 
+def _probe_ebpf_guard(sock_path: str = "/run/dotfiles-ebpf/events.sock") -> dict:
+    """Query first-party `dotfiles-ebpf-guard` over its SO_PEERCRED-protected AF_UNIX socket."""
+    if not os.path.exists(sock_path):
+        return {}
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.2)
+    try:
+        s.connect(sock_path)
+        chunks: list[bytes] = []
+        total = 0
+        while total < 131072:
+            buf = s.recv(8192)
+            if not buf:
+                break
+            chunks.append(buf)
+            total += len(buf)
+        if not chunks:
+            return {}
+        obj = json.loads(b"".join(chunks).decode("utf-8", "replace"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _read_trusted_lan_cidrs() -> list[str]:
+    """Read root-owned /etc/dotfiles/trusted-lan.conf (even when hardened to 0600 root:root)."""
+    out: list[str] = []
+    try:
+        fd = os.open("/etc/dotfiles/trusted-lan.conf", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return out
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            return out
+        with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as fh:
+            fd = -1
+            for raw in fh:
+                tok = raw.split("#", 1)[0].strip()
+                if not tok:
+                    continue
+                try:
+                    out.append(str(ipaddress.ip_network(tok, strict=False)))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return out[:64]
+
+
+def _read_usb_allowlist_vids() -> list[str]:
+    """Read root-owned /etc/dotfiles/usb-allowlist.conf (even when hardened to 0600 root:root)."""
+    out: list[str] = []
+    try:
+        fd = os.open("/etc/dotfiles/usb-allowlist.conf", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return out
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            return out
+        with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as fh:
+            fd = -1
+            for raw in fh:
+                parts = raw.split("#", 1)[0].strip().lower().split()
+                tok = parts[0] if parts else ""
+                if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", tok):
+                    out.append(tok)
+    except OSError:
+        pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return sorted(set(out))[:128]
+
+
 def main() -> int:
     if len(sys.argv) > 1:
         sys.stderr.write("net-defense-probe takes no arguments\n")
@@ -1208,6 +1708,9 @@ def main() -> int:
         "audit_alerts": _collect_audit_alerts(appimage_mount_devs),
         "tampered_collectors": _verify_collector_hashes(),
         "allowlists": _collect_allowlists_ledger(),
+        "ebpf": _probe_ebpf_guard(),
+        "trusted_lan_cidrs": _read_trusted_lan_cidrs(),
+        "usb_allowlist_vids": _read_usb_allowlist_vids(),
         "verified_appimage_mounts": appimage_mounts,
         "verified_appimage_daemons": appimage_daemons,
         "verified_appimage_mount_devs": appimage_mount_devs,

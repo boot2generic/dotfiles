@@ -1,0 +1,29 @@
+[Unit]
+Description=Dotfiles First-Party Zero-Telemetry eBPF Event Collector & Outbound C2 Guard
+After=local-fs.target network-pre.target
+Before=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/dotfiles/ebpf-guard.env
+ExecStart=/usr/local/lib/dotfiles/dotfiles-ebpf-guard --enforce --owner-uid=${DOTFILES_OWNER_UID} --owner-gid=${DOTFILES_OWNER_GID}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+
+# Zero outbound telemetry by kernel enforcement: daemon cannot open IPv4/IPv6 sockets
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectControlGroups=no
+RuntimeDirectory=dotfiles-ebpf
+RuntimeDirectoryMode=0710
+
+[Install]
+WantedBy=multi-user.target

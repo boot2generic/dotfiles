@@ -87,6 +87,7 @@
 # egress, USBGuard, PAM sudo, AppArmor viewer policy, Ed25519 seal, or logs.
 -w /etc/dotfiles -p wa -k policy_tamper
 -w /etc/dotfiles-hardened -p wa -k policy_tamper
+-w /run/dotfiles-ebpf -p wa -k policy_tamper
 -w /etc/nftables.d -p wa -k policy_tamper
 -w /etc/usbguard -p wa -k policy_tamper
 -w /etc/pam.d/sudo -p wa -k policy_tamper

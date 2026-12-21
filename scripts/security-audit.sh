@@ -789,6 +789,145 @@ def gate_privilege_boundaries() -> None:
         if "_is_kde_internal_screencast" not in cap_t or "_KDE_SCREENCAST_TRUSTED_EXES" not in cap_t:
             findings.append(f"{rel_cap} missing provenance-verified _is_kde_internal_screencast helper")
 
+    # 2ag. Telemetry mode anti-downgrade, full ancestor walk on root binaries, and
+    # provenance-gated App Traffic Profiling (unverified/hijacked binaries never fold)
+    for tok in ("get_telemetry_mode", "hardened_server_pin", "DESKTOP_APP_PROFILES", "evaluate_app_conn", "is_pid_runtime_hijacked"):
+        if tok not in pf_txt:
+            findings.append(f"proc_forensics.py missing required symbol: {tok}")
+    try:
+        sys.path.insert(0, str(repo / "config/conky"))
+        import proc_forensics as _pfmod  # type: ignore
+        assert _pfmod.is_root_owned_immutable_bin("/usr/bin/python3") is True
+        assert _pfmod.is_root_owned_immutable_bin("/tmp/nonexistent-bin") is False
+        ok_unv, badge_unv, _ = _pfmod.evaluate_app_conn(
+            {"status": "unverified", "app": "discord", "exe": "/tmp/Discord"},
+            "TCP", "→ OUT", "443", True, False,
+        )
+        assert (ok_unv is False and badge_unv == "[UNVERIFIED!]"), f"unverified app folded: {(ok_unv, badge_unv)}"
+        ok_hij, badge_hij, _ = _pfmod.evaluate_app_conn(
+            {"status": "hijacked", "app": "discord", "exe": "/opt/Discord/Discord", "reason": "ELECTRON_RUN_AS_NODE"},
+            "TCP", "→ OUT", "443", True, False,
+        )
+        assert (ok_hij is False and badge_hij == "[HIJACK!]"), f"hijacked app folded: {(ok_hij, badge_hij)}"
+        ok_clr, badge_clr, _ = _pfmod.evaluate_app_conn(
+            {
+                "status": "verified", "app": "signal-desktop", "category": "chat",
+                "profile_label": "TLS/TURN:443",
+                "tcp_ports": frozenset({443, 3478, 5349}),
+                "udp_ports": frozenset({443, 3478, 5349, 10000}),
+                "udp_ranges": (),
+            },
+            "TCP", "→ OUT", "80", True, False,
+        )
+        assert (ok_clr is False and badge_clr == "[CLEAR!:80]"), f"signal cleartext :80 folded: {(ok_clr, badge_clr)}"
+    except Exception as exc:
+        findings.append(f"proc_forensics provenance/app-profile self-check failed: {exc}")
+    finally:
+        if sys.path and sys.path[0] == str(repo / "config/conky"):
+            sys.path.pop(0)
+
+    # 2ah. Local Threat-Intelligence engine isolation & anti-poisoning invariants
+    ti_py = repo / "config/conky/threat_intel.py"
+    ti_upd = repo / "config/system/usr/local/lib/dotfiles/threat-intel-update"
+    if not ti_py.is_file() or not ti_upd.is_file():
+        findings.append("missing threat_intel.py or root threat-intel-update helper")
+    else:
+        ti_txt = ti_py.read_text(encoding="utf-8", errors="ignore")
+        tiu_txt = ti_upd.read_text(encoding="utf-8", errors="ignore")
+        for tok in ("_HTTPSOnlyRedirectHandler", "TLSv1_2", "hardened_lock", "pycache_prefix"):
+            if tok not in ti_txt:
+                findings.append(f"threat_intel.py missing required security guard: {tok}")
+        if "_verify_root_module" not in tiu_txt or "/usr/local/lib/dotfiles/forensics" not in tiu_txt:
+            findings.append("threat-intel-update must verify root forensics module and never import user paths")
+        try:
+            import ipaddress as _ipmod
+            sys.path.insert(0, str(repo / "config/conky"))
+            import threat_intel as _timod  # type: ignore
+            assert _timod.validate_network(_ipmod.ip_network("0.0.0.0/0"), allow_doc=False) is False
+            assert _timod.validate_network(_ipmod.ip_network("192.168.0.0/16"), allow_doc=False) is False
+            assert _timod.validate_network(_ipmod.ip_network("127.0.0.1/32"), allow_doc=False) is False
+            assert _timod.validate_network(_ipmod.ip_network("162.243.103.246/32"), allow_doc=False) is True
+            idx_doc = _timod.compile_index_dict(
+                {"feodo": [_ipmod.ip_network("1.1.1.1/32"), _ipmod.ip_network("162.243.103.246/32")]},
+                feeds_ok=1, feeds_total=1,
+            )
+            assert "1.1.1.1" not in idx_doc["exact"], "core DNS resolver 1.1.1.1 must never be flagged"
+            assert "162.243.103.246" in idx_doc["exact"]
+        except Exception as exc:
+            findings.append(f"threat_intel anti-poisoning self-check failed: {exc}")
+        finally:
+            if sys.path and sys.path[0] == str(repo / "config/conky"):
+                sys.path.pop(0)
+
+    # 2ai. Known local/LAN rule awareness + Process-name vs. binary identity anti-masquerading
+    for tok in ("get_local_network_policy", "evaluate_local_peer", "verify_process_identity", "scan_process_masquerades", "_extract_embedded_appimage_elf_hashes", "_tokens_reference_appimage"):
+        if tok not in pf_txt:
+            findings.append(f"proc_forensics.py missing required anti-masquerade/local-LAN symbol: {tok}")
+    for tok in ("_extract_embedded_appimage_elf_hashes", "_tokens_reference_appimage"):
+        if tok not in ndp_txt:
+            findings.append(f"net-defense-probe missing type2-runtime AppImage verification symbol: {tok}")
+    try:
+        import ipaddress as _ip2
+        sys.path.insert(0, str(repo / "config/conky"))
+        import proc_forensics as _pf2  # type: ignore
+        _pol = {
+            "gateways": frozenset({_ip2.ip_address("192.168.1.1")}),
+            "dns": frozenset({_ip2.ip_address("192.168.1.1")}),
+            "onlink_nets": (_ip2.ip_network("192.168.1.0/24"),),
+            "vm_bridge_nets": (_ip2.ip_network("192.168.122.0/24"),),
+            "trusted_nets": (_ip2.ip_network("10.99.88.0/24"),),
+        }
+        _zen = {
+            "status": "verified", "app": "zen", "category": "browser",
+            "profile_label": "HTTPS/QUIC:443",
+            "tcp_ports": frozenset({80, 443, 3478, 5349}),
+            "udp_ports": frozenset({443, 3478, 5349, 19302}),
+            "udp_ranges": (),
+        }
+        assert _pf2.evaluate_app_conn(_zen, "TCP", "→ OUT", "443", False, True, rip="192.168.1.1", local_policy=_pol) == (True, None, None)
+        assert _pf2.evaluate_app_conn(_zen, "TCP", "→ OUT", "53", False, True, rip="192.168.1.1", local_policy=_pol) == (True, None, None)
+        assert _pf2.evaluate_app_conn(_zen, "TCP", "→ OUT", "8006", False, True, rip="192.168.1.10", local_policy=_pol) == (True, None, None)
+        assert _pf2.evaluate_app_conn(_zen, "TCP", "→ OUT", "8096", False, True, rip="192.168.1.25", local_policy=_pol) == (True, None, None)
+        assert _pf2.evaluate_app_conn(_zen, "TCP", "→ OUT", "445", False, True, rip="192.168.1.50", local_policy=_pol)[:2] == (False, "[PIVOT!]")
+        assert _pf2.evaluate_app_conn(_zen, "TCP", "→ OUT", "22", False, True, rip="192.168.1.25", local_policy=_pol)[:2] == (False, "[PIVOT!]")
+        assert _pf2.evaluate_app_conn(_zen, "TCP", "→ OUT", "443", False, True, rip="10.50.60.70", local_policy=_pol)[:2] == (False, "[LAN?]")
+        _zen_full = dict(_zen, tcp_ports=_pf2.DESKTOP_APP_PROFILES["zen"][2], udp_ports=_pf2.DESKTOP_APP_PROFILES["zen"][3], udp_ranges=_pf2.DESKTOP_APP_PROFILES["zen"][4])
+        assert _pf2.evaluate_app_conn(_zen_full, "TCP", "→ OUT", "8443", True, False, rip="93.184.216.34", local_policy=_pol) == (True, None, None)
+        assert _pf2.evaluate_app_conn(_zen_full, "UDP", "→ OUT", "51234", True, False, rip="93.184.216.34", local_policy=_pol) == (True, None, None)
+        assert _pf2.evaluate_app_conn(_zen_full, "TCP", "→ OUT", "4444", True, False, rip="93.184.216.34", local_policy=_pol)[:2] == (False, "[PORT!:4444]")
+        assert _pf2.verify_process_identity(None, _test_proc={"comm": "[kworker/0:1]", "argv": ["[kworker/0:1]"], "exe": "/tmp/x", "is_verified_exe": False})["badge"] == "[SPOOF:KTHREAD!]"
+        assert _pf2.verify_process_identity(None, _test_proc={"comm": "zen", "argv": ["zen"], "exe": "/usr/bin/python3.13", "is_verified_exe": True})["badge"] == "[FAKE!]"
+        assert _pf2.verify_process_identity(None, _test_proc={"comm": "sshd", "argv": ["/usr/sbin/sshd"], "exe": "/tmp/implant", "is_verified_exe": False})["badge"] == "[SPOOF!]"
+        assert _pf2.verify_process_identity(None, _test_proc={"comm": "python3", "argv": ["/usr/bin/curl"], "exe": "/usr/bin/python3.13", "is_verified_exe": True, "argv0_is_other_elf": True})["badge"] == "[SPOOF!]"
+        assert _pf2.verify_process_identity(None, _test_proc={"comm": "zen", "argv": ["/tmp/.mount_zen/zen"], "exe": "/tmp/.mount_zen/zen", "is_verified_exe": True})["ok"] is True
+        assert _pf2._tokens_reference_appimage(["squashfuse", "/proc/self/fd/4", "/tmp/.mount_zen"], "/usr/local/bin/zen-browser.AppImage", {3, 4}, 147726) is True
+        assert _pf2._tokens_reference_appimage(["squashfuse", "/proc/self/fd/9", "/tmp/.mount_zen"], "/usr/local/bin/zen-browser.AppImage", {3, 4}, 147726) is False
+        assert "/usr/share/" in _pf2.TRUSTED_SYSTEM_PREFIXES
+        assert _pf2._group_write_safe_for_root(0, "/usr/share/discord", 0o40775) is True
+        assert _pf2._group_write_safe_for_root(1000, "/usr/share/discord", 0o40775) is False
+        assert _pf2._group_write_safe_for_root(0, "/usr/share/discord", 0o40777) is False
+        assert _pf2._is_verified_flatpak_exe(os.getpid(), "/app/extra/discord/Discord") is False
+    except Exception as exc:
+        findings.append(f"proc_forensics local-LAN / anti-masquerade self-check failed: {exc}")
+    finally:
+        if sys.path and sys.path[0] == str(repo / "config/conky"):
+            sys.path.pop(0)
+
+    # 2aj. First-party zero-telemetry eBPF guard + anti-sniffing stream + root forensics delegation
+    ebpf_c = repo / "config/system/usr/local/lib/dotfiles/dotfiles-ebpf-guard.c"
+    ebpf_svc = repo / "config/system/etc/systemd/system/dotfiles-ebpf-guard.service"
+    if not ebpf_c.is_file() or not ebpf_svc.is_file():
+        findings.append("missing dotfiles-ebpf-guard.c or dotfiles-ebpf-guard.service")
+    else:
+        ec_txt = ebpf_c.read_text(encoding="utf-8", errors="ignore")
+        es_txt = ebpf_svc.read_text(encoding="utf-8", errors="ignore")
+        if "SO_PEERCRED" not in ec_txt or "TAMPER_SNIFF" not in ec_txt:
+            findings.append("dotfiles-ebpf-guard.c missing SO_PEERCRED or TAMPER_SNIFF anti-sniffing tripwire")
+        if "RestrictAddressFamilies=AF_UNIX" not in es_txt:
+            findings.append("dotfiles-ebpf-guard.service must enforce RestrictAddressFamilies=AF_UNIX (zero telemetry)")
+    if "_load_verified_root_proc_forensics" not in ndp_txt:
+        findings.append("net-defense-probe missing _load_verified_root_proc_forensics shared delegation")
+
     record("2. Privilege-Boundary Static Invariants", len(findings) == 0,
            "all 6 boundary invariants verified" if not findings else f"{len(findings)} violation(s)",
            findings[:25])
@@ -867,18 +1006,28 @@ def gate_supply_chain() -> None:
             if re.search(r"\b(?:curl|wget)\b.*\|\s*(?:sudo\s+)?(?:sh|bash)\b", ln):
                 findings.append(f"unverified curl|sh pipeline: {sh.relative_to(repo)}:{idx}")
 
-    # Check Generic-OS CI workflows for SHA-pinned actions and explicit permissions
-    if gen_os and (gen_os / ".github/workflows").is_dir():
-        for wf in sorted((gen_os / ".github/workflows").glob("*.yml")):
-            wtxt = wf.read_text(encoding="utf-8", errors="ignore")
-            if "permissions:" not in wtxt:
-                findings.append(f"CI workflow missing top-level permissions: {wf.name}")
-            for idx, ln in enumerate(wtxt.splitlines(), 1):
-                m = re.search(r"uses:\s*([^\s#]+)", ln)
-                if m and "@" in m.group(1):
-                    ref = m.group(1).split("@", 1)[1]
-                    if not re.fullmatch(r"[0-9a-f]{40}", ref):
-                        findings.append(f"CI action not pinned to 40-hex commit SHA: {wf.name}:{idx} ({m.group(1)})")
+    # Check dotfiles & Generic-OS CI workflows for SHA-pinned actions and explicit permissions
+    wf_roots = [repo]
+    if gen_os and gen_os != repo:
+        wf_roots.append(gen_os)
+    seen_wfs: set[Path] = set()
+    for wroot in wf_roots:
+        wf_dir = wroot / ".github/workflows"
+        if wf_dir.is_dir():
+            for wf in sorted(wf_dir.glob("*.yml")):
+                wf_res = wf.resolve()
+                if wf_res in seen_wfs:
+                    continue
+                seen_wfs.add(wf_res)
+                wtxt = wf.read_text(encoding="utf-8", errors="ignore")
+                if "permissions:" not in wtxt:
+                    findings.append(f"CI workflow missing top-level permissions: {wroot.name}/{wf.name}")
+                for idx, ln in enumerate(wtxt.splitlines(), 1):
+                    m = re.search(r"uses:\s*([^\s#]+)", ln)
+                    if m and "@" in m.group(1):
+                        ref = m.group(1).split("@", 1)[1]
+                        if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                            findings.append(f"CI action not pinned to 40-hex commit SHA: {wroot.name}/{wf.name}:{idx} ({m.group(1)})")
 
     record("4. Supply-Chain & CI Invariants", len(findings) == 0,
            "pins + apps.toml + CI SHA pins verified" if not findings else f"{len(findings)} issue(s)",
@@ -942,6 +1091,7 @@ def gate_syntax_static() -> None:
             findings.append(f"shell syntax error in {sf}: {r.stdout.strip()[:160]}")
 
     rot_c = repo / "config/system/usr/local/lib/dotfiles/dotfiles-seclog-rotate.c"
+    ebpf_c2 = repo / "config/system/usr/local/lib/dotfiles/dotfiles-ebpf-guard.c"
     gcc_bin = shutil.which("gcc")
     if rot_c.is_file() and gcc_bin:
         r = subprocess.run(
@@ -950,6 +1100,20 @@ def gate_syntax_static() -> None:
         )
         if r.returncode != 0:
             findings.append(f"C compile error in {rot_c.name}: {r.stdout.strip()[:160]}")
+    if ebpf_c2.is_file() and gcc_bin:
+        import tempfile as _tf
+        with _tf.TemporaryDirectory(prefix="dotfiles-audit-ebpf-") as _td:
+            _out_bin = os.path.join(_td, "dotfiles-ebpf-guard")
+            r = subprocess.run(
+                [gcc_bin, "-O2", "-Wall", "-Wextra", "-Werror", "-fPIE", "-pie", "-Wl,-z,relro,-z,now", str(ebpf_c2), "-o", _out_bin],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            if r.returncode != 0:
+                findings.append(f"C compile error in {ebpf_c2.name}: {r.stdout.strip()[:160]}")
+            else:
+                r_st = subprocess.run([_out_bin, "--selftest"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+                if r_st.returncode != 0:
+                    findings.append(f"dotfiles-ebpf-guard --selftest failed: {r_st.stderr.strip()[:160]}")
 
     aa = repo / "config/system/etc/apparmor.d/dotfiles-sandboxed-viewers"
     aa_parser = shutil.which("apparmor_parser") or ("/usr/sbin/apparmor_parser" if os.path.isfile("/usr/sbin/apparmor_parser") else None)

@@ -31,6 +31,7 @@ RW_HOME=0
 ALLOW_X11=0
 ALLOW_AUDIO=0
 ALLOW_GIT_HOOKS=0
+HARDENED_MALLOC=0
 PROFILE="cli"
 ALLOW_WRITES=()
 RO_FILES=()
@@ -44,6 +45,7 @@ while [[ $# -gt 0 ]]; do
     --allow-x11)       ALLOW_X11=1; shift ;;
     --allow-audio)     ALLOW_AUDIO=1; shift ;;
     --allow-git-hooks) ALLOW_GIT_HOOKS=1; shift ;;
+    --hardened-malloc) HARDENED_MALLOC=1; shift ;;
     --profile=*)       PROFILE="${1#--profile=}"; shift ;;
     --allow-write)     ALLOW_WRITES+=("${2:-}"); shift 2 ;;
     --ro-file)         RO_FILES+=("${2:-}"); shift 2 ;;
@@ -525,6 +527,11 @@ MASK_DIRS=(
   "$HOME/.local/share/plasma_notes"
   "$HOME/.local/state/zsh"
   "$HOME/.local/state/dotfiles"
+  "/etc/dotfiles"
+  "/run/dotfiles-ebpf"
+  "/run/dotfiles-probe"
+  "/var/log/dotfiles"
+  "/var/lib/dotfiles"
 )
 if [[ "$PROFILE" != "browser" ]]; then
   MASK_DIRS+=(
@@ -1069,7 +1076,7 @@ done
 # $HOME, symlinked secret dirs inside $HOME, --allow-write roots, and /opt.
 declare -A _MASKED_DIRS=()
 for d in "${MASK_DIRS[@]}"; do
-  if (( RW_HOME )) && [[ "$d" != "$HOME/.config/"* && "$d" != "$HOME/.local/"* ]]; then
+  if (( RW_HOME )) && [[ "$d" == "$HOME"/* && "$d" != "$HOME/.config/"* && "$d" != "$HOME/.local/"* ]]; then
     # Top-level secret dir in ephemeral tmpfs $HOME: mount empty RO tmpfs in RAM
     if [[ -z "${_MASKED_DIRS[$d]+x}" ]]; then
       _MASKED_DIRS["$d"]=1
@@ -1124,6 +1131,22 @@ for f in "${MASK_FILES[@]}"; do
     fi
   fi
 done
+
+if (( HARDENED_MALLOC )); then
+  ARGS+=(--setenv GLIBC_TUNABLES "glibc.malloc.check=3:glibc.malloc.perturb=165")
+  for _hm_lib in \
+    /usr/local/lib/libhardened_malloc.so \
+    /usr/lib/x86_64-linux-gnu/libhardened_malloc.so \
+    /usr/lib/x86_64-linux-gnu/libhardened_malloc-light.so; do
+    if [[ -f "$_hm_lib" && ! -L "$_hm_lib" ]]; then
+      _hm_st="$(stat -c '%u %a' "$_hm_lib" 2>/dev/null || true)"
+      if [[ "$_hm_st" == "0 644" || "$_hm_st" == "0 755" || "$_hm_st" == "0 444" || "$_hm_st" == "0 555" ]]; then
+        ARGS+=(--setenv LD_PRELOAD "$_hm_lib")
+        break
+      fi
+    fi
+  done
+fi
 
 if (( NO_NET )); then
   ARGS+=(--unshare-net)

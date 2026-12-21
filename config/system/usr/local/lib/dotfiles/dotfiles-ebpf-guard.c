@@ -1,0 +1,1806 @@
+/*
+ * dotfiles-ebpf-guard.c — First-party, zero-telemetry Linux eBPF event
+ * collector, synchronous kernel outbound C2 guard, and anti-sniffing
+ * AF_UNIX telemetry stream server.
+ *
+ * Design & security invariants:
+ *   1. ZERO external dependencies (compiles with gcc -O2 -Wall -Wextra -Werror
+ *      -fPIE -pie -Wl,-z,relro,-z,now against standard <linux/bpf.h>).
+ *   2. ZERO outbound network capability — never opens AF_INET/AF_INET6 sockets;
+ *      hardened systemd unit restricts RestrictAddressFamilies=AF_UNIX.
+ *   3. Kernel eBPF hooks (attached to cgroupv2 /sys/fs/cgroup & raw tracepoint):
+ *      - cgroup/connect4 & cgroup/connect6 (BPF_PROG_TYPE_CGROUP_SOCK_ADDR):
+ *        synchronously observes EVERY outbound IPv4/IPv6 connect() (including
+ *        sub-millisecond ephemeral beacons) and drops Tier-1 C2 / local-deny
+ *        prefixes in-kernel (-EPERM) via BPF_MAP_TYPE_LPM_TRIE before a single
+ *        TCP SYN or UDP packet leaves the host.
+ *      - raw_tracepoint/sched_process_exec: observes EVERY execve()/execveat()
+ *        system-wide into a 256 KiB BPF_MAP_TYPE_RINGBUF so short-lived
+ *        staging binaries in /tmp, /dev/shm, or /var/tmp cannot vanish between
+ *        userspace /proc polls.
+ *   4. Anti-sniffing / anti-piggybacking AF_UNIX socket (/run/dotfiles-ebpf/events.sock):
+ *      - Enforces SO_PEERCRED + TracerPid==0 + clean /proc/<pid>/environ +
+ *        root-owned /proc/<pid>/exe + in-process FIPS 180-4 SHA-256 verification
+ *        of the peer script against root-owned immutable
+ *        /etc/dotfiles/collector-hashes.sha256 BEFORE sending a single byte.
+ *      - Active Sniffer Tripwire: any unauthorized peer receives 0 bytes,
+ *        immediate close(), and triggers a persistent TAMPER_SNIFF alert
+ *        surfaced immediately on the security panel and root security log.
+ */
+
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <linux/bpf.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef BPF_RINGBUF_BUSY_BIT
+#define BPF_RINGBUF_BUSY_BIT    (1U << 31)
+#endif
+#ifndef BPF_RINGBUF_DISCARD_BIT
+#define BPF_RINGBUF_DISCARD_BIT (1U << 30)
+#endif
+#ifndef BPF_RINGBUF_HDR_SZ
+#define BPF_RINGBUF_HDR_SZ      8U
+#endif
+
+/* ── Default system paths ──────────────────────────────────────────────── */
+#define DEFAULT_SOCK_DIR        "/run/dotfiles-ebpf"
+#define DEFAULT_SOCK_PATH       "/run/dotfiles-ebpf/events.sock"
+#define DEFAULT_CGROUP_PATH     "/sys/fs/cgroup"
+#define DEFAULT_COLLECTOR_HASH  "/etc/dotfiles/collector-hashes.sha256"
+#define DEFAULT_THREAT_JSON     "/var/lib/dotfiles/threat-intel/index.json"
+#define DEFAULT_LOCAL_DENY      "/var/lib/dotfiles/threat-intel/local-deny.conf"
+#define DEFAULT_LOCAL_ALLOW     "/var/lib/dotfiles/threat-intel/local-allow.conf"
+#define ROOT_NET_DEFENSE_PROBE  "/usr/local/lib/dotfiles/net-defense-probe"
+#define ROOT_EBPF_GUARD_BIN     "/usr/local/lib/dotfiles/dotfiles-ebpf-guard"
+
+/* ── Event kinds & ring capacities ─────────────────────────────────────── */
+#define EV_KIND_CONNECT4  1
+#define EV_KIND_CONNECT6  2
+#define EV_KIND_EXEC      3
+
+#define MAX_RECENT_CONNS  128
+#define MAX_RECENT_BLOCKS  64
+#define MAX_RECENT_EXECS   64
+#define MAX_SNIFF_ALERTS   32
+#define MAX_IOC_ENTRIES 65536
+#define MAX_ALLOW_ENTRIES 1024
+
+struct ebpf_event {
+    uint64_t ts_ns;
+    uint32_t pid;
+    uint32_t uid;
+    uint16_t dport;
+    uint8_t  kind;
+    uint8_t  blocked;
+    uint8_t  proto;
+    uint8_t  _pad[3];
+    uint8_t  dst[16];
+    char     comm[16];
+    uint64_t _rsv;
+};
+
+struct lpm_v4_key {
+    uint32_t prefixlen;
+    uint8_t  data[4];
+};
+
+struct lpm_v6_key {
+    uint32_t prefixlen;
+    uint8_t  data[16];
+};
+
+struct conn_rec {
+    time_t   ts;
+    uint32_t pid;
+    uint32_t uid;
+    uint16_t dport;
+    uint8_t  family;
+    uint8_t  proto;
+    uint8_t  blocked;
+    char     dst[INET6_ADDRSTRLEN];
+    char     comm[16];
+    char     exe[192];
+};
+
+struct exec_rec {
+    time_t   ts;
+    uint32_t pid;
+    uint32_t uid;
+    char     comm[16];
+    char     exe[192];
+};
+
+struct sniff_rec {
+    time_t   ts;
+    uint32_t pid;
+    uint32_t uid;
+    char     comm[16];
+    char     exe[192];
+    char     reason[96];
+};
+
+struct guard_state {
+    bool     active;
+    bool     enforce;
+    bool     hooks_connect4;
+    bool     hooks_connect6;
+    bool     hooks_exec;
+    uid_t    owner_uid;
+    gid_t    owner_gid;
+    char     collector_hash_path[PATH_MAX];
+    char     threat_json_path[PATH_MAX];
+    char     local_deny_path[PATH_MAX];
+    char     local_allow_path[PATH_MAX];
+    bool     selftest_allow_nonroot_exe;
+
+    int      rb_fd;
+    int      lpm_v4_fd;
+    int      lpm_v6_fd;
+    int      cfg_fd;
+    int      prog_c4_fd;
+    int      prog_c6_fd;
+    int      prog_exec_fd;
+    int      tp_exec_fd;
+    int      cgroup_fd;
+
+    size_t   page_sz;
+    size_t   ring_sz;
+    void    *rb_cons_map;
+    void    *rb_prod_map;
+
+    uint32_t ioc_v4_count;
+    uint32_t ioc_v6_count;
+    uint64_t connects_total;
+    uint64_t execs_total;
+    uint64_t blocked_total;
+    uint64_t sniff_total;
+
+    struct conn_rec  recent_conns[MAX_RECENT_CONNS];
+    size_t           recent_conns_head;
+    size_t           recent_conns_count;
+
+    struct conn_rec  recent_blocks[MAX_RECENT_BLOCKS];
+    size_t           recent_blocks_head;
+    size_t           recent_blocks_count;
+
+    struct exec_rec  recent_execs[MAX_RECENT_EXECS];
+    size_t           recent_execs_head;
+    size_t           recent_execs_count;
+
+    struct sniff_rec sniff_alerts[MAX_SNIFF_ALERTS];
+    size_t           sniff_head;
+    size_t           sniff_count;
+};
+
+static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_reload = 0;
+
+static void on_sigterm(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static void on_sighup(int sig) {
+    (void)sig;
+    g_reload = 1;
+}
+
+/* ── Compact FIPS 180-4 SHA-256 (in-process, zero external binaries) ───── */
+struct sha256_ctx {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t  data[64];
+    size_t   datalen;
+};
+
+static const uint32_t SHA256_K[64] = {
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
+    0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+    0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+    0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+    0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+    0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
+    0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
+    0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+    0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+};
+
+static inline uint32_t rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+static void sha256_transform(struct sha256_ctx *ctx, const uint8_t data[64]) {
+    uint32_t m[64];
+    for (int i = 0; i < 16; ++i) {
+        m[i] = ((uint32_t)data[i * 4] << 24) |
+               ((uint32_t)data[i * 4 + 1] << 16) |
+               ((uint32_t)data[i * 4 + 2] << 8) |
+               ((uint32_t)data[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+        uint32_t s0 = rotr32(m[i - 15], 7) ^ rotr32(m[i - 15], 18) ^ (m[i - 15] >> 3);
+        uint32_t s1 = rotr32(m[i - 2], 17) ^ rotr32(m[i - 2], 19) ^ (m[i - 2] >> 10);
+        m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+    }
+    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
+    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
+    for (int i = 0; i < 64; ++i) {
+        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + SHA256_K[i] + m[i];
+        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void sha256_init(struct sha256_ctx *ctx) {
+    ctx->datalen = 0;
+    ctx->bitlen = 0;
+    ctx->state[0] = 0x6a09e667U; ctx->state[1] = 0xbb67ae85U;
+    ctx->state[2] = 0x3c6ef372U; ctx->state[3] = 0xa54ff53aU;
+    ctx->state[4] = 0x510e527fU; ctx->state[5] = 0x9b05688cU;
+    ctx->state[6] = 0x1f83d9abU; ctx->state[7] = 0x5be0cd19U;
+}
+
+static void sha256_update(struct sha256_ctx *ctx, const uint8_t *buf, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        ctx->data[ctx->datalen++] = buf[i];
+        if (ctx->datalen == 64) {
+            sha256_transform(ctx, ctx->data);
+            ctx->bitlen += 512;
+            ctx->datalen = 0;
+        }
+    }
+}
+
+static void sha256_final_hex(struct sha256_ctx *ctx, char out_hex[65]) {
+    size_t i = ctx->datalen;
+    ctx->bitlen += (uint64_t)ctx->datalen * 8ULL;
+    ctx->data[i++] = 0x80;
+    if (i > 56) {
+        while (i < 64) ctx->data[i++] = 0x00;
+        sha256_transform(ctx, ctx->data);
+        i = 0;
+    }
+    while (i < 56) ctx->data[i++] = 0x00;
+    for (int j = 0; j < 8; ++j) {
+        ctx->data[63 - j] = (uint8_t)((ctx->bitlen >> (j * 8)) & 0xffU);
+    }
+    sha256_transform(ctx, ctx->data);
+    static const char hex[] = "0123456789abcdef";
+    for (int j = 0; j < 8; ++j) {
+        uint32_t v = ctx->state[j];
+        out_hex[j * 8 + 0] = hex[(v >> 28) & 0xfU];
+        out_hex[j * 8 + 1] = hex[(v >> 24) & 0xfU];
+        out_hex[j * 8 + 2] = hex[(v >> 20) & 0xfU];
+        out_hex[j * 8 + 3] = hex[(v >> 16) & 0xfU];
+        out_hex[j * 8 + 4] = hex[(v >> 12) & 0xfU];
+        out_hex[j * 8 + 5] = hex[(v >> 8) & 0xfU];
+        out_hex[j * 8 + 6] = hex[(v >> 4) & 0xfU];
+        out_hex[j * 8 + 7] = hex[v & 0xfU];
+    }
+    out_hex[64] = '\0';
+}
+
+static int sha256_file_nofollow(const char *path, char out_hex[65]) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    struct sha256_ctx ctx;
+    sha256_init(&ctx);
+    uint8_t buf[16384];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        sha256_update(&ctx, buf, (size_t)n);
+    }
+    close(fd);
+    if (n < 0) return -1;
+    sha256_final_hex(&ctx, out_hex);
+    return 0;
+}
+
+/* ── BPF syscall & instruction helpers ─────────────────────────────────── */
+static int sys_bpf(enum bpf_cmd cmd, union bpf_attr *attr, unsigned int size) {
+    return (int)syscall(__NR_bpf, cmd, attr, size);
+}
+
+#define INSN_RAW(CODE, DST, SRC, OFF, IMM) \
+    ((struct bpf_insn){ .code = (CODE), .dst_reg = (DST), .src_reg = (SRC), .off = (OFF), .imm = (IMM) })
+
+#define INSN_MOV64_REG(DST, SRC)    INSN_RAW(BPF_ALU64 | BPF_MOV | BPF_X, DST, SRC, 0, 0)
+#define INSN_MOV64_IMM(DST, IMM)    INSN_RAW(BPF_ALU64 | BPF_MOV | BPF_K, DST, 0, 0, IMM)
+#define INSN_ALU64_IMM(OP, DST, IMM) INSN_RAW(BPF_ALU64 | (OP) | BPF_K, DST, 0, 0, IMM)
+#define INSN_LDX_MEM(SZ, DST, SRC, OFF) INSN_RAW(BPF_LDX | BPF_SIZE(SZ) | BPF_MEM, DST, SRC, OFF, 0)
+#define INSN_STX_MEM(SZ, DST, SRC, OFF) INSN_RAW(BPF_STX | BPF_SIZE(SZ) | BPF_MEM, DST, SRC, OFF, 0)
+#define INSN_ST_MEM(SZ, DST, OFF, IMM)  INSN_RAW(BPF_ST | BPF_SIZE(SZ) | BPF_MEM, DST, 0, OFF, IMM)
+#define INSN_JMP_IMM(OP, DST, IMM, OFF) INSN_RAW(BPF_JMP | (OP) | BPF_K, DST, 0, OFF, IMM)
+#define INSN_CALL(FUNC)             INSN_RAW(BPF_JMP | BPF_CALL, 0, 0, 0, FUNC)
+#define INSN_EXIT()                 INSN_RAW(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
+#define INSN_LD_MAP_FD(DST, FD) \
+    INSN_RAW(BPF_LD | BPF_DW | BPF_IMM, DST, BPF_PSEUDO_MAP_FD, 0, (int32_t)(FD)), \
+    INSN_RAW(0, 0, 0, 0, 0)
+
+/*
+ * Build BPF_PROG_TYPE_CGROUP_SOCK_ADDR program for IPv4 connect():
+ *   r6 = ctx (struct bpf_sock_addr *)
+ *   r7 = blocked flag (0 or 1)
+ *   Stack layout:
+ *     fp - 64 .. fp - 1 : struct ebpf_event (64 bytes)
+ *     fp - 72 .. fp - 65: struct lpm_v4_key (8 bytes: prefixlen=32, ip4)
+ *     fp - 76 .. fp - 73: uint32_t cfg_key = 0
+ */
+static size_t build_connect4_prog(struct bpf_insn *out, size_t cap,
+                                  int rb_fd, int lpm_v4_fd, int cfg_fd) {
+    struct bpf_insn prog[] = {
+        /* Save ctx in r6, init blocked=0 in r7 */
+        INSN_MOV64_REG(BPF_REG_6, BPF_REG_1),
+        INSN_MOV64_IMM(BPF_REG_7, 0),
+
+        /* Zero 64-byte event struct on stack [fp-64 .. fp-1] */
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -64, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -56, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -48, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -40, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -32, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -24, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -16, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -8,  0),
+
+        /* Fill timestamp */
+        INSN_CALL(BPF_FUNC_ktime_get_ns),
+        INSN_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, ts_ns)),
+
+        /* Fill pid (upper 32 bits = tgid) */
+        INSN_CALL(BPF_FUNC_get_current_pid_tgid),
+        INSN_ALU64_IMM(BPF_RSH, BPF_REG_0, 32),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, pid)),
+
+        /* Fill uid (lower 32 bits) */
+        INSN_CALL(BPF_FUNC_get_current_uid_gid),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, uid)),
+
+        /* Fill comm */
+        INSN_MOV64_REG(BPF_REG_1, BPF_REG_10),
+        INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -64 + (int32_t)offsetof(struct ebpf_event, comm)),
+        INSN_MOV64_IMM(BPF_REG_2, 16),
+        INSN_CALL(BPF_FUNC_get_current_comm),
+
+        /* Load user_ip4, user_port, protocol from ctx (r6) */
+        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip4)),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst)),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -68),
+        INSN_ST_MEM(BPF_W, BPF_REG_10, -72, 32),
+
+        INSN_LDX_MEM(BPF_W, BPF_REG_2, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_port)),
+        INSN_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_2, -64 + (int16_t)offsetof(struct ebpf_event, dport)),
+
+        INSN_LDX_MEM(BPF_W, BPF_REG_3, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, protocol)),
+        INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_3, -64 + (int16_t)offsetof(struct ebpf_event, proto)),
+
+        /* kind = EV_KIND_CONNECT4 */
+        INSN_ST_MEM(BPF_B, BPF_REG_10, -64 + (int16_t)offsetof(struct ebpf_event, kind), EV_KIND_CONNECT4),
+
+        /* LPM trie lookup on deny_v4 */
+        INSN_LD_MAP_FD(BPF_REG_1, lpm_v4_fd),
+        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
+        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -72),
+        INSN_CALL(BPF_FUNC_map_lookup_elem),
+        /* If NULL, skip to emit (10 insns ahead) */
+        INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 10),
+
+        /* LPM hit: check cfg[0] enforce flag */
+        INSN_ST_MEM(BPF_W, BPF_REG_10, -76, 0),
+        INSN_LD_MAP_FD(BPF_REG_1, cfg_fd),
+        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
+        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -76),
+        INSN_CALL(BPF_FUNC_map_lookup_elem),
+        INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 3),
+        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_0, 0),
+        INSN_JMP_IMM(BPF_JEQ, BPF_REG_1, 0, 1),
+        INSN_MOV64_IMM(BPF_REG_7, 1),
+
+        /* Store blocked flag into event */
+        INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_7, -64 + (int16_t)offsetof(struct ebpf_event, blocked)),
+
+        /* Push event into ringbuf */
+        INSN_LD_MAP_FD(BPF_REG_1, rb_fd),
+        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
+        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -64),
+        INSN_MOV64_IMM(BPF_REG_3, (int32_t)sizeof(struct ebpf_event)),
+        INSN_MOV64_IMM(BPF_REG_4, 0),
+        INSN_CALL(BPF_FUNC_ringbuf_output),
+
+        /* Return 0 (EPERM) if r7 == 1 else 1 (allow) */
+        INSN_JMP_IMM(BPF_JEQ, BPF_REG_7, 0, 2),
+        INSN_MOV64_IMM(BPF_REG_0, 0),
+        INSN_EXIT(),
+        INSN_MOV64_IMM(BPF_REG_0, 1),
+        INSN_EXIT(),
+    };
+    size_t n = sizeof(prog) / sizeof(prog[0]);
+    if (n > cap) return 0;
+    memcpy(out, prog, sizeof(prog));
+    return n;
+}
+
+/*
+ * Build BPF_PROG_TYPE_CGROUP_SOCK_ADDR program for IPv6 connect():
+ *   Stack layout:
+ *     fp - 64 .. fp - 1 : struct ebpf_event (64 bytes)
+ *     fp - 84 .. fp - 65: struct lpm_v6_key (20 bytes: prefixlen=128, ip6[16])
+ *     fp - 88 .. fp - 85: uint32_t cfg_key = 0
+ */
+static size_t build_connect6_prog(struct bpf_insn *out, size_t cap,
+                                  int rb_fd, int lpm_v6_fd, int cfg_fd) {
+    struct bpf_insn prog[] = {
+        INSN_MOV64_REG(BPF_REG_6, BPF_REG_1),
+        INSN_MOV64_IMM(BPF_REG_7, 0),
+
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -64, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -56, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -48, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -40, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -32, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -24, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -16, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -8,  0),
+
+        INSN_CALL(BPF_FUNC_ktime_get_ns),
+        INSN_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, ts_ns)),
+
+        INSN_CALL(BPF_FUNC_get_current_pid_tgid),
+        INSN_ALU64_IMM(BPF_RSH, BPF_REG_0, 32),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, pid)),
+
+        INSN_CALL(BPF_FUNC_get_current_uid_gid),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, uid)),
+
+        INSN_MOV64_REG(BPF_REG_1, BPF_REG_10),
+        INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -64 + (int32_t)offsetof(struct ebpf_event, comm)),
+        INSN_MOV64_IMM(BPF_REG_2, 16),
+        INSN_CALL(BPF_FUNC_get_current_comm),
+
+        /* Copy 4x32-bit words of user_ip6 into event.dst and lpm_v6_key.data */
+        INSN_ST_MEM(BPF_W, BPF_REG_10, -84, 128),
+        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip6[0])),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst) + 0),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -80),
+        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip6[1])),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst) + 4),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -76),
+        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip6[2])),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst) + 8),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -72),
+        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip6[3])),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst) + 12),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -68),
+
+        INSN_LDX_MEM(BPF_W, BPF_REG_2, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_port)),
+        INSN_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_2, -64 + (int16_t)offsetof(struct ebpf_event, dport)),
+
+        INSN_LDX_MEM(BPF_W, BPF_REG_3, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, protocol)),
+        INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_3, -64 + (int16_t)offsetof(struct ebpf_event, proto)),
+
+        INSN_ST_MEM(BPF_B, BPF_REG_10, -64 + (int16_t)offsetof(struct ebpf_event, kind), EV_KIND_CONNECT6),
+
+        /* LPM trie lookup on deny_v6 */
+        INSN_LD_MAP_FD(BPF_REG_1, lpm_v6_fd),
+        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
+        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -84),
+        INSN_CALL(BPF_FUNC_map_lookup_elem),
+        INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 10),
+
+        INSN_ST_MEM(BPF_W, BPF_REG_10, -88, 0),
+        INSN_LD_MAP_FD(BPF_REG_1, cfg_fd),
+        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
+        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -88),
+        INSN_CALL(BPF_FUNC_map_lookup_elem),
+        INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 3),
+        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_0, 0),
+        INSN_JMP_IMM(BPF_JEQ, BPF_REG_1, 0, 1),
+        INSN_MOV64_IMM(BPF_REG_7, 1),
+
+        INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_7, -64 + (int16_t)offsetof(struct ebpf_event, blocked)),
+
+        INSN_LD_MAP_FD(BPF_REG_1, rb_fd),
+        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
+        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -64),
+        INSN_MOV64_IMM(BPF_REG_3, (int32_t)sizeof(struct ebpf_event)),
+        INSN_MOV64_IMM(BPF_REG_4, 0),
+        INSN_CALL(BPF_FUNC_ringbuf_output),
+
+        INSN_JMP_IMM(BPF_JEQ, BPF_REG_7, 0, 2),
+        INSN_MOV64_IMM(BPF_REG_0, 0),
+        INSN_EXIT(),
+        INSN_MOV64_IMM(BPF_REG_0, 1),
+        INSN_EXIT(),
+    };
+    size_t n = sizeof(prog) / sizeof(prog[0]);
+    if (n > cap) return 0;
+    memcpy(out, prog, sizeof(prog));
+    return n;
+}
+
+/*
+ * Build BPF_PROG_TYPE_RAW_TRACEPOINT program for sched_process_exec:
+ * captures {ts_ns, pid, uid, kind=EV_KIND_EXEC, comm[16]} into ringbuf.
+ */
+static size_t build_exec_prog(struct bpf_insn *out, size_t cap, int rb_fd) {
+    struct bpf_insn prog[] = {
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -64, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -56, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -48, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -40, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -32, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -24, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -16, 0),
+        INSN_ST_MEM(BPF_DW, BPF_REG_10, -8,  0),
+
+        INSN_CALL(BPF_FUNC_ktime_get_ns),
+        INSN_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, ts_ns)),
+
+        INSN_CALL(BPF_FUNC_get_current_pid_tgid),
+        INSN_ALU64_IMM(BPF_RSH, BPF_REG_0, 32),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, pid)),
+
+        INSN_CALL(BPF_FUNC_get_current_uid_gid),
+        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, uid)),
+
+        INSN_ST_MEM(BPF_B, BPF_REG_10, -64 + (int16_t)offsetof(struct ebpf_event, kind), EV_KIND_EXEC),
+
+        INSN_MOV64_REG(BPF_REG_1, BPF_REG_10),
+        INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -64 + (int32_t)offsetof(struct ebpf_event, comm)),
+        INSN_MOV64_IMM(BPF_REG_2, 16),
+        INSN_CALL(BPF_FUNC_get_current_comm),
+
+        INSN_LD_MAP_FD(BPF_REG_1, rb_fd),
+        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
+        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -64),
+        INSN_MOV64_IMM(BPF_REG_3, (int32_t)sizeof(struct ebpf_event)),
+        INSN_MOV64_IMM(BPF_REG_4, 0),
+        INSN_CALL(BPF_FUNC_ringbuf_output),
+
+        INSN_MOV64_IMM(BPF_REG_0, 0),
+        INSN_EXIT(),
+    };
+    size_t n = sizeof(prog) / sizeof(prog[0]);
+    if (n > cap) return 0;
+    memcpy(out, prog, sizeof(prog));
+    return n;
+}
+
+/* ── CIDR / anti-lockout parsing & LPM loading ─────────────────────────── */
+static bool is_protected_v4(const uint8_t ip[4], uint32_t plen) {
+    if (plen < 8 || plen > 32) return true;
+    /* 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
+     * 192.168.0.0/16, 100.64.0.0/10, 224.0.0.0/4+ */
+    if (ip[0] == 0 || ip[0] == 10 || ip[0] == 127 || ip[0] >= 224) return true;
+    if (ip[0] == 169 && ip[1] == 254) return true;
+    if (ip[0] == 172 && (ip[1] >= 16 && ip[1] <= 31)) return true;
+    if (ip[0] == 192 && ip[1] == 168) return true;
+    if (ip[0] == 100 && (ip[1] >= 64 && ip[1] <= 127)) return true;
+    /* Core public DNS resolvers never blocked */
+    static const uint8_t dns_ips[][4] = {
+        {1, 1, 1, 1}, {1, 0, 0, 1},
+        {9, 9, 9, 9}, {149, 112, 112, 112},
+        {8, 8, 8, 8}, {8, 8, 4, 4},
+    };
+    uint32_t mask = (plen == 32) ? 0xffffffffU : (~0U << (32U - plen));
+    uint32_t net = ((uint32_t)ip[0] << 24) | ((uint32_t)ip[1] << 16) |
+                   ((uint32_t)ip[2] << 8) | (uint32_t)ip[3];
+    net &= mask;
+    for (size_t i = 0; i < sizeof(dns_ips) / sizeof(dns_ips[0]); ++i) {
+        uint32_t d = ((uint32_t)dns_ips[i][0] << 24) | ((uint32_t)dns_ips[i][1] << 16) |
+                     ((uint32_t)dns_ips[i][2] << 8) | (uint32_t)dns_ips[i][3];
+        if ((d & mask) == net) return true;
+    }
+    return false;
+}
+
+static bool is_protected_v6(const uint8_t ip[16], uint32_t plen) {
+    if (plen < 16 || plen > 128) return true;
+    /* ::/128, ::1/128, fe80::/10, fc00::/7, ff00::/8 */
+    bool all_zero_15 = true;
+    for (int i = 0; i < 15; ++i) {
+        if (ip[i] != 0) { all_zero_15 = false; break; }
+    }
+    if (all_zero_15 && (ip[15] == 0 || ip[15] == 1)) return true;
+    if ((ip[0] & 0xfeU) == 0xfcU) return true;
+    if (ip[0] == 0xfeU && (ip[1] & 0xc0U) == 0x80U) return true;
+    if (ip[0] == 0xffU) return true;
+    return false;
+}
+
+static int parse_cidr(const char *raw, int *family_out, uint32_t *plen_out, uint8_t addr_out[16]) {
+    char buf[96];
+    size_t len = strlen(raw);
+    if (len == 0 || len >= sizeof(buf)) return -1;
+    memcpy(buf, raw, len + 1);
+    char *slash = strchr(buf, '/');
+    long plen = -1;
+    if (slash) {
+        *slash = '\0';
+        char *end = NULL;
+        plen = strtol(slash + 1, &end, 10);
+        if (!end || *end != '\0' || plen < 0) return -1;
+    }
+    memset(addr_out, 0, 16);
+    if (inet_pton(AF_INET, buf, addr_out) == 1) {
+        if (plen < 0) plen = 32;
+        if (plen > 32) return -1;
+        *family_out = AF_INET;
+        *plen_out = (uint32_t)plen;
+        return 0;
+    }
+    if (inet_pton(AF_INET6, buf, addr_out) == 1) {
+        if (plen < 0) plen = 128;
+        if (plen > 128) return -1;
+        *family_out = AF_INET6;
+        *plen_out = (uint32_t)plen;
+        return 0;
+    }
+    return -1;
+}
+
+struct allow_list {
+    struct lpm_v4_key v4[MAX_ALLOW_ENTRIES];
+    size_t            n4;
+    struct lpm_v6_key v6[MAX_ALLOW_ENTRIES];
+    size_t            n6;
+};
+
+static bool v4_in_allow(const struct allow_list *al, const uint8_t ip[4]) {
+    uint32_t x = ((uint32_t)ip[0] << 24) | ((uint32_t)ip[1] << 16) |
+                 ((uint32_t)ip[2] << 8) | (uint32_t)ip[3];
+    for (size_t i = 0; i < al->n4; ++i) {
+        uint32_t p = al->v4[i].prefixlen;
+        uint32_t mask = (p == 0) ? 0U : ((p == 32) ? 0xffffffffU : (~0U << (32U - p)));
+        uint32_t a = ((uint32_t)al->v4[i].data[0] << 24) | ((uint32_t)al->v4[i].data[1] << 16) |
+                     ((uint32_t)al->v4[i].data[2] << 8) | (uint32_t)al->v4[i].data[3];
+        if ((x & mask) == (a & mask)) return true;
+    }
+    return false;
+}
+
+static bool v6_in_allow(const struct allow_list *al, const uint8_t ip[16]) {
+    for (size_t i = 0; i < al->n6; ++i) {
+        uint32_t p = al->v6[i].prefixlen;
+        uint32_t full = p / 8U;
+        uint32_t rem = p % 8U;
+        if (full > 0 && memcmp(ip, al->v6[i].data, full) != 0) continue;
+        if (rem > 0) {
+            uint8_t mask = (uint8_t)(0xffU << (8U - rem));
+            if ((ip[full] & mask) != (al->v6[i].data[full] & mask)) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void load_allow_file(const char *path, struct allow_list *al) {
+    al->n4 = 0;
+    al->n6 = 0;
+    FILE *fp = fopen(path, "re");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = '\0';
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        char *e = p + strlen(p);
+        while (e > p && isspace((unsigned char)e[-1])) *--e = '\0';
+        if (!*p) continue;
+        int fam = 0;
+        uint32_t plen = 0;
+        uint8_t addr[16];
+        if (parse_cidr(p, &fam, &plen, addr) != 0) continue;
+        if (fam == AF_INET && al->n4 < MAX_ALLOW_ENTRIES) {
+            al->v4[al->n4].prefixlen = plen;
+            memcpy(al->v4[al->n4].data, addr, 4);
+            al->n4++;
+        } else if (fam == AF_INET6 && al->n6 < MAX_ALLOW_ENTRIES) {
+            al->v6[al->n6].prefixlen = plen;
+            memcpy(al->v6[al->n6].data, addr, 16);
+            al->n6++;
+        }
+    }
+    fclose(fp);
+}
+
+static void add_ioc_token(struct guard_state *st, const struct allow_list *al, const char *tok) {
+    int fam = 0;
+    uint32_t plen = 0;
+    uint8_t addr[16];
+    if (parse_cidr(tok, &fam, &plen, addr) != 0) return;
+    uint32_t val = 1;
+    if (fam == AF_INET) {
+        if (is_protected_v4(addr, plen) || v4_in_allow(al, addr)) return;
+        struct lpm_v4_key k;
+        k.prefixlen = plen;
+        memcpy(k.data, addr, 4);
+        if (st->lpm_v4_fd >= 0) {
+            union bpf_attr attr;
+            memset(&attr, 0, sizeof(attr));
+            attr.map_fd = (uint32_t)st->lpm_v4_fd;
+            attr.key = (uint64_t)(uintptr_t)&k;
+            attr.value = (uint64_t)(uintptr_t)&val;
+            attr.flags = BPF_ANY;
+            if (sys_bpf(BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr)) == 0) {
+                st->ioc_v4_count++;
+            }
+        } else {
+            st->ioc_v4_count++;
+        }
+    } else if (fam == AF_INET6) {
+        if (is_protected_v6(addr, plen) || v6_in_allow(al, addr)) return;
+        struct lpm_v6_key k;
+        k.prefixlen = plen;
+        memcpy(k.data, addr, 16);
+        if (st->lpm_v6_fd >= 0) {
+            union bpf_attr attr;
+            memset(&attr, 0, sizeof(attr));
+            attr.map_fd = (uint32_t)st->lpm_v6_fd;
+            attr.key = (uint64_t)(uintptr_t)&k;
+            attr.value = (uint64_t)(uintptr_t)&val;
+            attr.flags = BPF_ANY;
+            if (sys_bpf(BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr)) == 0) {
+                st->ioc_v6_count++;
+            }
+        } else {
+            st->ioc_v6_count++;
+        }
+    }
+}
+
+/*
+ * Parse Tier-1 IOCs from /var/lib/dotfiles/threat-intel/index.json and
+ * local-deny.conf.  In index.json we extract quoted IP/CIDR tokens that are
+ * tagged Tier-1 (feodo / spamhaus_drop / spamhaus_dropv6 / et_compromised /
+ * local_deny) without pulling in Tier-2/Tier-3 scanner or Tor lists.
+ */
+static void reload_iocs(struct guard_state *st) {
+    struct allow_list al;
+    load_allow_file(st->local_allow_path, &al);
+    st->ioc_v4_count = 0;
+    st->ioc_v6_count = 0;
+
+    /* 1. local-deny.conf (always Tier-1) */
+    FILE *fp = fopen(st->local_deny_path, "re");
+    if (fp) {
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            char *hash = strchr(line, '#');
+            if (hash) *hash = '\0';
+            char *p = line;
+            while (*p && isspace((unsigned char)*p)) p++;
+            char *e = p + strlen(p);
+            while (e > p && isspace((unsigned char)e[-1])) *--e = '\0';
+            if (*p) add_ioc_token(st, &al, p);
+        }
+        fclose(fp);
+    }
+
+    /* 2. index.json — scan for Tier-1 entries ("tier":1 or "tier": 1) */
+    int fd = open(st->threat_json_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0 || sb.st_size > 16 * 1024 * 1024) {
+        close(fd);
+        return;
+    }
+    char *buf = malloc((size_t)sb.st_size + 1);
+    if (!buf) { close(fd); return; }
+    ssize_t nr = read(fd, buf, (size_t)sb.st_size);
+    close(fd);
+    if (nr <= 0) { free(buf); return; }
+    buf[nr] = '\0';
+
+    /* Look for `"<ip_or_cidr>": { ... "tier": 1` or `["<cidr>", ..., 1]` patterns
+     * generated by threat_intel.compile_index_dict(). */
+    const char *p = buf;
+    while (*p) {
+        const char *q1 = strchr(p, '"');
+        if (!q1) break;
+        const char *q2 = strchr(q1 + 1, '"');
+        if (!q2) break;
+        size_t tlen = (size_t)(q2 - (q1 + 1));
+        if (tlen >= 7 && tlen <= 43) {
+            char tok[64];
+            memcpy(tok, q1 + 1, tlen);
+            tok[tlen] = '\0';
+            int fam = 0;
+            uint32_t plen = 0;
+            uint8_t addr[16];
+            if (parse_cidr(tok, &fam, &plen, addr) == 0) {
+                /* Inspect up to 160 bytes following the token for Tier-1 feed marker */
+                size_t rem = (size_t)(buf + nr - (q2 + 1));
+                size_t win = rem < 160 ? rem : 160;
+                char snip[164];
+                memcpy(snip, q2 + 1, win);
+                snip[win] = '\0';
+                if (strstr(snip, "\"tier\":1") || strstr(snip, "\"tier\": 1") ||
+                    strstr(snip, "\"feodo\"") || strstr(snip, "\"spamhaus_drop\"") ||
+                    strstr(snip, "\"spamhaus_dropv6\"") || strstr(snip, "\"et_compromised\"") ||
+                    strstr(snip, "\"local_deny\"")) {
+                    add_ioc_token(st, &al, tok);
+                }
+            }
+        }
+        p = q2 + 1;
+    }
+    free(buf);
+}
+
+/* ── /proc peer inspection & anti-sniffing verifier ────────────────────── */
+static void sanitize_str(char *dst, size_t cap, const char *src) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') {
+            dst[j++] = (char)c;
+        } else {
+            dst[j++] = '_';
+        }
+    }
+    dst[j] = '\0';
+}
+
+static bool read_proc_comm(pid_t pid, char out[16]) {
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/comm", (int)pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { snprintf(out, 16, "?"); return false; }
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) { snprintf(out, 16, "?"); return false; }
+    buf[n] = '\0';
+    char *nl = strchr(buf, '\n');
+    if (nl) *nl = '\0';
+    sanitize_str(out, 16, buf);
+    return true;
+}
+
+static bool read_proc_exe(pid_t pid, char *out, size_t cap) {
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/exe", (int)pid);
+    ssize_t n = readlink(p, out, cap - 1);
+    if (n <= 0) { snprintf(out, cap, "?"); return false; }
+    out[n] = '\0';
+    return true;
+}
+
+static bool proc_tracer_pid_is_zero(pid_t pid) {
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/status", (int)pid);
+    FILE *fp = fopen(p, "re");
+    if (!fp) return false;
+    char line[256];
+    bool ok = false;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "TracerPid:", 10) == 0) {
+            long tp = strtol(line + 10, NULL, 10);
+            ok = (tp == 0);
+            break;
+        }
+    }
+    fclose(fp);
+    return ok;
+}
+
+static bool proc_environ_is_clean(pid_t pid) {
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/environ", (int)pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[32768];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n < 0) return false;
+    buf[n] = '\0';
+    static const char *const bad_vars[] = {
+        "LD_PRELOAD=", "LD_AUDIT=", "LD_LIBRARY_PATH=", "GCONV_PATH=",
+        "MALLOC_PRELOAD=", "PYTHONPATH=", "PYTHONINSPECT=", "PYTHONSTARTUP=",
+    };
+    ssize_t i = 0;
+    while (i < n) {
+        const char *kv = buf + i;
+        for (size_t b = 0; b < sizeof(bad_vars) / sizeof(bad_vars[0]); ++b) {
+            if (strncmp(kv, bad_vars[b], strlen(bad_vars[b])) == 0) {
+                return false;
+            }
+        }
+        while (i < n && buf[i] != '\0') i++;
+        i++;
+    }
+    return true;
+}
+
+static bool is_root_immutable_file(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+    if (st.st_uid != 0) return false;
+    if ((st.st_mode & 0022) != 0) return false;
+    return true;
+}
+
+static bool script_matches_collector_hashes(const char *manifest_path, const char *script_arg,
+                                            bool require_root_manifest) {
+    if (!script_arg || script_arg[0] != '/') return false;
+    char resolved[PATH_MAX];
+    if (!realpath(script_arg, resolved)) return false;
+
+    if (require_root_manifest && !is_root_immutable_file(manifest_path)) {
+        return false;
+    }
+    char actual_sha[65];
+    if (sha256_file_nofollow(resolved, actual_sha) != 0) return false;
+
+    FILE *fp = fopen(manifest_path, "re");
+    if (!fp) return false;
+    char line[PATH_MAX + 128];
+    bool matched = false;
+    while (fgets(line, sizeof(line), fp)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        if (strlen(line) < 67) continue;
+        char want_sha[65];
+        memcpy(want_sha, line, 64);
+        want_sha[64] = '\0';
+        for (int i = 0; i < 64; ++i) want_sha[i] = (char)tolower((unsigned char)want_sha[i]);
+        char *path_part = line + 64;
+        while (*path_part == ' ' || *path_part == '\t' || *path_part == '*') path_part++;
+        if (strcmp(path_part, resolved) == 0 && strcmp(want_sha, actual_sha) == 0) {
+            matched = true;
+            break;
+        }
+    }
+    fclose(fp);
+    return matched;
+}
+
+static void extract_python_script_arg(pid_t pid, char *script_out, size_t cap) {
+    script_out[0] = '\0';
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/cmdline", (int)pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+
+    /* Walk argv[1..]: skip interpreter flags (-I, -B, -u, -s, -E, -X <opt>, -W <opt>) */
+    ssize_t i = 0;
+    while (i < n && buf[i] != '\0') i++;
+    i++; /* skip argv[0] */
+    bool skip_next = false;
+    while (i < n) {
+        const char *arg = buf + i;
+        size_t alen = strlen(arg);
+        if (alen > 0) {
+            if (skip_next) {
+                skip_next = false;
+            } else if (strcmp(arg, "-X") == 0 || strcmp(arg, "-W") == 0 || strcmp(arg, "-m") == 0) {
+                skip_next = true;
+            } else if (arg[0] == '-') {
+                if (strcmp(arg, "-c") == 0) {
+                    /* Inline python -c is never an authorized collector script */
+                    return;
+                }
+            } else {
+                snprintf(script_out, cap, "%s", arg);
+                return;
+            }
+        }
+        i += (ssize_t)alen + 1;
+    }
+}
+
+static bool verify_peer_client(const struct guard_state *st, const struct ucred *cred,
+                               char *exe_out, size_t exe_cap,
+                               char *reason_out, size_t reason_cap) {
+    exe_out[0] = '\0';
+    reason_out[0] = '\0';
+
+    if (cred->pid <= 1) {
+        snprintf(reason_out, reason_cap, "invalid peer pid");
+        return false;
+    }
+    if (!read_proc_exe(cred->pid, exe_out, exe_cap)) {
+        snprintf(reason_out, reason_cap, "unreadable /proc/pid/exe");
+        return false;
+    }
+    if (!proc_tracer_pid_is_zero(cred->pid)) {
+        snprintf(reason_out, reason_cap, "peer is being ptraced (TracerPid!=0)");
+        return false;
+    }
+    if (!proc_environ_is_clean(cred->pid)) {
+        snprintf(reason_out, reason_cap, "peer has LD_PRELOAD/PYTHONPATH/hijack env");
+        return false;
+    }
+
+    if (!st->selftest_allow_nonroot_exe && !is_root_immutable_file(exe_out)) {
+        snprintf(reason_out, reason_cap, "peer exe is not root-owned immutable");
+        return false;
+    }
+
+    /* Root peer: net-defense-probe (python3 -I) or self binary */
+    if (cred->uid == 0) {
+        if (strcmp(exe_out, ROOT_EBPF_GUARD_BIN) == 0 ||
+            strcmp(exe_out, ROOT_NET_DEFENSE_PROBE) == 0) {
+            return true;
+        }
+        if (strncmp(exe_out, "/usr/bin/python3", 16) == 0) {
+            char script[PATH_MAX];
+            extract_python_script_arg(cred->pid, script, sizeof(script));
+            if (strcmp(script, ROOT_NET_DEFENSE_PROBE) == 0 &&
+                is_root_immutable_file(script)) {
+                return true;
+            }
+            if (script_matches_collector_hashes(st->collector_hash_path, script,
+                                                !st->selftest_allow_nonroot_exe)) {
+                return true;
+            }
+        }
+        snprintf(reason_out, reason_cap, "unauthorized root peer exe/script");
+        return false;
+    }
+
+    /* Owner UID peer: must be /usr/bin/python3* running a SHA-256-verified collector script */
+    if (cred->uid == st->owner_uid) {
+        if (strncmp(exe_out, "/usr/bin/python3", 16) != 0) {
+            snprintf(reason_out, reason_cap, "non-python owner peer blocked");
+            return false;
+        }
+        char script[PATH_MAX];
+        extract_python_script_arg(cred->pid, script, sizeof(script));
+        if (script[0] == '\0') {
+            snprintf(reason_out, reason_cap, "inline python -c or missing script");
+            return false;
+        }
+        if (!script_matches_collector_hashes(st->collector_hash_path, script,
+                                             !st->selftest_allow_nonroot_exe)) {
+            snprintf(reason_out, reason_cap, "script SHA-256 not in collector-hashes.sha256");
+            return false;
+        }
+        return true;
+    }
+
+    snprintf(reason_out, reason_cap, "unauthorized peer uid=%u", (unsigned)cred->uid);
+    return false;
+}
+
+static void record_sniff_attempt(struct guard_state *st, const struct ucred *cred,
+                                 const char *exe, const char *reason) {
+    st->sniff_total++;
+    struct sniff_rec *r = &st->sniff_alerts[st->sniff_head];
+    memset(r, 0, sizeof(*r));
+    r->ts = time(NULL);
+    r->pid = (uint32_t)cred->pid;
+    r->uid = (uint32_t)cred->uid;
+    read_proc_comm(cred->pid, r->comm);
+    sanitize_str(r->exe, sizeof(r->exe), (exe && exe[0]) ? exe : "?");
+    sanitize_str(r->reason, sizeof(r->reason), reason ? reason : "unauthorized");
+    st->sniff_head = (st->sniff_head + 1) % MAX_SNIFF_ALERTS;
+    if (st->sniff_count < MAX_SNIFF_ALERTS) st->sniff_count++;
+
+    fprintf(stderr,
+            "TAMPER_SNIFF pid=%u uid=%u comm=%s exe=%s reason=%s\n",
+            r->pid, r->uid, r->comm, r->exe, r->reason);
+    fflush(stderr);
+}
+
+/* ── Ringbuf event handling ────────────────────────────────────────────── */
+static bool is_suspicious_exec_path(const char *exe) {
+    if (!exe || exe[0] != '/') return false;
+    return (strncmp(exe, "/tmp/", 5) == 0 && strncmp(exe, "/tmp/.mount_", 12) != 0) ||
+           strncmp(exe, "/dev/shm/", 9) == 0 ||
+           strncmp(exe, "/var/tmp/", 9) == 0 ||
+           strstr(exe, " (deleted)") != NULL;
+}
+
+static void handle_ebpf_event(struct guard_state *st, const struct ebpf_event *ev) {
+    time_t now = time(NULL);
+    char comm[16];
+    char raw_comm[17];
+    memcpy(raw_comm, ev->comm, 16);
+    raw_comm[16] = '\0';
+    sanitize_str(comm, sizeof(comm), raw_comm);
+
+    char raw_exe[PATH_MAX];
+    char exe[192];
+    if (read_proc_exe((pid_t)ev->pid, raw_exe, sizeof(raw_exe))) {
+        sanitize_str(exe, sizeof(exe), raw_exe);
+    } else {
+        snprintf(exe, sizeof(exe), "?");
+    }
+
+    if (ev->kind == EV_KIND_EXEC) {
+        st->execs_total++;
+        if (is_suspicious_exec_path(raw_exe)) {
+            struct exec_rec *er = &st->recent_execs[st->recent_execs_head];
+            memset(er, 0, sizeof(*er));
+            er->ts = now;
+            er->pid = ev->pid;
+            er->uid = ev->uid;
+            snprintf(er->comm, sizeof(er->comm), "%s", comm);
+            snprintf(er->exe, sizeof(er->exe), "%s", exe);
+            st->recent_execs_head = (st->recent_execs_head + 1) % MAX_RECENT_EXECS;
+            if (st->recent_execs_count < MAX_RECENT_EXECS) st->recent_execs_count++;
+        }
+        return;
+    }
+
+    if (ev->kind == EV_KIND_CONNECT4 || ev->kind == EV_KIND_CONNECT6) {
+        st->connects_total++;
+        int fam = (ev->kind == EV_KIND_CONNECT4) ? AF_INET : AF_INET6;
+        char dst[INET6_ADDRSTRLEN];
+        if (!inet_ntop(fam, ev->dst, dst, sizeof(dst))) {
+            snprintf(dst, sizeof(dst), "?");
+        }
+        /* Skip loopback noise (127.0.0.0/8, ::1) unless blocked */
+        if (!ev->blocked) {
+            if (fam == AF_INET && ev->dst[0] == 127) return;
+            if (fam == AF_INET6) {
+                bool lo = true;
+                for (int i = 0; i < 15; ++i) if (ev->dst[i] != 0) lo = false;
+                if (lo && ev->dst[15] == 1) return;
+            }
+        }
+        struct conn_rec rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.ts = now;
+        rec.pid = ev->pid;
+        rec.uid = ev->uid;
+        rec.dport = ntohs(ev->dport);
+        rec.family = (uint8_t)fam;
+        rec.proto = ev->proto;
+        rec.blocked = ev->blocked;
+        snprintf(rec.dst, sizeof(rec.dst), "%s", dst);
+        snprintf(rec.comm, sizeof(rec.comm), "%s", comm);
+        snprintf(rec.exe, sizeof(rec.exe), "%s", exe);
+
+        st->recent_conns[st->recent_conns_head] = rec;
+        st->recent_conns_head = (st->recent_conns_head + 1) % MAX_RECENT_CONNS;
+        if (st->recent_conns_count < MAX_RECENT_CONNS) st->recent_conns_count++;
+
+        if (ev->blocked) {
+            st->blocked_total++;
+            st->recent_blocks[st->recent_blocks_head] = rec;
+            st->recent_blocks_head = (st->recent_blocks_head + 1) % MAX_RECENT_BLOCKS;
+            if (st->recent_blocks_count < MAX_RECENT_BLOCKS) st->recent_blocks_count++;
+            fprintf(stderr, "EBPF_BLOCKED_C2 pid=%u uid=%u comm=%s dst=%s dport=%u\n",
+                    rec.pid, rec.uid, rec.comm, rec.dst, (unsigned)rec.dport);
+            fflush(stderr);
+        }
+    }
+}
+
+static void drain_ringbuf(struct guard_state *st) {
+    if (!st->rb_cons_map || !st->rb_prod_map) return;
+    unsigned long *cons_ptr = (unsigned long *)st->rb_cons_map;
+    unsigned long *prod_ptr = (unsigned long *)st->rb_prod_map;
+    uint8_t *data = (uint8_t *)st->rb_prod_map + st->page_sz;
+    unsigned long mask = (unsigned long)(st->ring_sz - 1);
+
+    unsigned long cpos = *cons_ptr;
+    unsigned long ppos = __atomic_load_n(prod_ptr, __ATOMIC_ACQUIRE);
+
+    while (cpos < ppos) {
+        uint32_t *hdr = (uint32_t *)(data + (cpos & mask));
+        uint32_t len = __atomic_load_n(hdr, __ATOMIC_ACQUIRE);
+        if (len & BPF_RINGBUF_BUSY_BIT) {
+            break;
+        }
+        unsigned long payload_len = len & ~(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT);
+        unsigned long step = (payload_len + BPF_RINGBUF_HDR_SZ + 7UL) & ~7UL;
+        if (!(len & BPF_RINGBUF_DISCARD_BIT) && payload_len >= sizeof(struct ebpf_event)) {
+            struct ebpf_event ev;
+            memcpy(&ev, data + (cpos & mask) + BPF_RINGBUF_HDR_SZ, sizeof(ev));
+            handle_ebpf_event(st, &ev);
+        }
+        cpos += step;
+        __atomic_store_n(cons_ptr, cpos, __ATOMIC_RELEASE);
+    }
+}
+
+/* ── JSON response serialization ───────────────────────────────────────── */
+static void send_json_status(const struct guard_state *st, int cfd) {
+    char out[32768];
+    size_t pos = 0;
+    int hooks = (st->hooks_connect4 ? 1 : 0) + (st->hooks_connect6 ? 1 : 0) + (st->hooks_exec ? 1 : 0);
+
+    pos += (size_t)snprintf(
+        out + pos, sizeof(out) - pos,
+        "{\"active\":%s,\"enforce\":%s,\"hooks_attached\":%d,"
+        "\"ioc_v4\":%u,\"ioc_v6\":%u,"
+        "\"connects_total\":%" PRIu64 ",\"execs_total\":%" PRIu64 ","
+        "\"blocked_total\":%" PRIu64 ",\"sniff_total\":%" PRIu64 ",",
+        st->active ? "true" : "false",
+        st->enforce ? "true" : "false",
+        hooks,
+        st->ioc_v4_count, st->ioc_v6_count,
+        st->connects_total, st->execs_total,
+        st->blocked_total, st->sniff_total
+    );
+
+    /* recent_blocked */
+    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "\"recent_blocked\":[");
+    size_t emit = st->recent_blocks_count < 16 ? st->recent_blocks_count : 16;
+    for (size_t i = 0; i < emit && pos + 320 < sizeof(out); ++i) {
+        size_t idx = (st->recent_blocks_head + MAX_RECENT_BLOCKS - 1 - i) % MAX_RECENT_BLOCKS;
+        const struct conn_rec *r = &st->recent_blocks[idx];
+        pos += (size_t)snprintf(
+            out + pos, sizeof(out) - pos,
+            "%s{\"ts\":%lld,\"pid\":%u,\"uid\":%u,\"dst\":\"%s\",\"dport\":%u,\"proto\":\"%s\",\"comm\":\"%s\",\"exe\":\"%s\"}",
+            i ? "," : "", (long long)r->ts, r->pid, r->uid, r->dst, (unsigned)r->dport,
+            (r->proto == IPPROTO_UDP) ? "udp" : "tcp", r->comm, r->exe
+        );
+    }
+
+    /* recent_connects (newest 32 non-blocked) */
+    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "],\"recent_connects\":[");
+    emit = st->recent_conns_count < 32 ? st->recent_conns_count : 32;
+    size_t written = 0;
+    for (size_t i = 0; i < emit && pos + 320 < sizeof(out); ++i) {
+        size_t idx = (st->recent_conns_head + MAX_RECENT_CONNS - 1 - i) % MAX_RECENT_CONNS;
+        const struct conn_rec *r = &st->recent_conns[idx];
+        if (r->blocked) continue;
+        pos += (size_t)snprintf(
+            out + pos, sizeof(out) - pos,
+            "%s{\"ts\":%lld,\"pid\":%u,\"uid\":%u,\"dst\":\"%s\",\"dport\":%u,\"proto\":\"%s\",\"comm\":\"%s\",\"exe\":\"%s\"}",
+            written ? "," : "", (long long)r->ts, r->pid, r->uid, r->dst, (unsigned)r->dport,
+            (r->proto == IPPROTO_UDP) ? "udp" : "tcp", r->comm, r->exe
+        );
+        written++;
+    }
+
+    /* recent_susp_execs */
+    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "],\"recent_susp_execs\":[");
+    emit = st->recent_execs_count < 16 ? st->recent_execs_count : 16;
+    for (size_t i = 0; i < emit && pos + 280 < sizeof(out); ++i) {
+        size_t idx = (st->recent_execs_head + MAX_RECENT_EXECS - 1 - i) % MAX_RECENT_EXECS;
+        const struct exec_rec *r = &st->recent_execs[idx];
+        pos += (size_t)snprintf(
+            out + pos, sizeof(out) - pos,
+            "%s{\"ts\":%lld,\"pid\":%u,\"uid\":%u,\"comm\":\"%s\",\"exe\":\"%s\"}",
+            i ? "," : "", (long long)r->ts, r->pid, r->uid, r->comm, r->exe
+        );
+    }
+
+    /* sniff_attempts */
+    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "],\"sniff_attempts\":[");
+    emit = st->sniff_count < 16 ? st->sniff_count : 16;
+    for (size_t i = 0; i < emit && pos + 340 < sizeof(out); ++i) {
+        size_t idx = (st->sniff_head + MAX_SNIFF_ALERTS - 1 - i) % MAX_SNIFF_ALERTS;
+        const struct sniff_rec *r = &st->sniff_alerts[idx];
+        pos += (size_t)snprintf(
+            out + pos, sizeof(out) - pos,
+            "%s{\"ts\":%lld,\"pid\":%u,\"uid\":%u,\"comm\":\"%s\",\"exe\":\"%s\",\"reason\":\"%s\"}",
+            i ? "," : "", (long long)r->ts, r->pid, r->uid, r->comm, r->exe, r->reason
+        );
+    }
+    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "]}\n");
+
+    size_t sent = 0;
+    while (sent < pos) {
+        ssize_t nw = send(cfd, out + sent, pos - sent, MSG_NOSIGNAL);
+        if (nw <= 0) break;
+        sent += (size_t)nw;
+    }
+}
+
+/* ── Setup BPF maps & programs ─────────────────────────────────────────── */
+static int setup_ebpf(struct guard_state *st) {
+    st->page_sz = (size_t)sysconf(_SC_PAGESIZE);
+    st->ring_sz = st->page_sz * 64; /* 256 KiB on 4K pages */
+
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_type = BPF_MAP_TYPE_RINGBUF;
+    attr.max_entries = (uint32_t)st->ring_sz;
+    st->rb_fd = sys_bpf(BPF_MAP_CREATE, &attr, sizeof(attr));
+    if (st->rb_fd < 0) return -1;
+
+    memset(&attr, 0, sizeof(attr));
+    attr.map_type = BPF_MAP_TYPE_LPM_TRIE;
+    attr.key_size = sizeof(struct lpm_v4_key);
+    attr.value_size = sizeof(uint32_t);
+    attr.max_entries = MAX_IOC_ENTRIES;
+    attr.map_flags = BPF_F_NO_PREALLOC;
+    st->lpm_v4_fd = sys_bpf(BPF_MAP_CREATE, &attr, sizeof(attr));
+    if (st->lpm_v4_fd < 0) return -1;
+
+    memset(&attr, 0, sizeof(attr));
+    attr.map_type = BPF_MAP_TYPE_LPM_TRIE;
+    attr.key_size = sizeof(struct lpm_v6_key);
+    attr.value_size = sizeof(uint32_t);
+    attr.max_entries = MAX_IOC_ENTRIES;
+    attr.map_flags = BPF_F_NO_PREALLOC;
+    st->lpm_v6_fd = sys_bpf(BPF_MAP_CREATE, &attr, sizeof(attr));
+    if (st->lpm_v6_fd < 0) return -1;
+
+    memset(&attr, 0, sizeof(attr));
+    attr.map_type = BPF_MAP_TYPE_ARRAY;
+    attr.key_size = sizeof(uint32_t);
+    attr.value_size = sizeof(uint32_t);
+    attr.max_entries = 1;
+    st->cfg_fd = sys_bpf(BPF_MAP_CREATE, &attr, sizeof(attr));
+    if (st->cfg_fd < 0) return -1;
+
+    uint32_t k0 = 0, enf = st->enforce ? 1U : 0U;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_fd = (uint32_t)st->cfg_fd;
+    attr.key = (uint64_t)(uintptr_t)&k0;
+    attr.value = (uint64_t)(uintptr_t)&enf;
+    attr.flags = BPF_ANY;
+    sys_bpf(BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr));
+
+    st->rb_cons_map = mmap(NULL, st->page_sz, PROT_READ | PROT_WRITE, MAP_SHARED, st->rb_fd, 0);
+    st->rb_prod_map = mmap(NULL, st->page_sz + 2 * st->ring_sz, PROT_READ, MAP_SHARED,
+                           st->rb_fd, (off_t)st->page_sz);
+    if (st->rb_cons_map == MAP_FAILED || st->rb_prod_map == MAP_FAILED) {
+        st->rb_cons_map = NULL;
+        st->rb_prod_map = NULL;
+        return -1;
+    }
+
+    st->cgroup_fd = open(DEFAULT_CGROUP_PATH, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+    struct bpf_insn insns[128];
+    char logbuf[4096];
+    static const char lic[] = "GPL";
+
+    /* Load & attach connect4 */
+    size_t n4 = build_connect4_prog(insns, 128, st->rb_fd, st->lpm_v4_fd, st->cfg_fd);
+    if (n4 > 0 && st->cgroup_fd >= 0) {
+        memset(&attr, 0, sizeof(attr));
+        attr.prog_type = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
+        attr.expected_attach_type = BPF_CGROUP_INET4_CONNECT;
+        attr.insn_cnt = (uint32_t)n4;
+        attr.insns = (uint64_t)(uintptr_t)insns;
+        attr.license = (uint64_t)(uintptr_t)lic;
+        attr.log_level = 1;
+        attr.log_size = sizeof(logbuf);
+        attr.log_buf = (uint64_t)(uintptr_t)logbuf;
+        st->prog_c4_fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+        if (st->prog_c4_fd >= 0) {
+            memset(&attr, 0, sizeof(attr));
+            attr.target_fd = (uint32_t)st->cgroup_fd;
+            attr.attach_bpf_fd = (uint32_t)st->prog_c4_fd;
+            attr.attach_type = BPF_CGROUP_INET4_CONNECT;
+            attr.attach_flags = BPF_F_ALLOW_MULTI;
+            if (sys_bpf(BPF_PROG_ATTACH, &attr, sizeof(attr)) == 0) {
+                st->hooks_connect4 = true;
+            }
+        } else {
+            fprintf(stderr, "ebpf connect4 load failed: %s\n%s\n", strerror(errno), logbuf);
+        }
+    }
+
+    /* Load & attach connect6 */
+    size_t n6 = build_connect6_prog(insns, 128, st->rb_fd, st->lpm_v6_fd, st->cfg_fd);
+    if (n6 > 0 && st->cgroup_fd >= 0) {
+        memset(&attr, 0, sizeof(attr));
+        attr.prog_type = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
+        attr.expected_attach_type = BPF_CGROUP_INET6_CONNECT;
+        attr.insn_cnt = (uint32_t)n6;
+        attr.insns = (uint64_t)(uintptr_t)insns;
+        attr.license = (uint64_t)(uintptr_t)lic;
+        attr.log_level = 1;
+        attr.log_size = sizeof(logbuf);
+        attr.log_buf = (uint64_t)(uintptr_t)logbuf;
+        st->prog_c6_fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+        if (st->prog_c6_fd >= 0) {
+            memset(&attr, 0, sizeof(attr));
+            attr.target_fd = (uint32_t)st->cgroup_fd;
+            attr.attach_bpf_fd = (uint32_t)st->prog_c6_fd;
+            attr.attach_type = BPF_CGROUP_INET6_CONNECT;
+            attr.attach_flags = BPF_F_ALLOW_MULTI;
+            if (sys_bpf(BPF_PROG_ATTACH, &attr, sizeof(attr)) == 0) {
+                st->hooks_connect6 = true;
+            }
+        } else {
+            fprintf(stderr, "ebpf connect6 load failed: %s\n%s\n", strerror(errno), logbuf);
+        }
+    }
+
+    /* Load & attach raw_tracepoint/sched_process_exec */
+    size_t ne = build_exec_prog(insns, 128, st->rb_fd);
+    if (ne > 0) {
+        memset(&attr, 0, sizeof(attr));
+        attr.prog_type = BPF_PROG_TYPE_RAW_TRACEPOINT;
+        attr.insn_cnt = (uint32_t)ne;
+        attr.insns = (uint64_t)(uintptr_t)insns;
+        attr.license = (uint64_t)(uintptr_t)lic;
+        attr.log_level = 1;
+        attr.log_size = sizeof(logbuf);
+        attr.log_buf = (uint64_t)(uintptr_t)logbuf;
+        st->prog_exec_fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+        if (st->prog_exec_fd >= 0) {
+            static const char tp_name[] = "sched_process_exec";
+            memset(&attr, 0, sizeof(attr));
+            attr.raw_tracepoint.name = (uint64_t)(uintptr_t)tp_name;
+            attr.raw_tracepoint.prog_fd = (uint32_t)st->prog_exec_fd;
+            st->tp_exec_fd = sys_bpf(BPF_RAW_TRACEPOINT_OPEN, &attr, sizeof(attr));
+            if (st->tp_exec_fd >= 0) {
+                st->hooks_exec = true;
+            }
+        }
+    }
+
+    st->active = st->hooks_connect4 || st->hooks_connect6 || st->hooks_exec;
+    return st->active ? 0 : -1;
+}
+
+static void teardown_ebpf(struct guard_state *st) {
+    union bpf_attr attr;
+    if (st->cgroup_fd >= 0 && st->prog_c4_fd >= 0 && st->hooks_connect4) {
+        memset(&attr, 0, sizeof(attr));
+        attr.target_fd = (uint32_t)st->cgroup_fd;
+        attr.attach_bpf_fd = (uint32_t)st->prog_c4_fd;
+        attr.attach_type = BPF_CGROUP_INET4_CONNECT;
+        sys_bpf(BPF_PROG_DETACH, &attr, sizeof(attr));
+    }
+    if (st->cgroup_fd >= 0 && st->prog_c6_fd >= 0 && st->hooks_connect6) {
+        memset(&attr, 0, sizeof(attr));
+        attr.target_fd = (uint32_t)st->cgroup_fd;
+        attr.attach_bpf_fd = (uint32_t)st->prog_c6_fd;
+        attr.attach_type = BPF_CGROUP_INET6_CONNECT;
+        sys_bpf(BPF_PROG_DETACH, &attr, sizeof(attr));
+    }
+    if (st->rb_cons_map) munmap(st->rb_cons_map, st->page_sz);
+    if (st->rb_prod_map) munmap(st->rb_prod_map, st->page_sz + 2 * st->ring_sz);
+    int fds[] = { st->tp_exec_fd, st->prog_exec_fd, st->prog_c6_fd, st->prog_c4_fd,
+                  st->cgroup_fd, st->cfg_fd, st->lpm_v6_fd, st->lpm_v4_fd, st->rb_fd };
+    for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); ++i) {
+        if (fds[i] >= 0) close(fds[i]);
+    }
+}
+
+static int create_unix_server(const char *sock_dir, const char *sock_path, gid_t owner_gid) {
+    mkdir(sock_dir, 0710);
+    chmod(sock_dir, 0710);
+    if (geteuid() == 0) {
+        if (chown(sock_dir, 0, owner_gid) != 0) { /* best effort */ }
+    }
+    unlink(sock_path);
+    int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (sfd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        close(sfd);
+        return -1;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(sfd);
+        return -1;
+    }
+    chmod(sock_path, 0660);
+    if (geteuid() == 0) {
+        if (chown(sock_path, 0, owner_gid) != 0) { /* best effort */ }
+    }
+    if (listen(sfd, 16) != 0) {
+        close(sfd);
+        return -1;
+    }
+    return sfd;
+}
+
+static void handle_client_fd(struct guard_state *st, int cfd) {
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        struct ucred empty = { .pid = 0, .uid = (uid_t)-1, .gid = (gid_t)-1 };
+        record_sniff_attempt(st, &empty, "?", "SO_PEERCRED failed");
+        close(cfd);
+        return;
+    }
+    char exe[PATH_MAX];
+    char reason[96];
+    if (!verify_peer_client(st, &cred, exe, sizeof(exe), reason, sizeof(reason))) {
+        /* Anti-sniffing tripwire: send 0 bytes, disconnect immediately, record alert */
+        record_sniff_attempt(st, &cred, exe, reason);
+        close(cfd);
+        return;
+    }
+    send_json_status(st, cfd);
+    close(cfd);
+}
+
+/* ── Unprivileged self-test (--selftest) ───────────────────────────────── */
+static int run_selftest(void) {
+    /* 1. Verify FIPS 180-4 SHA-256 against NIST vector ("abc") */
+    struct sha256_ctx ctx;
+    char hex[65];
+    sha256_init(&ctx);
+    sha256_update(&ctx, (const uint8_t *)"abc", 3);
+    sha256_final_hex(&ctx, hex);
+    if (strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") != 0) {
+        fprintf(stderr, "FAIL: sha256 NIST vector mismatch: %s\n", hex);
+        return 1;
+    }
+
+    /* 2. Verify CIDR parser & anti-lockout guards */
+    struct guard_state st;
+    memset(&st, 0, sizeof(st));
+    st.rb_fd = st.lpm_v4_fd = st.lpm_v6_fd = st.cfg_fd = -1;
+    st.prog_c4_fd = st.prog_c6_fd = st.prog_exec_fd = st.tp_exec_fd = st.cgroup_fd = -1;
+    st.active = true;
+    st.enforce = true;
+    st.owner_uid = geteuid();
+    st.owner_gid = getegid();
+    st.selftest_allow_nonroot_exe = true;
+
+    struct allow_list al;
+    memset(&al, 0, sizeof(al));
+    add_ioc_token(&st, &al, "0.0.0.0/0");
+    add_ioc_token(&st, &al, "192.168.1.1/32");
+    add_ioc_token(&st, &al, "10.0.0.5/32");
+    add_ioc_token(&st, &al, "127.0.0.1/32");
+    add_ioc_token(&st, &al, "1.1.1.1/32");
+    add_ioc_token(&st, &al, "9.9.9.9/32");
+    add_ioc_token(&st, &al, "fe80::1/128");
+    add_ioc_token(&st, &al, "::1/128");
+    if (st.ioc_v4_count != 0 || st.ioc_v6_count != 0) {
+        fprintf(stderr, "FAIL: protected/private CIDR was accepted!\n");
+        return 1;
+    }
+    add_ioc_token(&st, &al, "162.243.103.246/32");
+    add_ioc_token(&st, &al, "2001:db8:dead::/48");
+    if (st.ioc_v4_count != 1 || st.ioc_v6_count != 1) {
+        fprintf(stderr, "FAIL: public C2 CIDR rejected (v4=%u v6=%u)\n", st.ioc_v4_count, st.ioc_v6_count);
+        return 1;
+    }
+
+    /* 3. Verify BPF program builders emit non-empty valid instruction arrays */
+    struct bpf_insn insns[128];
+    if (build_connect4_prog(insns, 128, 3, 4, 5) == 0 ||
+        build_connect6_prog(insns, 128, 3, 4, 5) == 0 ||
+        build_exec_prog(insns, 128, 3) == 0) {
+        fprintf(stderr, "FAIL: BPF program builder returned 0\n");
+        return 1;
+    }
+
+    /* 4. Live AF_UNIX SO_PEERCRED anti-sniffing & TAMPER_SNIFF test */
+    char tdir[] = "/tmp/dotfiles-ebpf-st.XXXXXX";
+    if (!mkdtemp(tdir)) {
+        perror("mkdtemp");
+        return 1;
+    }
+    chmod(tdir, 0700);
+    char sock_p[PATH_MAX], hash_p[PATH_MAX], good_py[PATH_MAX], bad_py[PATH_MAX];
+    snprintf(sock_p, sizeof(sock_p), "%s/events.sock", tdir);
+    snprintf(hash_p, sizeof(hash_p), "%s/collector-hashes.sha256", tdir);
+    snprintf(good_py, sizeof(good_py), "%s/good_client.py", tdir);
+    snprintf(bad_py, sizeof(bad_py), "%s/rogue_sniffer.py", tdir);
+    snprintf(st.collector_hash_path, sizeof(st.collector_hash_path), "%s", hash_p);
+
+    const char *client_code =
+        "import socket, sys\n"
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "s.connect(sys.argv[1])\n"
+        "data = s.recv(16384)\n"
+        "s.close()\n"
+        "sys.stdout.buffer.write(data)\n";
+    FILE *fg = fopen(good_py, "w");
+    FILE *fb = fopen(bad_py, "w");
+    if (!fg || !fb) return 1;
+    fputs(client_code, fg); fclose(fg);
+    fputs(client_code, fb); fclose(fb);
+    chmod(good_py, 0600);
+    chmod(bad_py, 0600);
+
+    char good_sha[65];
+    if (sha256_file_nofollow(good_py, good_sha) != 0) return 1;
+    FILE *fh = fopen(hash_p, "w");
+    if (!fh) return 1;
+    fprintf(fh, "%s  %s\n", good_sha, good_py);
+    fclose(fh);
+
+    int sfd = create_unix_server(tdir, sock_p, getegid());
+    if (sfd < 0) return 1;
+
+    /* 4a. Rogue sniffer script (NOT in collector-hashes.sha256) MUST get 0 bytes & trigger TAMPER_SNIFF */
+    int pfd_bad[2];
+    if (pipe(pfd_bad) != 0) return 1;
+    pid_t pid_bad = fork();
+    if (pid_bad == 0) {
+        close(sfd);
+        close(pfd_bad[0]);
+        dup2(pfd_bad[1], STDOUT_FILENO);
+        close(pfd_bad[1]);
+        execl("/usr/bin/python3", "python3", "-I", "-B", bad_py, sock_p, (char *)NULL);
+        _exit(127);
+    }
+    close(pfd_bad[1]);
+    struct pollfd pf = { .fd = sfd, .events = POLLIN };
+    if (poll(&pf, 1, 3000) > 0) {
+        int cfd = accept4(sfd, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd >= 0) handle_client_fd(&st, cfd);
+    }
+    char bad_out[256];
+    ssize_t bad_n = read(pfd_bad[0], bad_out, sizeof(bad_out));
+    close(pfd_bad[0]);
+    waitpid(pid_bad, NULL, 0);
+    if (bad_n != 0 || st.sniff_total != 1) {
+        fprintf(stderr, "FAIL: rogue sniffer was not blocked cleanly (bytes=%zd sniff_total=%" PRIu64 ")\n",
+                bad_n, st.sniff_total);
+        close(sfd);
+        return 1;
+    }
+
+    /* 4b. Authorized SHA-256-matched client MUST receive JSON containing sniff_total:1 */
+    int pfd_good[2];
+    if (pipe(pfd_good) != 0) return 1;
+    pid_t pid_good = fork();
+    if (pid_good == 0) {
+        close(sfd);
+        close(pfd_good[0]);
+        dup2(pfd_good[1], STDOUT_FILENO);
+        close(pfd_good[1]);
+        execl("/usr/bin/python3", "python3", "-I", "-B", good_py, sock_p, (char *)NULL);
+        _exit(127);
+    }
+    close(pfd_good[1]);
+    if (poll(&pf, 1, 3000) > 0) {
+        int cfd = accept4(sfd, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd >= 0) handle_client_fd(&st, cfd);
+    }
+    char good_out[8192];
+    ssize_t good_n = read(pfd_good[0], good_out, sizeof(good_out) - 1);
+    close(pfd_good[0]);
+    waitpid(pid_good, NULL, 0);
+    close(sfd);
+    unlink(sock_p); unlink(hash_p); unlink(good_py); unlink(bad_py); rmdir(tdir);
+
+    if (good_n <= 0) {
+        fprintf(stderr, "FAIL: authorized client received 0 bytes\n");
+        return 1;
+    }
+    good_out[good_n] = '\0';
+    if (!strstr(good_out, "\"sniff_total\":1") || !strstr(good_out, "\"ioc_v4\":1")) {
+        fprintf(stderr, "FAIL: authorized JSON missing expected fields: %s\n", good_out);
+        return 1;
+    }
+    printf("dotfiles-ebpf-guard: selftest OK (sha256, anti-lockout LPM, BPF insns, SO_PEERCRED + TAMPER_SNIFF)\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    struct guard_state st;
+    memset(&st, 0, sizeof(st));
+    st.rb_fd = st.lpm_v4_fd = st.lpm_v6_fd = st.cfg_fd = -1;
+    st.prog_c4_fd = st.prog_c6_fd = st.prog_exec_fd = st.tp_exec_fd = st.cgroup_fd = -1;
+    st.enforce = true;
+    st.owner_uid = 0;
+    st.owner_gid = 0;
+    snprintf(st.collector_hash_path, sizeof(st.collector_hash_path), "%s", DEFAULT_COLLECTOR_HASH);
+    snprintf(st.threat_json_path, sizeof(st.threat_json_path), "%s", DEFAULT_THREAT_JSON);
+    snprintf(st.local_deny_path, sizeof(st.local_deny_path), "%s", DEFAULT_LOCAL_DENY);
+    snprintf(st.local_allow_path, sizeof(st.local_allow_path), "%s", DEFAULT_LOCAL_ALLOW);
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--selftest") == 0) {
+            return run_selftest();
+        } else if (strcmp(argv[i], "--enforce") == 0) {
+            st.enforce = true;
+        } else if (strcmp(argv[i], "--monitor") == 0) {
+            st.enforce = false;
+        } else if (strncmp(argv[i], "--owner-uid=", 12) == 0) {
+            st.owner_uid = (uid_t)strtoul(argv[i] + 12, NULL, 10);
+        } else if (strncmp(argv[i], "--owner-gid=", 12) == 0) {
+            st.owner_gid = (gid_t)strtoul(argv[i] + 12, NULL, 10);
+        } else {
+            fprintf(stderr, "usage: dotfiles-ebpf-guard [--enforce|--monitor] [--owner-uid=UID] [--owner-gid=GID] [--selftest]\n");
+            return 2;
+        }
+    }
+
+    if (geteuid() != 0) {
+        fprintf(stderr, "dotfiles-ebpf-guard: must run as root (use --selftest for unprivileged checks)\n");
+        return 1;
+    }
+
+    signal(SIGTERM, on_sigterm);
+    signal(SIGINT, on_sigterm);
+    signal(SIGHUP, on_sighup);
+    signal(SIGPIPE, SIG_IGN);
+
+    if (setup_ebpf(&st) != 0) {
+        fprintf(stderr, "dotfiles-ebpf-guard: failed to attach kernel eBPF hooks (%s)\n", strerror(errno));
+        teardown_ebpf(&st);
+        return 1;
+    }
+    reload_iocs(&st);
+
+    int sfd = create_unix_server(DEFAULT_SOCK_DIR, DEFAULT_SOCK_PATH, st.owner_gid);
+    if (sfd < 0) {
+        fprintf(stderr, "dotfiles-ebpf-guard: failed to bind %s (%s)\n", DEFAULT_SOCK_PATH, strerror(errno));
+        teardown_ebpf(&st);
+        return 1;
+    }
+
+    time_t last_reload = time(NULL);
+    struct pollfd pfds[2];
+    pfds[0].fd = st.rb_fd;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = sfd;
+    pfds[1].events = POLLIN;
+
+    while (!g_stop) {
+        int rc = poll(pfds, 2, 1000);
+        if (rc > 0) {
+            if (pfds[0].revents & POLLIN) {
+                drain_ringbuf(&st);
+            }
+            if (pfds[1].revents & POLLIN) {
+                for (;;) {
+                    int cfd = accept4(sfd, NULL, NULL, SOCK_CLOEXEC);
+                    if (cfd < 0) break;
+                    handle_client_fd(&st, cfd);
+                }
+            }
+        }
+        time_t now = time(NULL);
+        if (g_reload || (now - last_reload) >= 60) {
+            g_reload = 0;
+            last_reload = now;
+            reload_iocs(&st);
+        }
+    }
+
+    close(sfd);
+    unlink(DEFAULT_SOCK_PATH);
+    teardown_ebpf(&st);
+    return 0;
+}

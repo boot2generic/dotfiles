@@ -73,6 +73,16 @@ try:
 except Exception:
     _pf = None      # type: ignore
 
+try:
+    import threat_intel as _ti
+except Exception:
+    _ti = None      # type: ignore
+
+try:
+    import ebpf_client as _ebpf
+except Exception:
+    _ebpf = None    # type: ignore
+
 # ── Colour helpers (conky template strings) ─────────────────
 OK    = "${color2}"   # green
 WARN  = "${color3}"   # yellow
@@ -705,6 +715,43 @@ def check_dot() -> dict:
     return _row("DoT", DIM, "n/a (old resolved)")
 
 
+# ── 9c. Local IP Threat-Intelligence feeds ───────────────────
+def check_threat_intel() -> dict:
+    """Report status & freshness of the locally compiled IP/CIDR threat-intel
+    index (Feodo C2, Spamhaus DROP, Emerging Threats, CINS, Blocklist.de, Tor)."""
+    if _ti is None:
+        return _row("threat intel", DIM, "module unavailable")
+    st = _ti.index_status()
+    if not st.get("loaded"):
+        sev = WARN if HARDENED_MARKER.exists() else DIM
+        return _row(
+            "threat intel", sev, "not synced (run threat-intel update)",
+            cmd="./local_setup.sh threat-intel update", auto_cont=False,
+        )
+    ex = int(st.get("exact_count", 0) or 0)
+    cd = int(st.get("cidr_count", 0) or 0)
+    f_ok = int(st.get("feeds_ok", 0) or 0)
+    f_tot = int(st.get("feeds_total", 8) or 8)
+    age_s = st.get("age_s")
+    age_h = int(age_s // 3600) if isinstance(age_s, (int, float)) else 0
+    ex_s = f"{ex / 1000.0:.1f}k" if ex >= 1000 else str(ex)
+    cont = [
+        f"index: {st.get('path')} ({'root-owned' if st.get('root_owned') else 'user-space'})",
+        f"entries: {ex} IPs + {cd} CIDRs ({f_ok}/{f_tot} remote feeds)",
+    ]
+    for fk, cnt in sorted((st.get("per_feed_counts") or {}).items()):
+        cont.append(f"  {fk:<14} {cnt}")
+    if st.get("stale"):
+        return _row(
+            "threat intel", WARN, f"stale ({age_h}h old) — update feeds",
+            cont=cont, cmd="./local_setup.sh threat-intel update", auto_cont=False,
+        )
+    return _row(
+        "threat intel", OK, f"{ex_s} IPs + {cd} CIDRs ({f_ok}/{f_tot} feeds)",
+        cont=cont, cmd="./local_setup.sh threat-intel status", auto_cont=False,
+    )
+
+
 # ── 10. Pending reboot for kernel update ─────────────────────
 def check_reboot_required() -> dict:
     """Compare the running kernel to the latest installed.  If there's
@@ -875,6 +922,35 @@ def check_high_cpu(ps_out: str | None = None, ncpu: int | None = None) -> dict:
                 cont=cont, auto_cont=False)
 
 
+# ── 14b. Process-name vs. binary identity anti-masquerading ──
+def check_proc_masquerade() -> dict:
+    """Validate that running processes' visible names (`comm` and `argv[0]`)
+    genuinely match their `/proc/<pid>/exe` binaries (defeats `exec -a`,
+    `prctl(PR_SET_NAME)`, fake kernel threads, and app/daemon impersonation)."""
+    if _pf is None or not hasattr(_pf, "scan_process_masquerades"):
+        return _row("proc identity", DIM, "module unavailable")
+    hits = _pf.scan_process_masquerades()
+    if not hits:
+        _seclog_note("proc_masquerade", OK, "all process names match binaries")
+        return _row("proc identity", OK, "verified (comm/argv0 == exe)")
+    first = hits[0]
+    f_pid = first.get("pid", "?")
+    f_comm = first.get("comm") or "?"
+    f_exe = first.get("actual_base") or first.get("exe") or "?"
+    f_badge = first.get("badge") or "[SPOOF!]"
+    cont = [
+        f"{h.get('badge', '[SPOOF!]')} pid={h.get('pid', '?')} comm={h.get('comm')!r} → exe={h.get('exe', '?')} ({h.get('reason', '')})"
+        for h in hits[:8]
+    ]
+    summary = f"{len(hits)} spoofed: {f_comm}←{f_exe} [{f_pid}]"
+    _seclog_note("proc_masquerade", BAD, summary, {"hits": hits[:10]})
+    return _row(
+        "proc identity", BAD, f"{f_badge} {len(hits)}: {f_comm}←{f_exe}",
+        cont=cont, cmd=f"ls -l /proc/{f_pid}/exe; tr '\\0' ' ' < /proc/{f_pid}/cmdline; echo",
+        auto_cont=False,
+    )
+
+
 # ── 14. Suspicious-path processes ────────────────────────────
 def check_suspicious_paths() -> dict:
     """Flag processes whose executable lives somewhere malware likes.
@@ -906,7 +982,7 @@ def check_suspicious_paths() -> dict:
     # unanchored substrings, never allow user-writable `/tmp/runtime-`, and
     # NEVER exempt `memfd:` or `(deleted)` executables before classification.
     ALLOW_PREFIXES = (
-        "/snap/", "/var/lib/flatpak/", "/usr/lib/firefox/", "/usr/lib/chromium/",
+        "/snap/", "/var/lib/flatpak/", "/app/", "/usr/lib/firefox/", "/usr/lib/chromium/",
     )
     SUSPECT_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
     # "(deleted)" exe paths from a SYSTEM_PREFIXES location, where the
@@ -916,6 +992,7 @@ def check_suspicious_paths() -> dict:
     # old inode).  Genuine malware that self-deletes removes the file.
     SYSTEM_PREFIXES = ("/usr/bin/", "/usr/sbin/", "/usr/libexec/",
                        "/usr/lib/", "/usr/local/bin/", "/usr/local/sbin/",
+                       "/usr/share/", "/opt/", "/nix/store/",
                        "/bin/", "/sbin/", "/lib/")
 
     def _shorten_path(p: str, max_len: int) -> str:
@@ -990,15 +1067,17 @@ def check_suspicious_paths() -> dict:
                     break
                 continue
             if exe.startswith(ALLOW_PREFIXES):
-                # Only exempt anchored root-owned non-writable binaries
-                if _pf and _pf.is_verified_system_or_appimage_exe(exe, mounts):
+                # Only exempt anchored root-owned non-writable binaries (and
+                # kernel-inode-verified system Flatpak /app/... binaries).
+                if _pf and _pf.is_verified_system_or_appimage_exe(exe, mounts, pid=pid_dir.name):
                     continue
-                try:
-                    st = os.stat(exe)
-                    if st.st_uid == 0 and (st.st_mode & 0o022) == 0:
-                        continue
-                except OSError:
-                    pass
+                if not exe.startswith("/app/"):
+                    try:
+                        st = os.stat(exe)
+                        if st.st_uid == 0 and (st.st_mode & 0o022) == 0:
+                            continue
+                    except OSError:
+                        pass
             if any(exe.startswith(p) for p in SUSPECT_PREFIXES):
                 pid = pid_dir.name
                 hits.append((BAD, f"[{pid}] {exe}"))
@@ -1977,7 +2056,7 @@ def _is_verified_ld_preload(
                         for mp in mounts
                     )
                     seg_in_sys = _is_trusted_sys_lib_dir(
-                        seg, ("/usr/lib", "/lib", "/usr/lib64", "/lib64", "/usr/share/librewolf", "/opt")
+                        seg, ("/usr/lib", "/lib", "/usr/lib64", "/lib64", "/usr/share", "/opt")
                     )
                     if not (seg_in_mount or seg_in_sys):
                         return False
@@ -2026,7 +2105,7 @@ def _is_verified_ld_preload(
             except OSError:
                 return False
             if (
-                real_item.startswith(("/usr/lib/", "/usr/share/librewolf/", "/opt/"))
+                real_item.startswith(("/usr/lib/", "/usr/share/", "/opt/"))
                 and (_pf.is_root_owned_immutable_bin(real_item) if _pf else os.path.isfile(real_item))
                 and os.path.dirname(real_exe) == os.path.dirname(real_item)
             ):
@@ -2426,15 +2505,26 @@ def _collect_usb_devices() -> list[tuple[str, str, str]]:
     return devs
 
 
-def _load_usb_allowlist(allowlist_path: str | None = None, *, allow_nonroot: bool = False) -> set[str]:
+def _load_usb_allowlist(
+    allowlist_path: str | None = None,
+    *,
+    allow_nonroot: bool = False,
+    probe: dict | None = None,
+) -> set[str]:
     """Load pre-approved USB vid:pid entries ONLY from root-owned, non-group/world-writable
-    /etc/dotfiles/usb-allowlist.conf (ignoring user-writable ~/.config/dotfiles-local/)."""
+    /etc/dotfiles/usb-allowlist.conf (falling back to root net-defense-probe `usb_allowlist_vids`
+    when hardened to 0600 root:root)."""
     allow: set[str] = set()
     p = Path(allowlist_path or "/etc/dotfiles/usb-allowlist.conf")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(p), flags)
     except OSError:
+        if isinstance(probe, dict):
+            for tok in (probe.get("usb_allowlist_vids") or []):
+                s = str(tok).strip().lower()
+                if re.match(r"^[0-9a-f]{4}:[0-9a-f]{4}$", s):
+                    allow.add(s)
         return allow
     try:
         st = os.fstat(fd)
@@ -2565,7 +2655,7 @@ def check_usb_guard(
         if len(parts) >= 2:
             base_counts[(parts[0].lower(), parts[1].lower())] += 1
 
-    allow = _load_usb_allowlist()
+    allow = _load_usb_allowlist(probe=_get_net_defense_probe(state_dir))
     cur_counts: Counter = Counter()
     sample_names: dict[tuple[str, str], str] = {}
     for vp, cls, prod in devs:
@@ -3364,6 +3454,91 @@ def check_kernel_lockdown() -> dict:
     return _row("lockdown / SB", DIM, f"lockdown={mode}")
 
 
+# ── 34. First-party zero-telemetry eBPF guard & anti-sniffing stream ───
+def check_ebpf_guard(
+    state_dir: str | None = None,
+    *,
+    ebpf_override: dict | None = None,
+) -> dict:
+    """Inspect `dotfiles-ebpf-guard` kernel eBPF hook posture, synchronous C2
+    blocks, ephemeral suspicious execve alerts, and AF_UNIX SO_PEERCRED
+    anti-sniffing tripwire (`TAMPER_SNIFF`)."""
+    probe = _get_net_defense_probe(state_dir) if ebpf_override is None else {}
+    data = (
+        ebpf_override
+        if isinstance(ebpf_override, dict)
+        else (_ebpf.get_status(state_dir, probe=probe) if _ebpf else (probe.get("ebpf") or {}))
+    )
+    now = time.time()
+    sniffs = [s for s in (data.get("sniff_attempts") or []) if isinstance(s, dict)]
+    if sniffs:
+        top = sniffs[0]
+        hdr = f"SNIFF ATTEMPT: {top.get('comm', '?')}[{top.get('pid', '?')}]"
+        cont = [
+            f"! pid={s.get('pid')} uid={s.get('uid')} comm={s.get('comm')} exe={s.get('exe')} ({s.get('reason')})"
+            for s in sniffs[:8]
+        ]
+        _seclog_note("ebpf_sniff_tamper", BAD, hdr, {"sniff_attempts": sniffs[:8]})
+        return _row("eBPF guard", BAD, hdr, cont=cont,
+                    cmd="sudo journalctl -u dotfiles-ebpf-guard.service -n 30",
+                    auto_cont=False)
+
+    blocked = [
+        b for b in (data.get("recent_blocked") or [])
+        if isinstance(b, dict) and (now - float(b.get("ts", 0) or 0)) <= 300
+    ]
+    if blocked:
+        top = blocked[0]
+        hdr = f"BLOCKED C2: {top.get('dst', '?')}:{top.get('dport', 0)} ({top.get('comm', '?')})"
+        cont = [
+            f"! blocked {b.get('proto', 'tcp')} -> {b.get('dst')}:{b.get('dport')} by {b.get('comm')}[{b.get('pid')}] ({b.get('exe')})"
+            for b in blocked[:8]
+        ]
+        _seclog_note("ebpf_c2_block", BAD, hdr, {"blocked": blocked[:8]})
+        return _row("eBPF guard", BAD, hdr, cont=cont,
+                    cmd="./local_setup.sh ebpf-status",
+                    auto_cont=False)
+
+    susp_execs = [
+        e for e in (data.get("recent_susp_execs") or [])
+        if isinstance(e, dict) and (now - float(e.get("ts", 0) or 0)) <= 300
+    ]
+    if susp_execs:
+        top = susp_execs[0]
+        hdr = f"ephemeral tmp exec: {top.get('comm', '?')}[{top.get('pid', '?')}]"
+        cont = [
+            f"! execve pid={e.get('pid')} uid={e.get('uid')} {e.get('comm')} -> {e.get('exe')}"
+            for e in susp_execs[:8]
+        ]
+        _seclog_note("ebpf_susp_exec", BAD, hdr, {"execs": susp_execs[:8]})
+        return _row("eBPF guard", BAD, hdr, cont=cont,
+                    cmd="sudo journalctl -u dotfiles-ebpf-guard.service -n 30",
+                    auto_cont=False)
+
+    if data.get("active"):
+        ioc_tot = int(data.get("ioc_v4", 0) or 0) + int(data.get("ioc_v6", 0) or 0)
+        mode_lbl = "enforcing" if data.get("enforce") else "monitor"
+        hooks = int(data.get("hooks_attached", 0) or 0)
+        txt = f"{mode_lbl} ({ioc_tot} IOCs, {hooks} hooks, 0 sniff)"
+        _seclog_note("ebpf_guard", OK, txt)
+        return _row(
+            "eBPF guard", OK, txt,
+            cont=[
+                f"connects seen: {int(data.get('connects_total', 0) or 0)} · execs seen: {int(data.get('execs_total', 0) or 0)} · C2 blocked: {int(data.get('blocked_total', 0) or 0)}",
+                "AF_UNIX stream: SO_PEERCRED + SHA-256 collector-hashes enforced",
+            ],
+            cmd="./local_setup.sh ebpf-status",
+            auto_cont=False,
+        )
+
+    if HARDENED_MARKER.exists() and Path("/usr/local/lib/dotfiles/dotfiles-ebpf-guard").is_file():
+        return _row("eBPF guard", WARN, "installed but inactive",
+                    cmd="sudo systemctl status dotfiles-ebpf-guard.service",
+                    auto_cont=False)
+    return _row("eBPF guard", DIM, "standby (run: harden)",
+                cmd="./local_setup.sh harden", auto_cont=False)
+
+
 CHECKS = [
     # Security posture headline FIRST — the at-a-glance "am I secure?"
     # signal (hardened mode + policy seal + disk encryption + defense-in-depth layers).
@@ -3371,6 +3546,7 @@ CHECKS = [
     check_policy_seal,
     check_disk_encryption,
     check_egress_guard,
+    check_ebpf_guard,
     check_allowlist_ledger,
     check_app_sandbox,
     check_kernel_lockdown,
@@ -3411,6 +3587,7 @@ CHECKS = [
     check_pins,
     # Anomaly checks clustered: process-tree / exe-path / runtime / pivot heuristics.
     check_suspicious_paths,
+    check_proc_masquerade,
     check_parent_anomaly,
     check_pivot_and_exec,
     check_runtime_integrity,
@@ -3419,6 +3596,7 @@ CHECKS = [
     check_fwupd,
     check_ntp,
     check_dot,
+    check_threat_intel,
     check_reboot_required,
 ]
 
@@ -3426,7 +3604,7 @@ CHECKS = [
 # Checks that touch on-disk per-panel state (drift baselines / mullvad
 # toggle / fwupd cache / disk-boot probe) and therefore accept a `state_dir`.
 _STATE_CHECKS = {
-    check_policy_seal, check_egress_guard, check_allowlist_ledger, check_runtime_integrity,
+    check_policy_seal, check_egress_guard, check_ebpf_guard, check_allowlist_ledger, check_runtime_integrity,
     check_port_drift, check_module_drift, check_critical_file_drift,
     check_suid_drift, check_user_persist, check_boot_integrity,
     check_pkg_integrity, check_usb_guard, check_storage_health,

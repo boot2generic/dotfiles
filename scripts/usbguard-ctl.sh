@@ -388,7 +388,7 @@ cmd_allow() {
     sudo install -d -m 0755 /etc/dotfiles
     sudo chattr -i "$USB_ALLOW_SYS" 2>/dev/null || true
     sudo touch "$USB_ALLOW_SYS"
-    sudo chmod 0644 "$USB_ALLOW_SYS"
+    sudo chmod 0600 "$USB_ALLOW_SYS"
     sudo chown root:root "$USB_ALLOW_SYS"
     # Persist interface restriction alongside vid:pid in usb-allowlist.conf so
     # subsequent `usbguard-ctl.sh regenerate` / `harden` never widens it to HID.

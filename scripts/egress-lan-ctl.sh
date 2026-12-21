@@ -397,7 +397,7 @@ cmd_apply() {
       if [[ -n "$ssh_peer" ]] && _valid_single_host_ip "$ssh_peer" && ! _is_laptop_chassis; then
         echo "$ssh_peer  # auto-seeded SSH peer"
       fi
-    } | sudo install -m 0644 -o root -g root /dev/stdin "$TRUSTED_SYS"
+    } | sudo install -m 0600 -o root -g root /dev/stdin "$TRUSTED_SYS"
   fi
   # Validate and install nftables rules strictly inside a root-only 0700 /run dir (zero /tmp TOCTOU).
   printf '%s\n' "$nft_content" | sudo bash -c '
@@ -479,7 +479,7 @@ cmd_allow() {
   sudo install -d -m 0755 /etc/dotfiles
   sudo chattr -i "$TRUSTED_SYS" 2>/dev/null || true
   sudo touch "$TRUSTED_SYS"
-  sudo chmod 0644 "$TRUSTED_SYS"
+  sudo chmod 0600 "$TRUSTED_SYS"
   sudo chown root:root "$TRUSTED_SYS"
   if ! grep -qxF "$target" "$TRUSTED_SYS" 2>/dev/null; then
     printf '%s\n' "$target" | sudo tee -a "$TRUSTED_SYS" >/dev/null

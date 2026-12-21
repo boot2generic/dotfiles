@@ -1,0 +1,56 @@
+name: Dotfiles Security & Test CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-audit:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install CI verification tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            apparmor \
+            bash \
+            bats \
+            ca-certificates \
+            gcc \
+            git \
+            gnupg \
+            libc6-dev \
+            linux-libc-dev \
+            openssl \
+            python3 \
+            python3-pytest \
+            python3-tomlkit \
+            shellcheck
+
+      - name: ShellCheck modular libraries & new helpers
+        run: |
+          shellcheck -S warning \
+            scripts/lib/detect-hw.sh \
+            scripts/lib/ebpf-guard.sh \
+            scripts/lib/hardened-malloc.sh \
+            tests/run-tests.sh
+
+      - name: Run pytest security suite
+        run: PYTHONDONTWRITEBYTECODE=1 pytest -v tests/
+
+      - name: Run bats CLI & C-helper suite
+        run: bats tests/dotfiles_cli.bats
+
+      - name: Run 7-gate security-by-design audit
+        run: ./scripts/security-audit.sh --ci --skip-drift

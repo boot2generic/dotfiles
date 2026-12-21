@@ -28,6 +28,7 @@ Column {
     required property var doc
 
     property var _c: doc ? doc.connections : null
+    property string _mode: _c && _c.mode ? String(_c.mode) : (doc && doc.telemetry_mode ? String(doc.telemetry_mode) : "workstation")
     property var _rows: _c ? _c.rows : []
     property var _collapsed: _c ? _c.collapsed : []
     property var _closed: _c && _c.recent_closed ? _c.recent_closed : []
@@ -35,6 +36,7 @@ Column {
     property var _s: _c ? _c.summary : null
 
     property var expandedKeys: ({})
+    property bool expandAllApps: false
     property string copiedKey: ""
 
     function toggleKey(k) {
@@ -71,7 +73,46 @@ Column {
     readonly property int _raddrChars: Math.max(16, Math.min(46, Math.floor(_availSlots * 0.56)))
     readonly property int _procChars: Math.max(0, _meter.slots - 45 - _raddrChars)
 
-    SectionHeader { title: "  CONNECTIONS"; topSpacing: 12 }
+    Item {
+        width: root.width
+        height: connHdr.implicitHeight
+
+        SectionHeader {
+            id: connHdr
+            width: parent.width
+            title: root._mode === "server" ? "  CONNECTIONS [SERVER RAW]" : "  CONNECTIONS"
+            topSpacing: 12
+        }
+
+        Rectangle {
+            visible: root._collapsed.length > 0
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 2
+            width: foldLbl.implicitWidth + 10
+            height: foldLbl.implicitHeight + 2
+            color: root.expandAllApps ? "#3300e5ff" : "#2200ff41"
+            border.color: root.expandAllApps ? PlasmaCore.Theme.linkColor : PlasmaCore.Theme.positiveTextColor
+            border.width: 1
+            radius: 2
+
+            Text {
+                id: foldLbl
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: root.expandAllApps ? "collapse apps ▴" : "expand apps (" + root._collapsed.length + ") ▾"
+                color: PlasmaCore.Theme.textColor
+                font.family: DataConstants.font
+                font.pointSize: DataConstants.bodyPointSize
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.expandAllApps = !root.expandAllApps
+            }
+        }
+    }
 
     Text {
         textFormat: Text.PlainText
@@ -215,6 +256,26 @@ Column {
             Text {
                 textFormat: Text.PlainText
                 text: " pivot!"
+                color: PlasmaCore.Theme.negativeTextColor
+                font.family: DataConstants.font
+                font.pointSize: DataConstants.bodyPointSize
+            }
+        }
+        // Threat-intelligence feed match count (only when > 0)
+        Row {
+            spacing: 0
+            visible: _s !== null && _s !== undefined && _s.threat !== undefined && _s.threat > 0
+            Cell { text: "   "; chars: 3; color: PlasmaCore.Theme.textColor }
+            Text {
+                textFormat: Text.PlainText
+                text: _s !== null && _s !== undefined && _s.threat !== undefined ? String(_s.threat) : ""
+                color: PlasmaCore.Theme.negativeTextColor
+                font.family: DataConstants.font
+                font.pointSize: DataConstants.bodyPointSize
+            }
+            Text {
+                textFormat: Text.PlainText
+                text: " threat!"
                 color: PlasmaCore.Theme.negativeTextColor
                 font.family: DataConstants.font
                 font.pointSize: DataConstants.bodyPointSize
@@ -383,56 +444,122 @@ Column {
         }
     }
 
-    // ── collapsed rows ──────────────────────────────────────────────
+    // ── verified normal app traffic profile rows (clickable drawer) ──
     Repeater {
         model: root._collapsed
-        Row {
+        Column {
+            id: aWrap
+            width: root.width
             spacing: 0
 
             property var _m: modelData
+            property string _key: "app:" + String(_m.proc)
+            property bool _hasDetail: _m.detail !== null && _m.detail !== undefined && String(_m.detail).length > 0
+            property bool _open: root.expandAllApps || root.expandedKeys[_key] === true
             property color _base: PlasmaCore.Theme.positiveTextColor
+            property string _metaStr: (
+                (_m.hosts !== undefined && _m.hosts !== null ? " · " + _m.hosts + "h" : "")
+                + (_m.local !== undefined && _m.local !== null && _m.local > 0 ? " · " + _m.local + " local" : "")
+                + (_m.profile ? " · " + String(_m.profile) : "")
+                + (_m.verdict ? " · " + String(_m.verdict) : "")
+            )
 
-            Cell {
-                // "  [proc ×n" — adapts dynamically to widget width.
-                text: "  [" + _m.proc + " ×" + _m.count
-                chars: Math.min(
-                    Math.max(14, ("  [" + _m.proc + " ×" + _m.count).length + 1),
-                    Math.max(14, _meter.slots - 34)
-                )
-                color: _base
-            }
-            Cell { text: "  "; chars: 2; color: _base }
-            Text {
-                textFormat: Text.PlainText
-                text: String(_m["public"])
-                color: _m["public"] > 0 ? PlasmaCore.Theme.neutralTextColor : _base
-                font.family: DataConstants.font
-                font.pointSize: DataConstants.bodyPointSize
-            }
-            Text {
-                textFormat: Text.PlainText
-                text: "→pub"
-                color: _base
-                font.family: DataConstants.font
-                font.pointSize: DataConstants.bodyPointSize
-            }
-            Row {
-                spacing: 0
-                visible: _m["new"] > 0
+            Item {
+                width: root.width
+                height: aRow.implicitHeight
+
                 Text {
+                    id: aRow
                     textFormat: Text.PlainText
-                    text: "  " + _m["new"] + " new"
-                    color: _base
+                    width: root.width
+                    elide: Text.ElideRight
+                    color: aWrap._base
                     font.family: DataConstants.font
                     font.pointSize: DataConstants.bodyPointSize
+                    text: "  ✓ [" + String(aWrap._m.proc) + " ×" + String(aWrap._m.count)
+                          + aWrap._metaStr
+                          + (aWrap._m["new"] > 0 ? " · " + String(aWrap._m["new"]) + " new" : "")
+                          + "  ↑" + String(aWrap._m.up_human) + " ↓" + String(aWrap._m.down_human)
+                          + "]" + (aWrap._hasDetail ? (aWrap._open ? " ▾" : " ▸") : "")
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: aWrap._hasDetail
+                    cursorShape: aWrap._hasDetail ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: root.toggleKey(aWrap._key)
                 }
             }
-            Text {
-                textFormat: Text.PlainText
-                text: "  ↑" + _m.up_human + " ↓" + _m.down_human + "]"
-                color: _base
-                font.family: DataConstants.font
-                font.pointSize: DataConstants.bodyPointSize
+
+            Rectangle {
+                visible: aWrap._open && aWrap._hasDetail
+                width: root.width
+                height: visible ? adCol.implicitHeight + 8 : 0
+                color: "#cc080c14"
+                border.color: aWrap._base
+                border.width: 1
+                radius: 3
+
+                Column {
+                    id: adCol
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 4 }
+                    spacing: 2
+
+                    Repeater {
+                        model: aWrap._hasDetail ? String(aWrap._m.detail).split("\n") : []
+                        Text {
+                            textFormat: Text.PlainText
+                            width: adCol.width
+                            text: "  " + modelData
+                            color: PlasmaCore.Theme.textColor
+                            font.family: DataConstants.font
+                            font.pointSize: DataConstants.bodyPointSize
+                            wrapMode: Text.WrapAnywhere
+                        }
+                    }
+
+                    Row {
+                        visible: aWrap._m.cmd !== null && aWrap._m.cmd !== undefined && String(aWrap._m.cmd).length > 0
+                        width: parent.width
+                        spacing: 6
+
+                        Text {
+                            textFormat: Text.PlainText
+                            width: Math.max(0, parent.width - acPill.width - 6)
+                            text: "$ " + (aWrap._m.cmd ? aWrap._m.cmd : "")
+                            color: PlasmaCore.Theme.disabledTextColor
+                            font.family: DataConstants.font
+                            font.pointSize: DataConstants.bodyPointSize
+                            elide: Text.ElideRight
+                        }
+
+                        Rectangle {
+                            id: acPill
+                            width: acLbl.implicitWidth + 8
+                            height: acLbl.implicitHeight + 2
+                            color: "#3300e5ff"
+                            border.color: PlasmaCore.Theme.highlightColor
+                            border.width: 1
+                            radius: 2
+
+                            Text {
+                                textFormat: Text.PlainText
+                                id: acLbl
+                                anchors.centerIn: parent
+                                text: root.copiedKey === aWrap._key ? "copied ✓" : "copy"
+                                color: PlasmaCore.Theme.textColor
+                                font.family: DataConstants.font
+                                font.pointSize: DataConstants.bodyPointSize
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.copyCmd(aWrap._key, aWrap._m.cmd)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

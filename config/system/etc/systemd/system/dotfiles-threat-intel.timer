@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh dotfiles local IP/CIDR Threat-Intelligence feeds every 12h
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=12h
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

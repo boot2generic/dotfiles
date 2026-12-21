@@ -102,8 +102,14 @@ Item {
         // Does NOT require QML_XHR_ALLOW_FILE_READ=1 on plasmashell (keeps Qt's
         // global file:// XHR restriction intact for all desktop plasmoids & apps).
         var c = Math.floor(Date.now() / 1000 / 5)
-        _candUrls = [DataConstants.docUrl(c), DataConstants.docUrl(c - 1),
-                     DataConstants.docUrl(c - 2)]
+        _candUrls = [
+            DataConstants.docUrl(c),
+            DataConstants.docUrl(c - 1),
+            DataConstants.docUrl(c - 2),
+            DataConstants.docUrl(c - 3),
+            DataConstants.docUrl(c - 4),
+            DataConstants.docUrl(c - 5)
+        ]
         loadCandidate(0)
     }
 

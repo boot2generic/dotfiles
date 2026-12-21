@@ -179,6 +179,7 @@ def _mock_doc() -> dict:
     return {
         "version": 1,
         "ts": now,
+        "telemetry_mode": "workstation",
         "recent_events": [
             {"id": "inbound:192.168.122.77", "sev": "bad", "ago": "4s",
              "text": "LAN SCAN 192.168.122.77 (ports 22,445,3389,5900,8080)"},
@@ -308,8 +309,10 @@ def _mock_doc() -> dict:
             ],
         },
         "connections": {
+            "mode": "workstation",
             "summary": {"total": 4, "public": 2, "long": 1, "new": 2,
-                        "beacon": 1, "bypass": 0, "new_subnet": 1, "pivot": 1},
+                        "beacon": 1, "bypass": 0, "new_subnet": 1, "pivot": 1,
+                        "threat": 0, "anomalies": 0, "app_normal": 9},
             "rows": [
                 {"marker": "⚠", "proto": "tcp", "dir": ">", "lport": 51001,
                  "raddr": "192.168.122.50:445", "up_human": "2.1K/s", "down_human": "512B/s",
@@ -335,8 +338,12 @@ def _mock_doc() -> dict:
                  "cmd": "ss -tanip | grep -F '203.0.113.9'"},
             ],
             "collapsed": [
-                {"proc": "firefox", "count": 9, "public": 9, "new": 1,
-                 "up_human": "4.2K/s", "down_human": "82.1K/s"},
+                {"proc": "firefox", "count": 9, "public": 9, "new": 1, "hosts": 4,
+                 "category": "browser", "profile": "HTTPS/QUIC:443", "verdict": "normal",
+                 "exe": "/usr/lib/firefox-esr/firefox-esr",
+                 "up_human": "4.2K/s", "down_human": "82.1K/s",
+                 "detail": "verdict: ✓ NORMAL for firefox (browser) — verified binary, clean runtime, expected HTTPS/QUIC:443\nexe:     /usr/lib/firefox-esr/firefox-esr\ntraffic: 9 socket(s) across 4 public host(s)  (↑4.2K/s ↓82.1K/s)",
+                 "cmd": "ss -tunap | grep -F firefox"},
             ],
             "truncated": 0,
         },
@@ -366,8 +373,13 @@ def _poller_json_path() -> Path:
     return base / "dotfiles" / "security-panel.json"
 
 
-def _fetch_doc(state_dir: str, force_fresh: bool = False) -> dict:
-    """Reuse fresh Plasma poller JSON when available; otherwise collect in-process."""
+def _fetch_doc(
+    state_dir: str,
+    force_fresh: bool = False,
+    mode_override: str | None = None,
+) -> dict:
+    """Reuse fresh Plasma poller JSON when available (unless mode_override
+    disagrees with its telemetry_mode); otherwise collect in-process."""
     if not force_fresh:
         pj = _poller_json_path()
         try:
@@ -375,14 +387,19 @@ def _fetch_doc(state_dir: str, force_fresh: bool = False) -> dict:
             if (time.time() - st.st_mtime) < 4.5:
                 doc = json.loads(pj.read_text(encoding="utf-8"))
                 if isinstance(doc, dict) and "version" in doc:
-                    return doc
+                    doc_mode = doc.get("telemetry_mode") or (doc.get("connections") or {}).get("mode")
+                    if not mode_override or doc_mode == mode_override:
+                        return doc
         except Exception:
             pass
     prev_notify = os.environ.get("DOTFILES_NO_NOTIFY")
     prev_fast = os.environ.get("SECURITYPANEL_FORCE_FAST")
+    prev_mode = os.environ.get("DOTFILES_TELEMETRY_MODE")
     os.environ["DOTFILES_NO_NOTIFY"] = "1"
-    if force_fresh:
+    if force_fresh or mode_override:
         os.environ["SECURITYPANEL_FORCE_FAST"] = "1"
+    if mode_override:
+        os.environ["DOTFILES_TELEMETRY_MODE"] = mode_override
     try:
         return spd.build_doc(state_dir)
     finally:
@@ -394,6 +411,10 @@ def _fetch_doc(state_dir: str, force_fresh: bool = False) -> dict:
             os.environ.pop("SECURITYPANEL_FORCE_FAST", None)
         else:
             os.environ["SECURITYPANEL_FORCE_FAST"] = prev_fast
+        if prev_mode is None:
+            os.environ.pop("DOTFILES_TELEMETRY_MODE", None)
+        else:
+            os.environ["DOTFILES_TELEMETRY_MODE"] = prev_mode
 
 
 # ── Clipboard copy (Wayland -> X11 -> OSC 52 SSH/tmux passthrough) ──────
@@ -568,6 +589,11 @@ def _build_sections(doc: dict, col_w: int, show_all_health: bool) -> tuple[list[
     disp = sys_d.get("displays")
     if isinstance(disp, dict) and disp.get("text"):
         s_rows.append(_Row(f"Disp   {disp['text']}", _SEV_STYLE.get(disp.get("sev", "ok"), "text")))
+    h_all_pre = doc.get("health") or []
+    for hr in h_all_pre:
+        if hr.get("key") == "ebpf_guard":
+            s_rows.append(_Row(f"eBPF   {hr.get('text', '?')}", _SEV_STYLE.get(hr.get("sev", "dim"), "dim")))
+            break
     left.append(("SYSTEM", "border", s_rows))
 
     # 3. HEALTH (Exception-First Posture Bar + alerts or all 33 checks)
@@ -793,8 +819,10 @@ def _build_sections(doc: dict, col_w: int, show_all_health: bool) -> tuple[list[
         c_hdr_bits.append(f"{csum['bypass']} BYP!")
     if csum.get("pivot"):
         c_hdr_bits.append(f"{csum['pivot']} PIVOT!")
+    if csum.get("threat"):
+        c_hdr_bits.append(f"{csum['threat']} THREAT!")
     c_rows: list[_Row] = [
-        _Row("  ".join(c_hdr_bits), "red" if csum.get("pivot") or csum.get("bypass") else "cyan"),
+        _Row("  ".join(c_hdr_bits), "red" if csum.get("pivot") or csum.get("bypass") or csum.get("threat") else "cyan"),
         _Row("M PRO D :LPORT REMOTE              ↑TX      ↓RX      AGE  PROC", "dim"),
     ]
     for idx, r in enumerate(conn.get("rows") or []):
@@ -832,17 +860,26 @@ def _build_sections(doc: dict, col_w: int, show_all_health: bool) -> tuple[list[
             detail=r.get("detail"),
             cmd=r.get("cmd"),
         ))
-    for col_r in (conn.get("collapsed") or [])[:4]:
+    for idx, col_r in enumerate((conn.get("collapsed") or [])[:12]):
+        hosts_s = f" · {col_r['hosts']}h" if col_r.get("hosts") is not None else ""
+        prof_s = f" · {col_r['profile']}" if col_r.get("profile") else ""
+        verd_s = f" · {col_r['verdict']}" if col_r.get("verdict") else ""
         c_rows.append(_Row(
-            f"  [{col_r.get('proc')} ×{col_r.get('count')}  {col_r.get('public')}→pub  "
+            f"✓ [{col_r.get('proc')} ×{col_r.get('count')}{hosts_s}{prof_s}{verd_s}  "
             f"↑{col_r.get('up_human')} ↓{col_r.get('down_human')}]",
-            "dim",
+            "green",
+            key=f"app:{idx}:{col_r.get('proc')}",
+            section="CONNECTIONS",
+            detail=col_r.get("detail"),
+            cmd=col_r.get("cmd"),
         ))
     if not (conn.get("rows") or conn.get("recent_closed") or conn.get("collapsed")):
         c_rows.append(_Row("  (no active connections)", "dim"))
+    c_mode = str(conn.get("mode") or doc.get("telemetry_mode") or "workstation").lower()
+    c_mode_tag = "SERVER RAW" if c_mode == "server" else "WORKSTATION"
     right.append((
-        "CONNECTIONS (live + 15s closed ×)",
-        "red" if csum.get("pivot") or csum.get("bypass") else "border",
+        f"CONNECTIONS [{c_mode_tag}] (live + 15s closed ×)",
+        "red" if csum.get("pivot") or csum.get("bypass") or csum.get("threat") else "border",
         c_rows,
     ))
 
@@ -898,7 +935,9 @@ def render_dump(doc: dict, width: int, plain: bool = False, show_all: bool = Fal
 
     hard = "HARDENED" if os.path.isfile("/etc/dotfiles-hardened") else "INSTALL MODE"
     host = _sanitize_term(str((doc.get("system") or {}).get("host", "?")))
-    hdr = f" SECTOP · {host} · {hard} · {time.strftime('%H:%M:%S')} "
+    tmode = str(doc.get("telemetry_mode") or (doc.get("connections") or {}).get("mode") or "workstation").lower()
+    m_lbl = "SERVER-RAW" if tmode == "server" else "WORKSTATION"
+    hdr = f" SECTOP · {host} · {hard} · {m_lbl} · {time.strftime('%H:%M:%S')} "
     if not plain:
         hdr = f"{_ANSI['bold']}{_ANSI['cyan']}{hdr}{_ANSI['reset']}"
     return f"{hdr}\n{body}\n"
@@ -961,7 +1000,7 @@ def _safe_add(stdscr, y: int, x: int, s: str, attr: int, max_x: int) -> None:
         pass
 
 
-def _run_curses(stdscr, mock_init: bool, interval: float) -> int:
+def _run_curses(stdscr, mock_init: bool, interval: float, mode_init: str | None = None) -> int:
     try:
         curses.curs_set(0)
     except curses.error:
@@ -979,6 +1018,7 @@ def _run_curses(stdscr, mock_init: bool, interval: float) -> int:
         "doc": _mock_doc() if mock_init else None,
         "mock": mock_init,
         "force": False,
+        "mode_override": mode_init,
         "last_err": "",
     }
 
@@ -988,13 +1028,14 @@ def _run_curses(stdscr, mock_init: bool, interval: float) -> int:
             with lock:
                 is_mock = shared["mock"]
                 force = shared["force"]
+                m_ovr = shared["mode_override"]
                 shared["force"] = False
             if is_mock:
                 with lock:
                     shared["doc"] = _mock_doc()
             else:
                 try:
-                    d = _fetch_doc(state_dir, force_fresh=(force or first))
+                    d = _fetch_doc(state_dir, force_fresh=(force or first), mode_override=m_ovr)
                     with lock:
                         shared["doc"] = d
                         shared["last_err"] = ""
@@ -1095,10 +1136,12 @@ def _run_curses(stdscr, mock_init: bool, interval: float) -> int:
             n_bad = sum(1 for r in h_all if r.get("sev") == "bad")
             n_ok = len(h_all) - n_bad - sum(1 for r in h_all if r.get("sev") == "warn")
             mock_tag = " [MOCK]" if is_mock else ""
+            tmode = str(doc.get("telemetry_mode") or (doc.get("connections") or {}).get("mode") or "workstation").lower()
+            m_lbl = "SERVER-RAW" if tmode == "server" else "WORKSTATION"
             top_bar = (
-                f" SECTOP{mock_tag} · {host} · {hard} · {n_ok}/{len(h_all)} OK"
+                f" SECTOP{mock_tag} · {host} · {hard} · {m_lbl} · {n_ok}/{len(h_all)} OK"
                 f"{f' · {n_bad} ALERT!' if n_bad else ''} · {time.strftime('%H:%M:%S')} "
-                f"  [↑↓/jk] [Enter] drawer  [a] all  [y] copy  [r] refresh  [?] help  [q] quit"
+                f"  [↑↓/jk] [Enter] drawer  [v] raw/app  [a] all  [y] copy  [r] refresh  [?] help  [q] quit"
             )
             _safe_add(stdscr, 0, 0, _trunc(top_bar, max_x).ljust(max_x), attrs["bar"], max_x)
 
@@ -1122,7 +1165,7 @@ def _run_curses(stdscr, mock_init: bool, interval: float) -> int:
             # Footer bar
             now = time.monotonic()
             if show_help:
-                foot = " KEYS: ↑↓/jk select · Tab/S-Tab jump section · Enter/Space drawer · a toggle all health · y copy cmd (OSC52) · r refresh · m mock · q quit "
+                foot = " KEYS: ↑↓/jk select · Tab/S-Tab jump section · Enter/Space drawer · v toggle raw/app mode · a toggle all health · y copy cmd (OSC52) · r refresh · m mock · q quit "
             elif flash_msg and now < flash_until:
                 foot = f" {flash_msg} "
             elif last_err:
@@ -1182,6 +1225,23 @@ def _run_curses(stdscr, mock_init: bool, interval: float) -> int:
                 else:
                     flash_msg = "selected row has no remediation command"
                 flash_until = time.monotonic() + 2.2
+            elif ch in (ord("v"), ord("V")):
+                with lock:
+                    cur_m = str(
+                        (shared["doc"] or {}).get("telemetry_mode")
+                        or shared["mode_override"]
+                        or "workstation"
+                    ).lower()
+                    nxt_m = "workstation" if cur_m == "server" else "server"
+                    shared["mode_override"] = nxt_m
+                    shared["force"] = True
+                sleeper.wake()
+                flash_msg = (
+                    "view: SERVER-RAW (all individual sockets)"
+                    if nxt_m == "server"
+                    else "view: WORKSTATION (app-profiled; locked raw on hardened servers)"
+                )
+                flash_until = time.monotonic() + 2.5
             elif ch in (ord("r"), ord("R")):
                 with lock:
                     shared["force"] = True
@@ -1215,21 +1275,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--all", action="store_true", help="Show all HEALTH checks (disable Exception-First)")
     ap.add_argument("--width", type=int, default=0, help="Override frame width for --once")
     ap.add_argument("--interval", type=float, default=2.0, help="Refresh interval in seconds (default 2.0)")
+    ap.add_argument("--mode", choices=["auto", "workstation", "server"], default="auto",
+                    help="Override telemetry visibility mode (server=100%% raw sockets, workstation=app-profiled)")
     args = ap.parse_args(argv)
+    mode_ovr = None if args.mode == "auto" else args.mode
 
     if args.json:
-        doc = _mock_doc() if args.mock else _fetch_doc(_sectop_state_dir(), force_fresh=True)
+        doc = _mock_doc() if args.mock else _fetch_doc(_sectop_state_dir(), force_fresh=True, mode_override=mode_ovr)
         sys.stdout.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
         return 0
 
     if args.once or not sys.stdout.isatty():
-        doc = _mock_doc() if args.mock else _fetch_doc(_sectop_state_dir(), force_fresh=True)
+        doc = _mock_doc() if args.mock else _fetch_doc(_sectop_state_dir(), force_fresh=True, mode_override=mode_ovr)
         w = args.width if args.width > 0 else shutil.get_terminal_size((140, 40)).columns
         plain = args.plain or bool(os.environ.get("NO_COLOR")) or not sys.stdout.isatty()
         sys.stdout.write(render_dump(doc, w, plain=plain, show_all=args.all))
         return 0
 
-    return curses.wrapper(_run_curses, args.mock, max(0.5, args.interval))
+    return curses.wrapper(_run_curses, args.mock, max(0.5, args.interval), mode_ovr)
 
 
 if __name__ == "__main__":

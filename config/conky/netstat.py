@@ -57,10 +57,18 @@ try:
 except Exception:
     _pf = None  # type: ignore
 
-# Outbound RFC1918 lateral-movement / pivot target ports & legitimate admin tools.
+try:
+    import threat_intel as _ti
+except Exception:
+    _ti = None  # type: ignore
+
+# Outbound RFC1918 lateral-movement / pivot target ports (matches scripts/egress-lan-ctl.sh;
+# standard web 80/443 and Proxmox Web UI 8006 are allowed on known local LANs).
 PIVOT_PORTS: set[int] = {
-    22, 23, 135, 139, 389, 445, 636, 1080, 1433, 2375, 2376,
-    3306, 3389, 5432, 5900, 5985, 5986, 6379, 6443, 8006, 9050, 10250, 27017,
+    22, 23, 111, 135, 139, 389, 445, 512, 513, 514, 636, 873, 1080, 1433, 1521,
+    2049, 2375, 2376, 2379, 3306, 3389, 5432,
+    5900, 5901, 5902, 5903, 5904, 5905, 5906, 5907, 5908, 5909,
+    5985, 5986, 6379, 6443, 9050, 9100, 9200, 10250, 11211, 27017,
 }
 ADMIN_CLIENTS: set[str] = {
     "ssh", "scp", "sftp", "remmina", "xfreerdp", "wlfreerdp",
@@ -413,7 +421,7 @@ def parse_ss(flags, proto, keep_states, state_dir: str | None = None,
     return conns
 
 
-def collect(state_dir: str | None = None) -> dict:
+def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
     """Parse ss, diff the byte counters, persist state, detect beacons,
     sort, and split individual/collapsed — everything the top-level script
     used to do — and return a structured result.
@@ -421,13 +429,16 @@ def collect(state_dir: str | None = None) -> dict:
     Return shape (renderer-internal `_`-prefixed fields are stripped from
     the JSON by the aggregator):
         empty         bool — no active connections
-        summary       {total, public, long, new, beacon}  (ALL conns)
+        mode          "workstation" | "server"
+        summary       {total, public, long, new, beacon, bypass, new_subnet,
+                       pivot, anomalies, app_normal}  (ALL conns)
         rows          per individual connection: marker, proto (lowercase
-                      tcp/udp/icm), dir ("<"|"<>"), lport, raddr,
+                      tcp/udp/icm), dir ("<"|">"), lport, raddr,
                       up_rate/down_rate (bytes/s raw), up_human/down_human,
                       age_s (float), age_str, proc, sev (ok/warn/bad)
-        collapsed     per folded process: proc, count, public, new,
-                      up_human, down_human
+        collapsed     per folded verified app (workstation mode only; [] in
+                      server mode): proc, count, public, new, hosts, category,
+                      profile, verdict, exe, up_human, down_human, detail, cmd
         truncated     connections hidden by MAX_SHOW_JSON (plasma budget)
         _header       the rendered Σ summary line
         _row_lines    the rendered row strings (in display order)
@@ -437,12 +448,73 @@ def collect(state_dir: str | None = None) -> dict:
     order as the original top-level script.
     """
     state = _state_path(state_dir)
+    telemetry_mode = (
+        (_pf._normalize_telemetry_mode(mode) or _pf.get_telemetry_mode())
+        if _pf else (mode or "workstation")
+    )
 
     now = time.time()
     lports = _listening_ports()
     conns = parse_ss(["-ta"], "TCP", keep_states={"ESTAB"}, state_dir=state_dir, listen_ports=lports)
     conns += parse_ss(["-ua"], "UDP", keep_states={"UNCONN", "ESTAB"}, state_dir=state_dir, listen_ports=lports)
     conns += parse_ss(["-wa"], "ICM", keep_states={"UNCONN", "ESTAB"}, state_dir=state_dir, listen_ports=lports)
+
+    try:
+        import ebpf_client as _ebpf  # type: ignore
+    except Exception:
+        _ebpf = None
+    ebpf_data = _ebpf.get_status(state_dir) if _ebpf else {}
+    if isinstance(ebpf_data, dict):
+        seen_live_remotes = {(c.get("rip"), str(c.get("rport")), c.get("proc")) for c in conns}
+        for blk in (ebpf_data.get("recent_blocked") or [])[:12]:
+            if not isinstance(blk, dict):
+                continue
+            bts = float(blk.get("ts", 0) or 0)
+            if (now - bts) > 120:
+                continue
+            dst_ip = str(blk.get("dst") or "?")
+            dport_s = str(int(blk.get("dport", 0) or 0))
+            bproto = str(blk.get("proto") or "tcp").upper()[:3]
+            bcomm = str(blk.get("comm") or "?")[:40]
+            bpid = str(blk.get("pid") or "")
+            frem = f"{dst_ip}:{dport_s}"
+            conns.append({
+                "proto": bproto, "dir": "→ OUT", "lport": "0",
+                "raddr": short_addr(frem), "full_remote": frem,
+                "local": "eBPF", "rip": dst_ip, "rport": dport_s,
+                "proc": f"[BLOCKED:eBPF!]{bcomm}", "pid": bpid or None,
+                "sent": 0, "recv": 0, "key": f"ebpf-blk:{bproto}:{frem}:{bpid}:{int(bts)}",
+                "age": max(0.0, now - bts), "is_new": True, "is_long": False,
+                "is_public": not is_private(dst_ip), "is_lan": _is_lan_peer(dst_ip),
+                "is_pivot_bad": True, "ti_tier": 1,
+                "ti_hit": {"badge": "[BLOCKED:eBPF!]", "tier": 1, "feed": "ebpf_lpm",
+                           "desc": "Kernel eBPF cgroup/connect dropped outbound Tier-1 C2",
+                           "matched": dst_ip},
+                "ti_badge": "[BLOCKED:eBPF!]",
+            })
+        for ec in (ebpf_data.get("recent_connects") or [])[:16]:
+            if not isinstance(ec, dict):
+                continue
+            ets = float(ec.get("ts", 0) or 0)
+            if (now - ets) > 10:
+                continue
+            dst_ip = str(ec.get("dst") or "")
+            if not dst_ip or is_private(dst_ip):
+                continue
+            dport_s = str(int(ec.get("dport", 0) or 0))
+            eproto = str(ec.get("proto") or "tcp").upper()[:3]
+            ecomm = str(ec.get("comm") or "?")[:40]
+            if (dst_ip, dport_s, ecomm) in seen_live_remotes:
+                continue
+            seen_live_remotes.add((dst_ip, dport_s, ecomm))
+            frem = f"{dst_ip}:{dport_s}"
+            conns.append({
+                "proto": eproto, "dir": "→ OUT", "lport": "ephm",
+                "raddr": short_addr(frem), "full_remote": frem,
+                "local": "eBPF", "rip": dst_ip, "rport": dport_s,
+                "proc": f"[eBPF]{ecomm}", "pid": str(ec.get("pid") or "") or None,
+                "sent": 0, "recv": 0, "key": f"ebpf-con:{eproto}:{frem}:{ecomm}",
+            })
 
     # Load previous snapshot.  Schema:
     #   {"time": <epoch>,
@@ -487,7 +559,9 @@ def collect(state_dir: str | None = None) -> dict:
     # 8 timestamps onto `now` and destroy the regularity signal.
     triples_logged_this_poll: set[str] = set()
     mounts = _pf.get_verified_appimage_mounts() if _pf else {}
-    browser_cache: dict[str, str | None] = {}
+    local_policy = _pf.get_local_network_policy() if _pf else None
+    app_cache: dict[tuple[str, str], dict | None] = {}
+    id_cache: dict[tuple[str, str], dict] = {}
     for c in conns:
         old = prev.get(c["key"])
         if old and len(old) >= 3:
@@ -503,37 +577,115 @@ def collect(state_dir: str | None = None) -> dict:
         c["is_lan"]     = _is_lan_peer(c["rip"])
         c["_first_seen"] = first_seen
 
-        # Outbound LAN lateral-movement / pivot classification
+        # Outbound LAN lateral-movement / pivot classification aligned with
+        # host routes + root-owned /etc/dotfiles/trusted-lan.conf rules.
         proc_base = c["proc"].split()[0] if c["proc"] else c["proc"]
         rport_i = int(c["rport"]) if str(c["rport"]).isdigit() else 0
-        is_out_lan = c["dir"].startswith("→") and c["is_lan"] and rport_i not in (53, 67, 68, 123)
-        c["is_pivot_bad"] = bool(is_out_lan and rport_i in PIVOT_PORTS and proc_base not in ADMIN_CLIENTS)
-        c["is_pivot_adm"] = bool(is_out_lan and rport_i in PIVOT_PORTS and proc_base in ADMIN_CLIENTS)
-        if is_out_lan and proc_base and proc_base != "-":
-            lt = prev_lan_targets.setdefault(proc_base, {})
-            lt[c["rip"]] = now
-
-        # Kernel-provenance verified browser classification (blocks `/tmp/zen` masquerades).
-        pid_s = c.get("pid")
-        if pid_s and _pf:
-            if pid_s not in browser_cache:
-                browser_cache[pid_s] = _pf.classify_browser_pid(pid_s, proc_base, mounts)
-            b_name = browser_cache[pid_s]
+        local_eval = (
+            _pf.evaluate_local_peer(c["rip"], c["proto"], rport_i, c["dir"], local_policy)
+            if (_pf and (c["is_lan"] or not c["is_public"]))
+            else None
+        )
+        c["local_eval"] = local_eval
+        is_out_lan = c["dir"].startswith("→") and c["is_lan"] and rport_i not in (53, 67, 68, 123, 853)
+        if local_eval is not None:
+            is_rule_viol = bool(local_eval.get("rule_violation"))
+            c["is_pivot_bad"] = bool(is_rule_viol and proc_base not in ADMIN_CLIENTS)
+            c["is_pivot_adm"] = bool(is_rule_viol and proc_base in ADMIN_CLIENTS)
+            is_untrusted_lan_target = bool(is_out_lan and not local_eval.get("trusted_rule") and not local_eval.get("vm_bridge"))
         else:
-            b_name = proc_base if proc_base in COLLAPSE_PROCS else None
+            c["is_pivot_bad"] = bool(is_out_lan and rport_i in PIVOT_PORTS and proc_base not in ADMIN_CLIENTS)
+            c["is_pivot_adm"] = bool(is_out_lan and rport_i in PIVOT_PORTS and proc_base in ADMIN_CLIENTS)
+            is_untrusted_lan_target = is_out_lan
+
+        # Process-name vs. binary identity verification (catches `exec -a zen ...`,
+        # `prctl(PR_SET_NAME, "zen")`, fake kernel threads, and binary mismatches).
+        pid_s = c.get("pid")
+        id_spoof = None
+        if pid_s and _pf:
+            ik = (str(pid_s), proc_base)
+            if ik not in id_cache:
+                id_cache[ik] = _pf.verify_process_identity(pid_s, proc_base, mounts)
+            if not id_cache[ik].get("ok", True):
+                id_spoof = id_cache[ik]
+        c["id_spoof"] = id_spoof
+
+        # Provenance-verified desktop app behavioral profiling (workstation mode
+        # only; server mode keeps 100% raw socket-by-socket visibility).
+        # Blocks `/tmp/Discord` / `/tmp/zen` masquerades, `exec -a` spoofs, and
+        # `ELECTRON_RUN_AS_NODE` / `LD_PRELOAD` hijacks — those break out in RED at bucket 0.
+        app_info = None
+        in_envelope = False
+        anom_badge = None
+        anom_reason = None
+        if telemetry_mode == "workstation" and pid_s and _pf:
+            ck = (str(pid_s), proc_base)
+            if ck not in app_cache:
+                app_cache[ck] = _pf.classify_desktop_app_pid(pid_s, proc_base, mounts)
+            app_info = app_cache[ck]
+            if app_info is not None:
+                in_envelope, anom_badge, anom_reason = _pf.evaluate_app_conn(
+                    app_info, c["proto"], c["dir"], c["rport"], c["is_public"], c["is_lan"],
+                    rip=c["rip"], local_policy=local_policy,
+                )
+        c["app_info"] = app_info
+        c["app_in_envelope"] = in_envelope and (id_spoof is None)
+        c["app_anom_badge"] = anom_badge
+        c["app_anom_reason"] = anom_reason
+        app_group = (
+            str(app_info["app"])
+            if (app_info and app_info.get("status") == "verified" and in_envelope and id_spoof is None)
+            else None
+        )
+        b_name = (
+            str(app_info["app"])
+            if (app_info and app_info.get("status") == "verified" and app_info.get("category") == "browser" and id_spoof is None)
+            else None
+        )
+        c["app_group"] = app_group
         c["browser_group"] = b_name
+
+        # Zero-leak local IP/CIDR threat-intelligence check (Tier 1 C2/DROP/ET,
+        # Tier 2 compromised/scanners, Tier 3 Tor exit on non-browser processes).
+        # Any hit breaks out of workstation app folding immediately.
+        ti_hit = None
+        if _ti is not None and c["is_public"]:
+            cand_ti = _ti.lookup_ip(c["rip"])
+            if cand_ti is not None:
+                if not (cand_ti.get("tier") == 3 and b_name is not None):
+                    ti_hit = cand_ti
+        c["ti_hit"] = ti_hit
+        c["ti_tier"] = int(ti_hit["tier"]) if ti_hit else 0
+        c["ti_badge"] = str(ti_hit["badge"]) if ti_hit else None
+        if ti_hit is not None:
+            app_group = None
+            c["app_group"] = None
+
         is_std_web_browser = bool(
             b_name and str(c["rport"]) in ("80", "443")
-            and not c.get("is_pivot_bad") and not c.get("is_lan_sweep")
+            and not c.get("is_pivot_bad")
+            and ti_hit is None
         )
         c["_std_web_browser"] = is_std_web_browser
+        c["_std_app_conn"] = bool(
+            app_group and not c.get("is_pivot_bad")
+            and ti_hit is None
+        )
+
+        # Only track LAN sweep targets for non-envelope / untrusted sockets so
+        # verified browsers visiting known local LAN web UIs (192.168.1.1, NAS,
+        # Proxmox) do not self-trigger [SWEEP!], while pivot-port scans, unknown
+        # off-subnet RFC1918 scans, and scripts still trigger [SWEEP!].
+        if is_untrusted_lan_target and not c["_std_app_conn"] and proc_base and proc_base != "-":
+            lt = prev_lan_targets.setdefault(proc_base, {})
+            lt[c["rip"]] = now
 
         # Dest port stays constant across a beacon's repeated callbacks,
         # but the local source port is randomized on each new socket — so
         # we MUST key on rport+rip+proc and not on c["key"].
         triple = f"{c['rip']}|{c['rport']}|{c['proc']}"
         c["triple"] = triple
-        if is_newly_appeared and not is_std_web_browser and triple not in triples_logged_this_poll:
+        if is_newly_appeared and not c["_std_app_conn"] and triple not in triples_logged_this_poll:
             triples_logged_this_poll.add(triple)
             hist = new_history.setdefault(triple, [])
             hist.append(now)
@@ -592,9 +744,11 @@ def collect(state_dir: str | None = None) -> dict:
                 sweeping_procs.add(p_name)
 
     for c in conns:
-        c["is_beacon"] = c["triple"] in beaconing
+        c["is_beacon"] = bool((c["triple"] in beaconing) and not c.get("_std_app_conn"))
         pb = c["proc"].split()[0] if c["proc"] else c["proc"]
-        c["is_lan_sweep"] = bool(c.get("is_lan") and pb in sweeping_procs)
+        c["is_lan_sweep"] = bool(
+            c.get("is_lan") and pb in sweeping_procs and (c.get("is_pivot_bad") or not c.get("_std_app_conn"))
+        )
 
     # Tag Mullvad split-tunnel bypasses (per-PID cgroup check) & rolling 14-day
     # first-seen public /24 (or /48) subnets for non-browser processes.
@@ -629,7 +783,7 @@ def collect(state_dir: str | None = None) -> dict:
         if pfx:
             if not ks_existed:
                 known_subnets[pfx] = 0.0
-            elif c.get("browser_group") is None:
+            elif c.get("app_group") is None:
                 if pfx not in known_subnets:
                     known_subnets[pfx] = now
                     ks_changed = True
@@ -656,15 +810,18 @@ def collect(state_dir: str | None = None) -> dict:
     # Save enriched per-conn state so closing sockets leave a 15s trail.
     for c in conns:
         was_alert = bool(
-            (c["is_long"] and c["is_public"] and not c.get("_std_web_browser"))
+            (c["is_long"] and c["is_public"] and not c.get("_std_app_conn"))
             or c["is_beacon"] or c.get("is_bypass")
             or c.get("is_pivot_bad") or c.get("is_lan_sweep")
+            or c.get("ti_tier") == 1
+            or c.get("id_spoof") is not None
+            or c.get("app_anom_badge") in ("[HIJACK!]", "[UNVERIFIED!]", "[FAKE!]", "[PIVOT!]")
         )
         new_conns_state[c["key"]] = [
             c["sent"], c["recv"], c["_first_seen"],
             c["proto"].lower(), "<" if c["dir"].startswith("←") else ">",
             c["lport"], c["raddr"], c.get("full_remote", c["raddr"]),
-            c["proc"], was_alert, bool(c.get("browser_group")),
+            c["proc"], was_alert, bool(c.get("app_group")),
         ]
 
     # Build recently-closed trail (TTL 15s, max 6) for sockets that vanished since last poll.
@@ -677,8 +834,8 @@ def collect(state_dir: str | None = None) -> dict:
             continue
         o_sent, o_recv, _o_fs, o_proto, o_dir, o_lport, o_raddr, o_full_rem, o_proc, o_alert = old[:10]
         pb = str(o_proc).split()[0] if o_proc else ""
-        o_is_browser = bool(old[10]) if len(old) >= 11 else (pb in COLLAPSE_PROCS)
-        if o_is_browser and not o_alert:
+        o_is_folded_app = bool(old[10]) if len(old) >= 11 else (pb in COLLAPSE_PROCS)
+        if telemetry_mode == "workstation" and o_is_folded_app and not o_alert:
             continue
         recent_closed.insert(0, {
             "proto": o_proto, "dir": o_dir, "lport": o_lport,
@@ -739,9 +896,11 @@ def collect(state_dir: str | None = None) -> dict:
 
     if not conns:
         return {"empty": len(closed_json) == 0,
+                "mode": telemetry_mode,
                 "summary": {"total": 0, "public": 0, "long": 0,
                             "new": 0, "beacon": 0, "bypass": 0,
-                            "new_subnet": 0, "pivot": 0},
+                            "new_subnet": 0, "pivot": 0, "threat": 0,
+                            "anomalies": 0, "app_normal": 0},
                 "rows": [], "collapsed": [], "recent_closed": closed_json,
                 "truncated": 0,
                 "_header": "", "_row_lines": [], "_collapsed_lines": [],
@@ -752,13 +911,15 @@ def collect(state_dir: str | None = None) -> dict:
     n_public = sum(1 for c in conns if c["is_public"])
     n_long   = sum(
         1 for c in conns
-        if c["is_long"] and not (c.get("_std_web_browser") and not c.get("is_bypass"))
+        if c["is_long"] and not (c.get("_std_app_conn") and not c.get("is_bypass"))
     )
     n_new    = sum(1 for c in conns if c["is_new"])
     n_beacon = sum(1 for c in conns if c["is_beacon"])
     n_bypass = sum(1 for c in conns if c.get("is_bypass"))
     n_newsub = sum(1 for c in conns if c.get("is_new_subnet"))
     n_pivot  = sum(1 for c in conns if c.get("is_pivot_bad") or c.get("is_lan_sweep"))
+    n_threat = sum(1 for c in conns if c.get("ti_hit"))
+    n_anom   = sum(1 for c in conns if c.get("app_anom_badge") and c.get("app_anom_badge") != "[LAN]")
     pub_str  = f"${{color3}}{n_public}${{color}}→public" if n_public else f"{n_public}→public"
     long_col = "${color5}" if (n_long and n_public) else "${color3}" if n_long else ""
     long_str = f"{long_col}{n_long}${{color}} long" if n_long else f"{n_long} long"
@@ -771,6 +932,8 @@ def collect(state_dir: str | None = None) -> dict:
         header += f"   ${{color3}}{n_bypass}${{color}} bypass"
     if n_pivot:
         header += f"   ${{color5}}{n_pivot}${{color}} pivot!"
+    if n_threat:
+        header += f"   ${{color5}}{n_threat}${{color}} threat!"
 
     # ── Security event log: record periodic-reconnect beacons ──────────
     # A beacon (too-regular reconnect cadence) is the canonical C2 implant
@@ -796,6 +959,36 @@ def collect(state_dir: str | None = None) -> dict:
                         f"{n_pivot} lateral pivot/sweep connection(s)", pdetail)
         else:
             seclog.note("netstat_pivot", "ok", "no lateral pivots")
+        if n_threat:
+            t_t1 = [c for c in conns if c.get("ti_tier") == 1]
+            tdetail = {"hits": [
+                {"remote": c.get("full_remote", c["raddr"]), "proc": c["proc"],
+                 "feed": (c.get("ti_hit") or {}).get("feed"),
+                 "badge": c.get("ti_badge"), "tier": c.get("ti_tier")}
+                for c in conns if c.get("ti_hit")][:20]}
+            seclog.note(
+                "netstat_threat_intel",
+                "bad" if t_t1 else "warn",
+                f"{n_threat} threat-intel IP hit(s) ({len(t_t1)} Tier-1 C2/DROP)",
+                tdetail,
+            )
+        else:
+            seclog.note("netstat_threat_intel", "ok", "no threat-intel hits")
+        spoof_conns = [c for c in conns if c.get("id_spoof") or c.get("app_anom_badge") == "[FAKE!]"]
+        if spoof_conns:
+            sdetail = {"spoofed": [
+                {"proc": c["proc"], "remote": c.get("full_remote", c["raddr"]),
+                 "exe": (c.get("id_spoof") or c.get("app_info") or {}).get("exe", "?"),
+                 "reason": (c.get("id_spoof") or {}).get("reason") or c.get("app_anom_reason")}
+                for c in spoof_conns][:15]}
+            seclog.note(
+                "netstat_masquerade",
+                "bad",
+                f"{len(spoof_conns)} masquerading process connection(s) (comm/argv0 != exe)",
+                sdetail,
+            )
+        else:
+            seclog.note("netstat_masquerade", "ok", "no process masquerading on sockets")
     except Exception:
         pass
 
@@ -811,30 +1004,37 @@ def collect(state_dir: str | None = None) -> dict:
     # because periodic callbacks to a public IP is closer in severity to
     # "⚠ long-lived public" than to "∞ long-lived private".
     def _sort_key(c):
-        if   c.get("is_pivot_bad") or c.get("is_lan_sweep"): bucket = 0
-        elif c["is_long"]   and c["is_public"]:              bucket = 1
-        elif c["is_beacon"] and c["is_public"]:              bucket = 2
-        elif c.get("is_bypass"):                             bucket = 3
-        elif c.get("is_pivot_adm"):                          bucket = 4
-        elif c["is_long"]:                                   bucket = 5
-        elif c["is_beacon"]:                                 bucket = 6
-        elif c["is_new"] or c.get("is_new_subnet"):          bucket = 7
-        else:                                                bucket = 8
+        ab = c.get("app_anom_badge")
+        tt = int(c.get("ti_tier", 0) or 0)
+        if (
+            c.get("is_pivot_bad") or c.get("is_lan_sweep") or c.get("id_spoof") is not None
+            or ab in ("[HIJACK!]", "[UNVERIFIED!]", "[FAKE!]", "[PIVOT!]") or tt == 1
+        ):
+            bucket = 0
+        elif c["is_long"]   and c["is_public"] and not c.get("_std_app_conn"):                                   bucket = 1
+        elif (c["is_beacon"] and c["is_public"]) or (ab and ab not in ("[LAN]", "[LAN?]")) or tt == 2:           bucket = 2
+        elif c.get("is_bypass"):                                                                                 bucket = 3
+        elif c.get("is_pivot_adm") or ab in ("[LAN]", "[LAN?]") or tt == 3:                                      bucket = 4
+        elif c["is_long"]:                                                                                       bucket = 5
+        elif c["is_beacon"]:                                                                                     bucket = 6
+        elif c["is_new"] or c.get("is_new_subnet"):                                                              bucket = 7
+        else:                                                                                                    bucket = 8
         return (bucket, -c["age"])
     conns.sort(key=_sort_key)
 
     individual: list[dict] = []
     collapsed:  dict[str, list[dict]] = {}
     for c in conns:
-        b_group = c.get("browser_group")
-        is_std_web = bool(c.get("_std_web_browser"))
+        a_group = c.get("app_group")
+        is_std_app = bool(c.get("_std_app_conn"))
         should_breakout = bool(
             c.get("is_pivot_bad") or c.get("is_lan_sweep") or c.get("is_bypass")
-            or c["is_beacon"]
-            or (c["is_long"] and not is_std_web)
+            or c["is_beacon"] or c.get("app_anom_badge") or c.get("ti_hit")
+            or c.get("id_spoof") is not None
+            or (c["is_long"] and not is_std_app)
         )
-        if b_group and not should_breakout:
-            collapsed.setdefault(b_group, []).append(c)
+        if telemetry_mode == "workstation" and a_group and not should_breakout:
+            collapsed.setdefault(a_group, []).append(c)
         else:
             individual.append(c)
 
@@ -855,13 +1055,23 @@ def collect(state_dir: str | None = None) -> dict:
         else:
             up_rate = down_rate = 0
 
-        if c.get("is_lan_sweep") or c.get("is_pivot_bad"):
+        ab = c.get("app_anom_badge")
+        tt = int(c.get("ti_tier", 0) or 0)
+        ids = c.get("id_spoof")
+        if (
+            c.get("is_lan_sweep") or c.get("is_pivot_bad") or ids is not None
+            or ab in ("[HIJACK!]", "[UNVERIFIED!]", "[FAKE!]", "[PIVOT!]") or tt == 1
+        ):
             marker, row_color = "⚠", "${color5}"
-        elif c["is_long"] and c["is_public"]:
+        elif c["is_long"] and c["is_public"] and not c.get("_std_app_conn"):
             marker, row_color = "⚠", "${color5}"
+        elif tt in (2, 3):
+            marker, row_color = "⚠", "${color3}"
+        elif ab and ab not in ("[LAN]", "[LAN?]"):
+            marker, row_color = "⚠", "${color3}"
         elif c.get("is_bypass"):
             marker, row_color = "⚡", "${color3}"
-        elif c.get("is_pivot_adm"):
+        elif c.get("is_pivot_adm") or ab in ("[LAN]", "[LAN?]"):
             marker, row_color = "⇄", "${color3}"
         elif c["is_long"]:
             marker, row_color = "∞", "${color3}"
@@ -875,12 +1085,29 @@ def collect(state_dir: str | None = None) -> dict:
         proc_disp = c["proc"]
         if c.get("is_lan_sweep"):
             proc_disp = f"[SWEEP!]{proc_disp}"
-        elif c.get("is_pivot_bad"):
+        elif c.get("is_pivot_bad") or ab == "[PIVOT!]":
             proc_disp = f"[PIVOT!]{proc_disp}"
+        elif ids is not None:
+            actual_b = ids.get("actual_base") or "?"
+            badge_s = ids.get("badge") or "[SPOOF!]"
+            if actual_b.lower() != proc_disp.lower():
+                proc_disp = f"{badge_s}{proc_disp}←{actual_b}"
+            else:
+                proc_disp = f"{badge_s}{proc_disp}"
+        elif ab in ("[HIJACK!]", "[UNVERIFIED!]", "[FAKE!]"):
+            actual_b = (c.get("app_info") or {}).get("actual_exe") or ""
+            if ab == "[FAKE!]" and actual_b and actual_b.lower() != proc_disp.lower():
+                proc_disp = f"{ab}{proc_disp}←{actual_b}"
+            else:
+                proc_disp = f"{ab}{proc_disp}"
+        elif c.get("ti_badge"):
+            proc_disp = f"{c['ti_badge']}{proc_disp}"
+        elif ab and ab not in ("[LAN]", "[LAN?]"):
+            proc_disp = f"{ab}{proc_disp}"
         elif c.get("is_bypass"):
             proc_disp = f"[BYP]{proc_disp}"
-        elif c.get("is_pivot_adm"):
-            proc_disp = f"[LAN]{proc_disp}"
+        elif c.get("is_pivot_adm") or ab in ("[LAN]", "[LAN?]"):
+            proc_disp = f"{ab or '[LAN]'}{proc_disp}"
         elif c.get("is_new_subnet"):
             proc_disp = f"{proc_disp} [N/24]"
 
@@ -902,8 +1129,15 @@ def collect(state_dir: str | None = None) -> dict:
             extra_l = [
                 f"sock: {c.get('local', ':' + str(c['lport']))} {c['dir'].strip()} {c.get('full_remote', c['raddr'])}  (tot ↑{fmt_bytes(c['sent'])} ↓{fmt_bytes(c['recv'])})"
             ]
+            if c.get("ti_hit"):
+                th = c["ti_hit"]
+                extra_l.append(f"threat:  {th['badge']} {th['desc']} (matched {th['matched']})")
+            if c.get("id_spoof"):
+                extra_l.append(f"spoof:   {c['id_spoof'].get('reason')}")
+            if c.get("app_anom_reason"):
+                extra_l.append(f"anomaly: {c['app_anom_reason']}")
             meta = _pf.describe_pid(pid_val, pf_cache) if (_pf and pid_val) else {}
-            detail_s = _pf.format_detail(meta, extra_l) if _pf else extra_l[0]
+            detail_s = _pf.format_detail(meta, extra_l) if _pf else "\n".join(extra_l)
             cmd_s = f"ps -fp {int(pid_val)}; ss -tanip dst {rip_q}" if pid_val else f"ss -tanip dst {rip_q}"
             rows.append({
                 "marker": marker,
@@ -924,34 +1158,82 @@ def collect(state_dir: str | None = None) -> dict:
                 "cmd": cmd_s,
             })
 
-    # One summary row per collapsed process.  Shows connection count, public
-    # count (security signal), new count, and aggregate bandwidth.
-    # Dual budgets again: JSON rows vs conky lines (see above).
+    # One inspectable summary row per verified desktop app (workstation mode).
+    # Shows connection count, unique hosts, protocol/port profile, normality
+    # verdict, aggregate bandwidth, and click-to-expand live socket list.
+    import shlex as _shlex2
     shown_individual = min(len(individual), MAX_SHOW_JSON)
     budget_used = shown_individual
     conky_budget_used = conky_used
     collapsed_rows: list[dict] = []
     collapsed_lines: list[str] = []
     shown_collapsed_conns = 0
-    for proc_base, clist in collapsed.items():
+
+    def _group_sort_key(item: tuple[str, list[dict]]) -> tuple[float, int, str]:
+        g_name, g_list = item
+        bw = 0.0
+        for gc in g_list:
+            old_g = prev.get(gc["key"])
+            if old_g:
+                bw += (max(0, gc["sent"] - old_g[0]) + max(0, gc["recv"] - old_g[1])) / dt
+        return (-bw, -len(g_list), g_name)
+
+    for proc_base, clist in sorted(collapsed.items(), key=_group_sort_key):
         json_full  = budget_used >= MAX_SHOW_JSON
         conky_full = conky_budget_used >= MAX_SHOW
         if json_full and conky_full:
             break
         n     = len(clist)
         n_pub = sum(1 for c in clist if c["is_public"])
+        n_loc = n - n_pub
         n_new = sum(1 for c in clist if c["is_new"])
+        n_hosts = len({c["rip"] for c in clist})
+        ai0 = clist[0].get("app_info") or {}
+        cat = str(ai0.get("category") or "app")
+        profile_lbl = str(ai0.get("profile_label") or "TLS:443")
+        exe_p = str(ai0.get("exe") or "?")
+
         up_tot = dn_tot = 0.0
+        scored_members: list[tuple[float, float, dict, float, float]] = []
         for c in clist:
             old = prev.get(c["key"])
-            if old:
-                up_tot += max(0, c["sent"] - old[0]) / dt
-                dn_tot += max(0, c["recv"] - old[1]) / dt
-        pub_str = (f"  ${{color3}}{n_pub}→pub${{color}}" if n_pub else "  0→pub")
-        new_str = f"  {n_new} new" if n_new else ""
+            u_r = max(0, c["sent"] - old[0]) / dt if old else 0.0
+            d_r = max(0, c["recv"] - old[1]) / dt if old else 0.0
+            up_tot += u_r
+            dn_tot += d_r
+            scored_members.append((u_r + d_r, c["age"], c, u_r, d_r))
+        scored_members.sort(key=lambda t: (-t[0], -t[1]))
+
+        scope_str = (
+            f"{n_pub} public + {n_loc} local" if (n_pub and n_loc)
+            else (f"{n_loc} local" if n_loc else f"{n_pub} public")
+        )
+        detail_lines = [
+            f"verdict: ✓ VERIFIED {proc_base} ({cat}) — real binary, clean runtime, expected {profile_lbl}",
+            f"exe:     {exe_p}",
+            f"traffic: {n} socket(s) ({scope_str}) across {n_hosts} host(s)  (↑{fmt_rate(up_tot)} ↓{fmt_rate(dn_tot)})",
+        ]
+        for _bw, _ag, mc, u_r, d_r in scored_members[:24]:
+            frem = re.sub(r"^::ffff:", "", str(mc.get("full_remote", mc["raddr"])))
+            loc_tag = ""
+            if not mc["is_public"]:
+                lk = (mc.get("local_eval") or {}).get("kind") or "local"
+                loc_tag = f" [{lk}]"
+            detail_lines.append(
+                f"  • {mc['proto'].lower():<3} :{str(mc['lport']):<5} → {frem:<24} "
+                f"↑{fmt_rate(u_r):<8} ↓{fmt_rate(d_r):<8} {fmt_age(mc['age'])}{loc_tag}"
+            )
+        if n > 24:
+            detail_lines.append(f"  … +{n - 24} more verified {profile_lbl} socket(s)")
+        detail_str = "\n".join(detail_lines)
+        cmd_str = f"ss -tunap | grep -F {_shlex2.quote(str(clist[0]['proc']))}"
+
         _c_esc2 = _pf.conky_escape if (_pf and hasattr(_pf, "conky_escape")) else (lambda v: str(v).replace("\r", " ").replace("\n", " ").replace("$", "$$").replace("#", "\\#"))
-        line = (f"  [{_c_esc2(proc_base)} ×{n}{pub_str}{new_str}"
-                f"  ↑{fmt_rate(up_tot)} ↓{fmt_rate(dn_tot)}]")
+        loc_part = f"  {n_loc}loc" if n_loc else ""
+        line = (
+            f"  ✓ [{_c_esc2(proc_base)} ×{n}  {n_hosts}h{loc_part}  {_c_esc2(profile_lbl)}  verified"
+            f"  ↑{fmt_rate(up_tot)} ↓{fmt_rate(dn_tot)}]"
+        )
         if not conky_full:
             collapsed_lines.append(line)
             conky_budget_used += 1
@@ -960,9 +1242,17 @@ def collect(state_dir: str | None = None) -> dict:
                 "proc": proc_base,
                 "count": n,
                 "public": n_pub,
+                "local": n_loc,
                 "new": n_new,
+                "hosts": n_hosts,
+                "category": cat,
+                "profile": profile_lbl,
+                "verdict": "verified",
+                "exe": exe_p,
                 "up_human": fmt_rate(up_tot),
                 "down_human": fmt_rate(dn_tot),
+                "detail": detail_str,
+                "cmd": cmd_str,
             })
             shown_collapsed_conns += n
             budget_used += 1
@@ -975,9 +1265,11 @@ def collect(state_dir: str | None = None) -> dict:
 
     return {
         "empty": False,
+        "mode": telemetry_mode,
         "summary": {"total": total, "public": n_public, "long": n_long,
                     "new": n_new, "beacon": n_beacon, "bypass": n_bypass,
-                    "new_subnet": n_newsub, "pivot": n_pivot},
+                    "new_subnet": n_newsub, "pivot": n_pivot, "threat": n_threat,
+                    "anomalies": n_anom, "app_normal": shown_collapsed_conns},
         "rows": rows,
         "collapsed": collapsed_rows,
         "recent_closed": closed_json,

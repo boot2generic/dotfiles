@@ -79,6 +79,10 @@ import clipboard_data    # noqa: E402
 import capture_data      # noqa: E402
 import inbound_data      # noqa: E402
 import allowlists_data   # noqa: E402
+try:
+    import proc_forensics as _pf  # noqa: E402
+except Exception:
+    _pf = None  # type: ignore
 
 
 # ── cadence (seconds) ──────────────────────────────────────────────────
@@ -270,17 +274,32 @@ def _update_events_and_notify(panel_dir: str, doc: dict, now: float) -> list[dic
 
     for c in (doc.get("connections") or {}).get("rows") or []:
         proc = str(c.get("proc", ""))
-        if "[PIVOT!]" in proc or "[SWEEP!]" in proc or c.get("marker") == "⏱":
+        is_ti = "[TI:" in proc
+        is_high_conn = (
+            "[PIVOT!]" in proc or "[SWEEP!]" in proc
+            or "[HIJACK!]" in proc or "[UNVERIFIED!]" in proc
+        )
+        if is_high_conn or is_ti or c.get("marker") == "⏱":
             rhost = _strip_port(str(c.get("raddr", "")))
+            tier1_ti = is_ti and c.get("sev") == "bad"
             cur_active[f"conn:{rhost}:{proc}"] = (
                 c.get("sev", "bad"),
                 f"CONN {proc} → {c.get('raddr')}",
-                ("[PIVOT!]" in proc or "[SWEEP!]" in proc) and is_hardened,
+                tier1_ti or (is_high_conn and is_hardened),
             )
 
     for lr in (doc.get("listening") or {}).get("rows") or []:
         if lr.get("sev") == "bad":
-            cur_active[f"listen:{lr.get('port')}:{lr.get('proc')}"] = (
+            l_proto = str(lr.get("proto", "")).upper()
+            try:
+                l_port = int(lr.get("port", 0) or 0)
+            except (TypeError, ValueError):
+                l_port = 0
+            if l_proto == "UDP" and 32768 <= l_port <= 60999:
+                l_key = f"listen:udp-ephem:{lr.get('proc')}:{lr.get('exe')}"
+            else:
+                l_key = f"listen:{lr.get('port')}:{lr.get('proc')}"
+            cur_active[l_key] = (
                 "bad",
                 f"ROGUE LISTENER :{lr.get('port')} {lr.get('proc')} ({lr.get('exe')})",
                 is_hardened,
@@ -759,8 +778,12 @@ def build_doc(panel_dir: str) -> dict:
     disk = {"mounts": _disk_mounts(), "io": _disk_io(panel_dir)}
 
     force_fast = os.environ.get("SECURITYPANEL_FORCE_FAST") == "1"
+    fast_boot = os.environ.get("SECURITYPANEL_FAST_BOOT") == "1"
+    once_mode = os.environ.get("SECURITYPANEL_ONCE") == "1"
 
-    # Cadence-gated sections (event wakeups bypass cadence on security-critical sections).
+    # Cadence-gated sections (event wakeups bypass cadence on fast real-time sections only;
+    # heavy 39-check health.collect() stays on its 20s cadence so PipeWire/inotify bursts
+    # never trap the poller in back-to-back 15s health runs).
     cpu_temp = _collect_section(cache, "cpu_temp", now, _cpu_temp)
     disp_val = _collect_section(cache, "displays", now, _displays, force=force_fast)
     cap_val = _collect_section(
@@ -778,8 +801,11 @@ def build_doc(panel_dir: str) -> dict:
         cache, "listening", now, lambda: listenports.collect(panel_dir), force=force_fast)
     clip_val = _collect_section(
         cache, "clipboard", now, clipboard_data.collect)
-    health_val = _collect_section(
-        cache, "health", now, lambda: health.collect(panel_dir), force=force_fast)
+    if fast_boot and "health" not in cache:
+        health_val = []
+    else:
+        health_val = _collect_section(
+            cache, "health", now, lambda: health.collect(panel_dir), force=once_mode)
 
     _atomic_write(os.path.join(panel_dir, "aggregator.json"),
                   json.dumps(cache))
@@ -790,7 +816,7 @@ def build_doc(panel_dir: str) -> dict:
     if conn_val is None:
         conn_val = {"summary": {"total": 0, "public": 0, "long": 0,
                                 "new": 0, "beacon": 0, "bypass": 0,
-                                "new_subnet": 0, "pivot": 0},
+                                "new_subnet": 0, "pivot": 0, "threat": 0},
                     "rows": [], "collapsed": [], "recent_closed": [], "truncated": 0}
     if listen_val is None:
         listen_val = []
@@ -840,9 +866,11 @@ def build_doc(panel_dir: str) -> dict:
     } for r in conn.get("rows", [])]
     conn["recent_closed"] = conn.get("recent_closed") or []
 
+    telemetry_mode = _pf.get_telemetry_mode() if _pf else "workstation"
     doc = {
         "version": 1,
-        "ts": now,
+        "ts": time.time(),
+        "telemetry_mode": telemetry_mode,
         "system": system,
         "health": health_rows,
         "clipboard": _strip(clip_val),
