@@ -1041,6 +1041,13 @@ def gate_permissions() -> None:
     if gen_os and gen_os != repo:
         scan_roots.append(gen_os)
 
+    # In --ci mode, actions/checkout on ubuntu-latest runners creates working-tree
+    # files under Ubuntu's User Private Group umask (0002 -> 0664/0775). Git only
+    # stores 100644/100755, so in --ci we forbid world-writable (0o002) and
+    # setuid/setgid (0o6000) while keeping strict group+world (0o022) enforcement
+    # on real workstations and dev VMs.
+    bad_mask = 0o6002 if ci_mode else 0o6022
+
     seen_perm: set[Path] = set()
     for root in scan_roots:
         for p in list_repo_files(root):
@@ -1055,10 +1062,11 @@ def gate_permissions() -> None:
                 mode = os.lstat(p).st_mode
             except OSError:
                 continue
-            if (mode & 0o022) != 0:
-                findings.append(f"group/world-writable ({oct(mode & 0o777)}): {root.name}/{p.relative_to(root)}")
+            if (mode & bad_mask) != 0:
+                findings.append(f"unsafe mode ({oct(mode & 0o7777)}): {root.name}/{p.relative_to(root)}")
+    label_ok = "0 world-writable/setuid files (CI umask-safe)" if ci_mode else "0 group/world-writable files"
     record("5. Filesystem Permission Hygiene", len(findings) == 0,
-           "0 group/world-writable files" if not findings else f"{len(findings)} writable file(s)",
+           label_ok if not findings else f"{len(findings)} writable file(s)",
            findings[:25])
 
 

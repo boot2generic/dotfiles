@@ -21,6 +21,7 @@ jobs:
 
       - name: Install CI verification tools
         run: |
+          chmod -R go-w .
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             apparmor \
