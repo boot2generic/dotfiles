@@ -1,115 +1,83 @@
-# Lockscreen — i3lock + Neon Overlay
+# Lockscreen (i3lock and DPMS)
 
-A custom lockscreen image is generated on demand from your wallpaper, with a
-giant neon clock and the date overlaid. Pressing `Mod+Shift+x` (or
-`Mod+Delete`) renders the overlay and locks the screen.
+Parent: [README.md](../README.md)
 
-**Script:** `~/.config/lockscreen/lock.sh`
-**Lock binary:** `i3lock` (apt: `i3lock`)
-**Image processor:** ImageMagick (`convert`)
+This page documents the i3 lockscreen generator, wallpaper resolution, idle auto-lock policy, DPMS power-off timers, and troubleshooting.
 
----
+- **Script:** `~/.config/lockscreen/lock.sh`
+- **Lock binary:** `i3lock` (`sudo apt install i3lock`)
+- **Image processor:** ImageMagick `convert` (`sudo apt install imagemagick`)
+- **Plasma users:** For KDE Plasma lockscreen wallpaper synchronization, see [plasma.md](plasma.md).
 
-## Locking
+## Lock and Unlock
 
-| Keys             | Action                          |
-|------------------|---------------------------------|
-| `Mod+Shift+x`    | Lock the screen                 |
-| `Mod+Delete`     | Lock the screen                 |
+| Keys | Action |
+|---|---|
+| `Mod+Shift+x` | Render overlay and lock the screen |
+| `Mod+Delete` | Render overlay and lock the screen |
 
-To unlock: just type your password and press `Enter`. (No need to wake the
-mouse — i3lock will accept input immediately.)
+To unlock, type your password and press `Enter`. `i3lock` accepts keyboard input immediately without moving the mouse.
 
----
+## Image Generation Pipeline
 
-## How the image is generated
+When triggered, `~/.config/lockscreen/lock.sh` executes six steps:
 
-`lock.sh`:
-1. Resolves your active desktop wallpaper via `resolve_wallpaper()`: uses your live `~/.fehbg` custom image if present, or picks a random slide from `~/.config/wallpaper/slideshow/` (or active Plasma `SlidePaths` if `org.kde.slideshow` is configured), falling back to `~/.config/wallpaper/wallpaper.png`.
-2. Resolves the screen geometry dynamically — `xdpyinfo` first,
-   `xrandr | awk '/^Screen 0/'` (the `current ...` field) second,
-   `1920x1080` fallback last. A degenerate `0x0` is rejected.  The
-   accent rectangle width is clamped to `min(700, screen_width)` so
-   it never overflows on small screens.
-3. Creates an unguessable temp path with `mktemp --suffix=.png` and
-   chmods it 0600 (the predictable `/tmp/.lockscreen_<uid>.png` path
-   it used to use was a multi-user race + read-confidentiality bug).
-4. Uses `convert` (ImageMagick) to:
-   - Tint it dark blue/cyan
-   - Draw a thin cyan rule at y≈450
-   - Render the time (HH:MM) in 130-pt JetBrainsMono Bold, centred
-     slightly above middle, with a softer "shadow" copy behind it
-   - Render the date in 28-pt Regular below the time
-5. Exec's `i3lock -i "$LOCK_IMG" --nofork`. **If `convert` fails for
-   any reason** (missing ImageMagick, font issue, etc.), the script
-   falls back to a plain `i3lock --color 080810` so you don't end up
-   with no lock at all.
-6. An `EXIT INT TERM` trap removes the temp file even if the script is
-   killed mid-run.
+1. Calls `resolve_wallpaper()` to select the background image: live `~/.fehbg` image first, then a random slide from `~/.config/wallpaper/slideshow/` (or Plasma `SlidePaths` when `org.kde.slideshow` is active; see [plasma.md](plasma.md)), then `~/.config/wallpaper/wallpaper.png`, and finally a generated gradient if no file exists.
+2. Detects display geometry using `xdpyinfo`, then `xrandr | awk '/^Screen 0/'`, then a `1920x1080` fallback (rejecting `0x0`). The accent bar width clamps to `min(700, screen_width)`.
+3. Allocates a private temporary file via `mktemp --suffix=.png` with mode `0600`.
+4. Runs `convert` to tint the background dark blue/cyan, draw a thin cyan line near `y=450`, render `HH:MM` in 130-pt JetBrainsMono Bold with a soft shadow, and render the date in 28-pt Regular underneath.
+5. Executes `i3lock -i "$LOCK_IMG" --nofork`. If `convert` fails, it falls back to `i3lock --color 080810` so locking never fails silently.
+6. Runs an `EXIT INT TERM` trap (`_cleanup_lock`) to delete the temporary image and restore normal DPMS timers.
 
-If no wallpaper is found, the script falls back to a generated gradient.
+## Auto-Lock and Display Power-Off (DPMS)
 
----
+Auto-lock and display blanking are active by default on i3/X11. `~/.config/i3/scripts/power-policy.sh` runs via `exec_always` before `xss-lock` and detects laptops using DMI chassis types (`8|9|10|11|14|31|32`) or `/proc/acpi/button/lid/*`.
 
-## Customising
+| Chassis | Idle Auto-Lock (`xset s`) | Unlocked Display Off (`dpms`) | Locked Display Off |
+|---|---|---|---|
+| Desktop | 15 minutes (`xset s 900 0`) | 910 s (`xset +dpms dpms 0 0 910`; never sleeps) | 10 s (`xset +dpms dpms 0 0 10`) |
+| Laptop | 10 minutes (`xset s 600 0`) | 615 s (`xset +dpms dpms 0 0 615`) | 10 s (`xset +dpms dpms 0 0 10`) |
 
-Edit `~/.config/lockscreen/lock.sh`. Common tweaks:
+When `lock.sh` exits or receives `INT`/`TERM`, `_cleanup_lock` restores the unlocked DPMS timeout (`910` s desktop or `615` s laptop).
 
-```bash
-# Bigger / smaller clock
--pointsize 130              # → 180 for huge
-
-# Different format
-TIME=$(date '+%I:%M %p')    # 12-hour with am/pm
-
-# Different overlay colour
--fill "#ff00cc"             # magenta instead of cyan
-
-# Different position (Center, North, NorthEast, etc.)
--gravity Center -annotate +0-200    # +X+Y offset from gravity anchor
-```
-
----
-
-## Auto-lock on idle & display blanking (DPMS)
-
-Auto-lock and locked display power-off are **enabled by default** on the i3/X11 path:
-
-- **`~/.config/i3/scripts/power-policy.sh`** (invoked by `exec_always` in `~/.config/i3/config` right before `xss-lock`) detects whether the machine is a desktop or laptop via DMI chassis type (`8|9|10|11|14|31|32`) or `/proc/acpi/button/lid/*`:
-  - **Desktop:** `xset s 900 0` (auto-lock via `xss-lock` after **15 minutes** of inactivity) and `xset +dpms dpms 0 0 910` (displays power off right after lock; system never sleeps).
-  - **Laptop:** `xset s 600 0` (auto-lock after **10 minutes**) and `xset +dpms dpms 0 0 615`.
-- **`~/.config/lockscreen/lock.sh`** switches X11 DPMS to `xset +dpms dpms 0 0 10` immediately before `i3lock --nofork`, so displays power off **10 seconds** after locking (and 10 seconds after any accidental mouse/key wake while locked). On unlock (or `EXIT`/`INT`/`TERM`), `_cleanup_lock` restores the normal unlocked DPMS timeout (`910`s desktop / `615`s laptop).
-
-Verify active X11 timeouts in a running i3 session:
+Verify active timeouts inside an i3 session:
 
 ```bash
 ~/.config/i3/scripts/power-policy.sh --print-policy
 xset q | grep -A3 -E 'Screen Saver|DPMS'
 ```
 
-If you want media/fullscreen inhibition on top of `xss-lock`, you can also layer `xidlehook --not-when-fullscreen --not-when-audio`.
+To prevent locking during fullscreen video or audio playback, layer `xidlehook --not-when-fullscreen --not-when-audio` alongside `xss-lock`.
 
----
+## Customization
 
-## Troubleshooting
+Edit `~/.config/lockscreen/lock.sh` to adjust typography, time format, color, or position:
 
-| Symptom                        | Likely fix                                            |
-|--------------------------------|-------------------------------------------------------|
-| `i3lock: command not found`    | `sudo apt install i3lock`                             |
-| `convert: command not found`   | `sudo apt install imagemagick`                        |
-| Clock font wrong               | Reinstall `fonts-jetbrains-mono`                      |
-| No background image, just black| Wallpaper file missing — regenerate it (see [wallpaper](wallpaper.md)) |
-| Lock takes 1–2 sec to appear   | Normal — ImageMagick is rendering the overlay         |
+```bash
+-pointsize 130                      # Change clock size (e.g. 180)
+TIME=$(date '+%I:%M %p')            # Switch to 12-hour clock
+-fill "#ff00cc"                     # Change overlay color
+-gravity Center -annotate +0-200    # Shift overlay position (+X+Y offset)
+```
 
-For a faster (but less pretty) lock, replace the body of lock.sh with:
+For an instant solid-black lock without ImageMagick rendering, replace the script body with:
+
 ```bash
 i3lock --color=000000 --nofork
 ```
 
----
+## Troubleshooting
 
-## Further reading
+| Symptom | Fix |
+|---|---|
+| `i3lock: command not found` | Run `sudo apt install i3lock` |
+| `convert: command not found` | Run `sudo apt install imagemagick` |
+| Incorrect clock font | Reinstall `fonts-jetbrains-mono` |
+| Plain black background | Regenerate the wallpaper; see [wallpaper.md](wallpaper.md) |
+| Lock takes 1–2 seconds to appear | Normal delay while ImageMagick renders the PNG overlay |
 
-- `man i3lock`
-- `man convert`
-- [`~/.config/lockscreen/lock.sh`](../config/lockscreen/lock.sh)
+## Further Reading
+
+- `man i3lock` and `man convert`
+- [config/lockscreen/lock.sh](../config/lockscreen/lock.sh)
+- [wallpaper.md](wallpaper.md) and [plasma.md](plasma.md)

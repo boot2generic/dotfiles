@@ -1,106 +1,72 @@
-# rofi — Launcher / Switcher
+# rofi Application Launcher and Switcher
 
-rofi is the popup that appears when you press `Mod+d`. It can launch apps,
-switch windows, replace `dmenu`, run shell commands, and be themed (this
-repo ships a Cyberpunk Neon theme inline).
+Parent: [README.md](../README.md)
 
-**Config:** `~/.config/rofi/config.rasi`
-**Reload after edits:** automatic — next invocation picks up the new config
+This page documents i3 shortcuts, navigation keys, CLI modes, theming, and `dmenu` scripting for `rofi`.
 
----
+- **Configuration:** `~/.config/rofi/config.rasi` (includes an inline Cyberpunk Neon theme)
+- **Additional themes:** `~/.config/rofi/themes/`
+- **Reload:** Automatic on the next launch.
 
-## Default invocations from i3
+## i3 Shortcuts and Navigation
 
-| Keys             | Mode    | What it does                                  |
-|------------------|---------|-----------------------------------------------|
-| `Mod+d`          | `drun`  | Apps with icons (parsed from `.desktop` files)|
-| `Mod+Tab`        | `window`| Switch to an open window                      |
+| Keys | Context | Action |
+|---|---|---|
+| `Mod+d` | i3 | Launch applications from `.desktop` files (`drun` mode) |
+| `Mod+Tab` | i3 | Switch between open windows (`window` mode) |
+| Type characters | Inside rofi | Fuzzy-filter entries |
+| `Up` / `Down` | Inside rofi | Move selection cursor |
+| `Enter` | Inside rofi | Launch or switch to the selected item |
+| `Shift-Enter` | Inside rofi | Launch using alternate action |
+| `Tab` / `Shift-Tab` | Inside rofi | Cycle modes (`drun`, `run`, `window`) |
+| `Ctrl-h` / `Ctrl-w` | Inside rofi | Delete previous character / previous word |
+| `Esc` | Inside rofi | Close rofi |
 
----
+## Command-Line Modes and `dmenu` Scripting
 
-## Inside rofi
-
-| Keys                  | Action                                  |
-|-----------------------|-----------------------------------------|
-| Type to filter        | Fuzzy match (configured)                |
-| `Up` / `Down`         | Move cursor                             |
-| `Enter`               | Launch / switch to selected             |
-| `Shift-Enter`         | Launch in alternate way                 |
-| `Tab` / `Shift-Tab`   | Cycle modes (drun ↔ run ↔ window)       |
-| `Esc`                 | Close                                   |
-| `Ctrl-h` / `Ctrl-w`   | Delete char / word                      |
-
----
-
-## Other modes
-
-You can call rofi directly with any mode:
+Run `rofi` directly in any built-in mode:
 
 ```bash
-rofi -show run        # raw shell commands
-rofi -show drun       # apps (default)
-rofi -show window     # window switcher (= Mod+Tab)
-rofi -show ssh        # SSH known_hosts launcher
-rofi -show combi      # all modes combined
+rofi -show run        # Shell commands
+rofi -show drun       # Desktop applications
+rofi -show window     # Open window switcher (same as Mod+Tab)
+rofi -show ssh        # Hosts from SSH known_hosts
+rofi -show combi      # Combined modes
 ```
 
-To make a quick `dmenu` replacement (pick an item from stdin):
+Use `-dmenu` to replace `dmenu` in shell scripts:
 
 ```bash
 echo -e "yes\nno\nmaybe" | rofi -dmenu -p "Decide"
+
+# Replace dmenu in existing scripts:
+# Old: choice=$(echo -e "a\nb\nc" | dmenu -p "Pick:")
+choice=$(echo -e "a\nb\nc" | rofi -dmenu -p "Pick")
 ```
 
----
+## Customization and Themes
 
-## Themes
-
-The dotfiles use an inline theme (no external `.rasi` import — sidesteps
-path resolution issues). To swap theme, replace the `* { … }` block with a
-new palette. The repo also ships starter themes under
-`~/.config/rofi/themes/`.
-
----
-
-## Customising
-
-Open `~/.config/rofi/config.rasi`. Common tweaks:
+The configuration uses an inline `* { ... }` palette block rather than an external `.rasi` import to avoid path resolution errors. Edit `~/.config/rofi/config.rasi` and save; the next `Mod+d` reflects your changes.
 
 ```rasi
 configuration {
-    lines: 10;            // number of visible items
-    matching: "fuzzy";    // alternatives: "normal", "regex", "glob"
-    sort: true;           // best matches first
+    lines: 10;            // Number of visible rows
+    matching: "fuzzy";    // Options: "normal", "regex", "glob"
+    sort: true;           // Rank closest matches first
     case-sensitive: false;
 }
 
 * {
     font: "JetBrains Mono 11";
-    bg:   #0d0d1a;       // change for a different theme
-    cyan: #00e5ff;       // primary accent
+    bg:   #0d0d1a;
+    cyan: #00e5ff;
 }
 ```
 
-Save → next `Mod+d` shows the change.
-
----
-
-## Replacing rofi-as-dmenu in scripts
-
-Many existing scripts on the internet use `dmenu`. rofi is a drop-in:
-
-```bash
-# Old:
-choice=$(echo -e "a\nb\nc" | dmenu -p "Pick:")
-# New:
-choice=$(echo -e "a\nb\nc" | rofi -dmenu -p "Pick")
-```
-
----
-
-## Further reading
+## Further Reading
 
 - `man rofi`
-- `man 5 rofi-script`        — for custom modes
-- `man 5 rofi-theme`         — for theme syntax
-- [rofi repo](https://github.com/davatorium/rofi)
-- [`~/.config/rofi/config.rasi`](../config/rofi/config.rasi)
+- `man 5 rofi-script` (custom modes)
+- `man 5 rofi-theme` (theme syntax)
+- [rofi Repository](https://github.com/davatorium/rofi)
+- [config/rofi/config.rasi](../config/rofi/config.rasi)

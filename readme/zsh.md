@@ -1,241 +1,104 @@
-# zsh — Shell, oh-my-zsh, Starship
+# zsh, Oh My Zsh, and Starship
 
-The shell stack:
+Parent: [README.md](../README.md)
 
-- **zsh** — interactive shell (replaces bash)
-- **oh-my-zsh** — framework for zsh, manages plugins
-- **starship** — cross-shell prompt (handles all the visual prompt stuff)
-- **zsh-autosuggestions** — fish-style inline grey suggestion
-- **zsh-syntax-highlighting** — colour the command line as you type
+This page documents the interactive shell stack, SSH tmux guard, isolated history, keybindings, aliases, and custom functions. The stack combines `zsh`, `oh-my-zsh`, `starship`, `zsh-autosuggestions`, and `zsh-syntax-highlighting`.
 
-**Configs:**
-- `~/.zshrc` (deployed from `config/zsh/.zshrc`)
-- `~/.config/starship/starship.toml`
-- `~/.oh-my-zsh/` (cloned by the install script)
+- **Shell configuration:** `~/.zshrc` (deployed from `config/zsh/.zshrc`)
+- **Prompt configuration:** `~/.config/starship/starship.toml`
+- **Framework directory:** `~/.oh-my-zsh/`
+- **Reload:** Run `reload` (alias for `source ~/.zshrc`).
 
-**Reload after edits:** `reload` (alias for `source ~/.zshrc`)
+## Default Shell
 
----
+The installer sets `zsh` as the login shell with `usermod -s /usr/bin/zsh $USER`.
 
-## Default shell
+1. Run `sudo chsh -s "$(command -v zsh)" $USER` to change the shell manually.
+2. Log out and log in again to apply the change.
 
-The install script runs `usermod -s /usr/bin/zsh $USER`. New terminal sessions
-start in zsh. To set it manually:
+To use `bash` temporarily, run `bash`. To revert permanently, run `chsh -s /bin/bash`.
 
-```bash
-sudo chsh -s "$(command -v zsh)" $USER
-# log out and back in
-```
+## tmux Auto-Start and SSH Guard
 
-To get back to bash temporarily: just type `bash`. To revert permanently:
-`chsh -s /bin/bash`.
+Local desktop terminals automatically start or reattach to a detached `tmux` session at the top of `~/.zshrc`. Incoming SSH sessions (`$SSH_CONNECTION` or `$SSH_TTY`) and shells already inside a multiplexer (`TERM=tmux*` or `screen*`) skip auto-start so SSH sessions from a local `tmux` pane never nest `tmux`.
 
----
+| Goal | Command |
+|---|---|
+| Start or attach `tmux` manually on a remote host | `tmux` or `tmux a` |
+| Skip auto-start for one local shell | `NO_TMUX=1 zsh` |
+| Enable auto-start on a dedicated remote host (non-tmux client) | `mkdir -p ~/.config/dotfiles-local && touch ~/.config/dotfiles-local/ssh-auto-tmux` |
 
-## tmux auto-start & SSH
+## Starship Prompt
 
-Local desktop terminals auto-start (or reattach to the first detached) `tmux`
-session at the top of `~/.zshrc`.
+Starship renders a multi-line prompt displaying username and host (in SSH or containers), truncated path, Git branch and status, active language versions (Python venv, Node, Rust), exit code (red `✗`), background job count (`>= 1`), command duration (`> 1 s`), and a cyan `❯` symbol (red after errors).
 
-Incoming **SSH sessions** (`$SSH_CONNECTION` / `$SSH_TTY`) and shells already
-inside an outer multiplexer (`TERM=tmux*` or `screen*`) **skip** auto-starting
-a remote `tmux`, so SSH'ing from your workstation's `tmux` into a dev VM or
-server never nests `tmux`-inside-`tmux`.
+Run `starship explain` to inspect active modules. To disable Starship, comment out `eval "$(starship init zsh)"` in `~/.zshrc` and run `reload`.
 
-- Start remote `tmux` manually anytime for a detached job: `tmux` or `tmux a`
-- Skip auto-tmux in a single local shell: `NO_TMUX=1 zsh`
-- Opt a dedicated remote host back into auto-tmux (when SSH'ing from a non-tmux
-  terminal): `mkdir -p ~/.config/dotfiles-local && touch ~/.config/dotfiles-local/ssh-auto-tmux`
+## Completion, History, and ZLE Hotkeys
 
----
+Tab completion is case-insensitive (`m:{a-zA-Z}={A-Za-z}`) and uses `LS_COLORS`. Press `Tab` to open the menu, `Tab` again to cycle forward, `Shift+Tab` to cycle backward, and `Esc` to cancel.
 
-## What's the prompt showing me?
+History is isolated per pane and terminal (`SHARE_HISTORY` is off): each tmux pane writes to `~/.local/state/zsh/history/tmux-pane-<N>.hist` and each standalone terminal writes to `term-<PID>.hist` (mode `0600`, pruned after 30 days). Safe commands also mirror to `~/.zsh_history` (`0600`) for `Ctrl-r` search; commands starting with a space or matching secret patterns are filtered by `zshaddhistory`.
 
-Starship (`~/.config/starship/starship.toml`) renders a multi-line prompt with:
+| Keys | Action |
+|---|---|
+| `Up` / `Down` | Browse current pane or terminal history |
+| `Ctrl-r` | Search shell history with `fzf` |
+| `Ctrl-t` | Insert a file path selected with `fzf` (`rg` then `fd`, includes hidden, excludes `.git/`) |
+| `Alt-c` | Change directory using `fzf` |
+| `Ctrl-X t` | Prefill `set-title ` on the prompt line |
+| Double-`Esc` | Prepend `sudo ` to the current command |
+| `!!` / `!$` / `!*` | Repeat last command / last argument / all arguments |
 
-- Username and host (when in SSH or container)
-- Current directory (truncated to keep prompt narrow)
-- Git branch and dirty/clean status
-- Active language version (Python venv, Node version, Rust, etc.)
-- Last command's exit code (red ✗ on failure)
-- Job count (when ≥1 background job)
-- Cmd duration (when > 1 s)
-- A `❯` prompt char in cyan (turns red after a failed command)
+## Oh My Zsh Plugins
 
-To customise, edit `~/.config/starship/starship.toml`. Run `starship explain`
-to see what each module would render right now. Full reference:
-[starship.rs/config](https://starship.rs/config/).
+| Plugin | Function |
+|---|---|
+| `git` | Adds Git aliases (`g`, `gs`, `ga`, `gc`, `gp`, `gl`, `gd`, `gco`, `gcb`, `gst`) |
+| `sudo` | Prepends `sudo ` on double-`Esc` |
+| `colored-man-pages` | Colorizes `man` pages |
+| `command-not-found` | Suggests packages for missing commands |
+| `docker` | Provides Docker subcommand completion |
+| `fzf` | Binds `Ctrl-r`, `Ctrl-t`, and `Alt-c` |
+| `zsh-autosuggestions` | Displays inline history suggestions (`Right` arrow accepts) |
+| `zsh-syntax-highlighting` | Highlights valid commands in green and invalid commands in red |
 
----
+## Aliases
 
-## Tab completion
+| Category | Aliases |
+|---|---|
+| Editor | `vim`, `vi`, `v` -> `nvim` |
+| Listing | `ls` (`ls --color=auto`), `ll` (`ls -alFh`), `la` (`ls -A`), `l` (`ls -lh`), `lt` (`ls -alFht`) |
+| Navigation | `..` (`cd ..`), `...` (`cd ../..`), `....` (`cd ../../..`), `~` (`cd ~`) |
+| Search & Paging | `grep`/`fgrep`/`egrep` (color), `cat` (`bat --paging=never`), `catp` (`bat`) |
+| tmux | `t` (`tmux`), `ta <name>`, `tl`, `tn <name>` |
+| System | `free` (`free -h`), `top` (`htop`), `ports` (`ss -tulpn`), `df` (`grc df -h`), `du` (`grc du -h`) |
+| Colorizers (`grc`) | `netstat`, `ping`, `traceroute`, `ps`, `df`, `du`, `ifconfig`, `ip`, `dig`, `lsblk`, `lspci` |
+| Security | `sectop` / `secpanel` -> 37-check live security and network console (works over SSH/`tmux`) |
+| Sandbox | `sbx <cmd>` -> Bubblewrap (`bwrap`) sandbox (`~/.local/bin/dotfiles-sandbox`), masks `~/.ssh`, `~/.gnupg`, cloud tokens, and histories; locks `~/.zshrc` and `~/.config/autostart` read-only |
+| Offline Sandbox | `sbx-offline <cmd>` -> Same Bubblewrap sandbox with `--no-net` |
 
-| Keys              | Action                                    |
-|-------------------|-------------------------------------------|
-| `Tab`             | Complete / show menu                      |
-| Second `Tab`      | Cycle through completion menu             |
-| `Shift+Tab`       | Cycle backward                            |
-| `Esc`             | Cancel menu                               |
+## Custom Functions
 
-Case-insensitive (`m:{a-zA-Z}={A-Za-z}`) and shows colourised file types from
-`LS_COLORS`.
+| Function | Action |
+|---|---|
+| `mkcd <dir>` | Create `<dir>` with `mkdir -p` and change into it |
+| `ff [dir]` | Pick a file under `[dir]` with `fzf` and open it in `nvim` |
+| `fcd [dir]` | Pick a directory under `[dir]` with `fzf` and change into it |
+| `fcp [dir]` | Pick any path under `[dir]` with `fzf` and copy it to the clipboard |
+| `set-title <text>` | Set a persistent terminal titlebar; call without arguments to restore Oh My Zsh auto-titling |
+| `reload` | Source `~/.zshrc` |
+| `zshconfig` | Open `~/.zshrc` in `nvim` |
 
----
+> **Note:** `set-title` avoids the name `title` because Oh My Zsh uses an internal `title` function in `precmd` and `preexec` hooks. `Ctrl-X t` is unbound in default `zsh` and Oh My Zsh.
 
-## History
+## Customization
 
-Per-terminal / per-tmux-pane isolated history (`SHARE_HISTORY` is off):
-each tmux pane (`~/.local/state/zsh/history/tmux-pane-<N>.hist`) and
-standalone terminal (`term-<PID>.hist`) gets its own `HISTFILE` (mode `0600`,
-pruned after 30 days) so `Up`/`Down` arrows only walk that pane or window's
-own commands. Safe commands are also mirrored to `~/.zsh_history` (`0600`)
-so `Ctrl-r` searches across both the current pane and global history.
-Commands starting with a space or matching common secret/token patterns
-(`zshaddhistory`) are not saved.
+Edit `~/.zshrc` to add aliases, functions, or entries in `plugins=(...)`, then run `reload`. Edit `~/.config/starship/starship.toml` to customize prompt modules.
 
-| Keys              | Action                                  |
-|-------------------|-----------------------------------------|
-| `Up` / `Down`     | Walk through history                    |
-| `Ctrl-r`          | fzf history search (interactive)        |
-| `!!`              | Repeat last command                     |
-| `!$`              | Last argument of previous command       |
-| `!*`              | All arguments of previous command       |
+## Further Reading
 
----
-
-## fzf integration
-
-`Ctrl-r/t/Alt-c` get rebound by `fzf.zsh` (sourced if present):
-
-| Keys              | Action                                          |
-|-------------------|-------------------------------------------------|
-| `Ctrl-r`          | Fuzzy search shell history                      |
-| `Ctrl-t`          | Fuzzy-find a file → insert its path             |
-| `Alt-c`           | Fuzzy-find a directory → cd into it             |
-
-`FZF_DEFAULT_COMMAND` uses ripgrep when available, else fd. Hidden files are
-included; `.git/` is excluded.
-
----
-
-## oh-my-zsh plugins enabled
-
-| Plugin                      | What it does                                                  |
-|-----------------------------|---------------------------------------------------------------|
-| `git`                       | Adds many `g*` aliases (e.g. `gs` = `git status`)             |
-| `sudo`                      | Press **Esc twice** to prepend `sudo ` to the line            |
-| `colored-man-pages`         | Coloured `man` output                                         |
-| `command-not-found`         | "Did you mean…" suggestions when a command isn't installed    |
-| `docker`                    | Tab-completion for docker subcommands                         |
-| `fzf`                       | The Ctrl-r/t/Alt-c bindings above                             |
-| `zsh-autosuggestions`       | Grey inline suggestion from history; `→` accepts              |
-| `zsh-syntax-highlighting`   | Real-time colouring (commands green when valid, red if not)   |
-
-Add or remove plugins by editing the `plugins=(…)` line in `~/.zshrc` and
-running `reload`.
-
----
-
-## Aliases (configured in this dotfiles set)
-
-### Editor
-- `vim`, `vi`, `v` → `nvim`
-
-### Listing
-- `ls` → `ls --color=auto`
-- `ll` → `ls -alFh`         (long, all, classified, human sizes)
-- `la` → `ls -A`            (all except `.` and `..`)
-- `l`  → `ls -lh`
-- `lt` → `ls -alFht`        (sorted by mtime)
-
-### Navigation
-- `..`, `...`, `....` → `cd ..`, `../..`, `../../..`
-- `~` → `cd ~`
-
-### Grep
-- `grep`, `fgrep`, `egrep` all colour-output by default
-
-### Git (built-in OMZ aliases)
-- `g`, `gs`, `ga`, `gc`, `gp`, `gl`, `gd`
-  - + many more from the `git` plugin (`git`, `gco`, `gcb`, `gst`, etc.)
-
-### tmux
-- `t`, `ta <name>`, `tl`, `tn <name>`
-
-### System & Security
-- `free` → `free -h`
-- `top` → `htop`
-- `ports` → `ss -tulpn`
-- `df` → `grc df -h` (or `df -h` if grc not installed)
-- `du` → `grc du -h`
-- `sectop` / `secpanel` → `btop`-style 37-check live security & network console (works over SSH/`tmux`)
-- `sbx <cmd>` → run `<cmd>` inside the Bubblewrap (`bwrap`) credential & persistence sandbox (`~/.local/bin/dotfiles-sandbox`, masks `~/.ssh`/`~/.gnupg`/cloud tokens/histories and locks `~/.zshrc`/`~/.config/autostart` read-only)
-- `sbx-offline <cmd>` → same Bubblewrap sandbox with `--no-net` (isolated network namespace)
-
-### `bat` (cat with syntax highlighting)
-- `cat` → `bat --paging=never`  (syntax-coloured no-pager cat)
-- `catp` → `bat`                (paged version)
-
-### `grc` (generic colouriser; if installed)
-- `netstat`, `ping`, `traceroute`, `ps`, `df`, `du`, `ifconfig`, `ip`, `dig`, `lsblk`, `lspci` all coloured
-
----
-
-## Custom functions
-
-| Function           | What it does                                                  |
-|--------------------|---------------------------------------------------------------|
-| `mkcd <dir>`       | `mkdir -p <dir>` and `cd` into it                             |
-| `ff [dir]`         | fzf-pick a file under `[dir]`, open in nvim                   |
-| `fcd [dir]`        | fzf-pick a directory under `[dir]`, cd to it                  |
-| `fcp [dir]`        | fzf-pick any path, copy it to clipboard                       |
-| `set-title <text>` | Set the alacritty/i3 title bar to `<text>` (sticky — survives `cd` and command runs).  Without args, restore oh-my-zsh's auto-titling. |
-| `reload`           | re-source `~/.zshrc`                                          |
-| `zshconfig`        | open `~/.zshrc` in nvim                                       |
-
-### Hotkeys (zsh ZLE)
-
-| Keys      | Action                                                              |
-|-----------|---------------------------------------------------------------------|
-| `Ctrl-X t`| Prefill `set-title ` on the command line (cursor at end). Type the title and press Enter. |
-| `Ctrl-r`  | fzf history search (oh-my-zsh fzf plugin)                           |
-| `Ctrl-t`  | fzf file picker (insert path into command line)                     |
-| `Alt-c`   | fzf cd-to-directory                                                 |
-| Double-`Esc` | Prepend `sudo` to the current command (oh-my-zsh `sudo` plugin)  |
-
-`Ctrl-X t` was chosen because it's unbound by default in both stock zsh
-and oh-my-zsh — it doesn't collide with any existing binding (verified
-with `bindkey "^Xt"` returning empty before our edit).  `set-title`
-itself is **not** named `title` because oh-my-zsh defines its own
-internal `title` function and calls it from `precmd`/`preexec` hooks
-on every prompt; using a different name keeps OMZ's auto-titling
-working when you want it.
-
----
-
-## Customising
-
-Edit `~/.zshrc`. The file is small and structured (history, completion, fzf,
-aliases, functions, prompt — in that order). After editing:
-
-```bash
-reload
-# or
-source ~/.zshrc
-```
-
-To add a new alias permanently, append it to the Aliases section. To add a
-function, define it next to `mkcd`/`ff`/`fcd`. To change a plugin set, edit
-`plugins=(…)` and `reload`.
-
-If you want a different prompt, edit `~/.config/starship/starship.toml`. To
-switch off starship entirely, comment out `eval "$(starship init zsh)"`.
-
----
-
-## Further reading
-
-- `man zshall` (~thousands of pages — search inside)
-- [Oh My Zsh wiki](https://github.com/ohmyzsh/ohmyzsh/wiki)
-- [Starship config docs](https://starship.rs/config/)
-- [`~/.zshrc`](../config/zsh/.zshrc) — the complete config in this repo
+- `man zshall`
+- [Oh My Zsh Wiki](https://github.com/ohmyzsh/ohmyzsh/wiki)
+- [Starship Configuration](https://starship.rs/config/)
+- [config/zsh/.zshrc](../config/zsh/.zshrc)

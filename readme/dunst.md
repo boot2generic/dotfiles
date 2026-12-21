@@ -1,98 +1,69 @@
-# dunst — Notifications
+# dunst Notification Daemon
 
-Lightweight notification daemon. Whenever an app calls
-`org.freedesktop.Notifications` (e.g. via `notify-send`), dunst pops a
-toast in the top-right.
+Parent: [README.md](../README.md)
 
-**Config:** `~/.config/dunst/dunstrc`
-**Reload after edits:** `pkill dunst` — i3 will autostart it again, or
-`dunst &` manually.
+This page documents sending notifications, dismissing alerts, customizing `~/.config/dunst/dunstrc`, and troubleshooting `dunst`. When an application sends an `org.freedesktop.Notifications` message, `dunst` displays a toast in the top-right corner.
 
----
+- **Configuration:** `~/.config/dunst/dunstrc`
+- **Reload:** Run `pkill dunst && dunst &` (or kill `dunst` so i3 restarts it on the next session).
 
-## Sending a notification
+## Send Notifications
+
+Applications such as `dunst` update alerts, IDEs, build tools, email clients, `nm-applet`, and power-management daemons send notifications automatically. Use `notify-send` for scripts and manual tests:
 
 ```bash
 notify-send "Title" "Body of the notification"
-
-# Urgency: low / normal / critical (red border)
-notify-send -u critical "Build failed" "See ./build.log"
-
-# Stay on screen 10 seconds
-notify-send -t 10000 "Heads-up" "Check polybar"
-
-# With an icon (uses any icon name from your icon theme)
-notify-send -i firefox "Reload" "Page updated"
+notify-send -u critical "Build failed" "See ./build.log"        # Urgency: low, normal, critical
+notify-send -t 10000 "Notice" "Check Polybar"                   # Display for 10 seconds
+notify-send -i firefox "Reload" "Page updated"                  # Include icon from icon theme
 ```
 
-Many programs send notifications automatically:
-- `dunst` itself shows notifications about updates
-- IDEs / build tools
-- Email clients
-- nm-applet (network connect/disconnect)
-- Power-management (`systemctl suspend` etc.)
+## Keyboard and Mouse Controls
 
----
+| Input | Action |
+|---|---|
+| `Ctrl+space` | Close the topmost notification |
+| `Ctrl+Shift+space` | Close all active notifications |
+| `Ctrl+grave` (`` ` ``) | Reopen notification history |
+| `Ctrl+Shift+period` | Run the notification's default action |
+| Left-click | Run the notification's default action |
+| Right-click | Dismiss the notification |
 
-## Interacting with notifications
+Verify active shortcuts with `grep -A1 '^\[shortcuts\]' ~/.config/dunst/dunstrc`.
 
-| Keys                 | Action                                |
-|----------------------|---------------------------------------|
-| `Ctrl+space`         | Close the topmost notification        |
-| `Ctrl+Shift+space`   | Close ALL notifications               |
-| `Ctrl+grave` ( `` ` ``) | Show notification history          |
-| `Ctrl+Shift+period`  | Run the notification's default action |
+## Configuration Structure and Customization
 
-(These are dunst's defaults — confirm by `cat ~/.config/dunst/dunstrc | grep -A1 '^\[shortcuts\]'`.)
-
-Click on a notification to perform its default action. Right-click to
-dismiss.
-
----
-
-## Customising the look
-
-`dunstrc` is grouped into:
-
-- `[global]` — geometry, position, font, colours, behaviour
-- `[urgency_low]` `[urgency_normal]` `[urgency_critical]` — per-urgency styling
-- `[some_app_rule]` — match by `appname=…` and override fields
-
-Common tweaks:
+`~/.config/dunst/dunstrc` defines `[global]` (geometry, position, font, colors, behavior), per-urgency sections (`[urgency_low]`, `[urgency_normal]`, `[urgency_critical]`), and optional per-application rules (`[some_app_rule]` matching `appname=...`).
 
 ```ini
 [global]
-font          = JetBrains Mono 10
-geometry      = "300x5-20+30"   # WxH-X+Y from the top-right corner
-transparency  = 5
-frame_color   = "#00e5ff"
+font            = JetBrains Mono 10
+geometry        = "300x5-20+30"   # WxH-X+Y from top-right corner
+transparency    = 5
+frame_color     = "#00e5ff"
 separator_color = frame
-follow        = mouse           # multi-monitor: appears on focused screen
+follow          = mouse           # Show notifications on the focused monitor
 
 [urgency_critical]
-background = "#0d0d1a"
-foreground = "#ff0055"
+background  = "#0d0d1a"
+foreground  = "#ff0055"
 frame_color = "#ff0055"
-timeout    = 0                  # never auto-close
+timeout     = 0                   # Remain open until dismissed
 ```
 
-After editing, `pkill dunst && dunst &` (or just log out/in).
-
----
+After saving changes, run `pkill dunst && dunst &` to apply them.
 
 ## Troubleshooting
 
-| Symptom                            | Fix                                                       |
-|------------------------------------|-----------------------------------------------------------|
-| `notify-send` does nothing         | Check `pgrep dunst`. If empty, `dunst &`.                 |
-| Notifications appear in wrong place| Edit `geometry` / set `follow = mouse`                    |
-| Glyph squares                      | Nerd Font missing                                         |
-| Always-on-top problem with full-screen apps | Set `dmenu = none` & `mouse_left_click = close` |
+| Symptom | Fix |
+|---|---|
+| `notify-send` displays nothing | Check `pgrep dunst`; if not running, start `dunst &` |
+| Notifications appear on the wrong screen | Adjust `geometry` or set `follow = mouse` |
+| Missing glyphs or boxes | Install `JetBrainsMono Nerd Font` (`terminal` install phase) |
+| Fullscreen window interaction issues | Set `dmenu = none` and `mouse_left_click = close` |
 
----
-
-## Further reading
+## Further Reading
 
 - `man 5 dunst`
-- [dunst wiki](https://github.com/dunst-project/dunst/wiki)
-- [`~/.config/dunst/dunstrc`](../config/dunst/dunstrc)
+- [dunst Wiki](https://github.com/dunst-project/dunst/wiki)
+- [config/dunst/dunstrc](../config/dunst/dunstrc)

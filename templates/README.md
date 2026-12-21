@@ -1,86 +1,84 @@
-# Nix flake starter templates
+# Nix Flake Starter Templates
 
-Copy any of these into a new project, run `direnv allow` once, and `cd`
-into the directory will auto-activate a Nix dev shell with the listed
-tooling. **No global state** — leave the directory and the tools are
-gone from your PATH.
+Parent: [README.md](../README.md)
 
-| Template | Stack | When |
+This directory contains four Nix flake templates that activate isolated, per-project development shells via `direnv`.
+When you enter a project directory, `direnv` adds the declared toolchain to `PATH`; when you leave, the system `PATH` returns to normal.
+
+## Available Templates
+
+| Template | Toolchain | Typical Use |
 |---|---|---|
-| [`python/`](python/)             | Python 3.12 + uv + venv tooling                         | scripts, web apps, anything Python |
-| [`python-cuda/`](python-cuda/)   | Python 3.11 + PyTorch (CUDA) + numpy + cudaPackages     | ML research, LLM inference, training |
-| [`node/`](node/)                 | Node.js 20 + pnpm + TypeScript                          | TS/JS web work |
-| [`rust/`](rust/)                 | Rust stable (rustc, cargo, rust-analyzer, clippy)       | systems / CLI / games |
+| [python/](python/) | Python 3.12, `uv`, virtual environment tools | Scripts, web services, general Python |
+| [python-cuda/](python-cuda/) | Python 3.11, PyTorch (CUDA), NumPy, `cudaPackages` | Machine learning, inference, training |
+| [node/](node/) | Node.js 20, `pnpm`, TypeScript | TypeScript and JavaScript web projects |
+| [rust/](rust/) | Rust stable (`rustc`, `cargo`, `rust-analyzer`, `clippy`) | Systems programming, CLI tools, games |
 
-## How to use one
+## Apply a Template to a Project
+
+1. Copy the chosen template into your project root:
 
 ```bash
-# Once per project: copy the template into the project root.
 cp -r ~/dotfiles/templates/python/. /path/to/your-project/
 cd /path/to/your-project
+```
 
-# Inside a git repo, nix flakes only see tracked files — stage flake.nix
-# with intent-to-add first if it's untracked:
-git add -N flake.nix 2>/dev/null || true
+2. If the project is a tracked repository, mark `flake.nix` as intent-to-add so Nix can read it:
 
-# Once per project: tell direnv it's OK to load this .envrc.
+```bash
+# Run your VCS intent-to-add command if flake.nix is untracked.
+```
+
+3. Authorize `direnv` once for the project directory:
+
+```bash
 direnv allow
+```
 
-# That's it.  cd in → tools available; cd out → tools gone.
-which python                      # /nix/store/...-python.../bin/python
+4. Verify that the shell loads the Nix-managed binary:
+
+```bash
+which python
 python -c 'import sys; print(sys.version)'
 ```
 
-## Editing a flake
+## Edit and Update Pinned Versions
 
-To pin a different Python version, swap the package name in `flake.nix`:
+1. Change package attributes inside `flake.nix` to pin a different runtime version:
 
 ```nix
-# python 3.12 → python 3.13 (`uv` is top-level pkgs.uv, not python313Packages.uv)
+# Example: Python 3.12 -> Python 3.13 (`uv` is top-level pkgs.uv)
 packages = with pkgs; [ python313 uv ];
 ```
 
-The first time you change the flake, direnv will re-evaluate (slower).
-After that, `flake.lock` caches the resolution; `cd` in is fast.
-
-## Updating pinned versions
+2. Update `flake.lock` to pull a newer `nixpkgs` revision and reload the shell:
 
 ```bash
-cd your-project
-nix flake update          # pulls newest nixpkgs revision
-direnv reload             # rebuild the shell with new versions
+cd /path/to/your-project
+nix flake update
+direnv reload
 ```
 
-## Nuking a project's nix state
+> **Note:** `nixpkgs.legacyPackages.${system}` is the standard Nix flake pattern for accessing package sets; it is not deprecated.
+
+## Remove a Project Nix Shell
+
+1. Revoke `direnv` authorization and delete the local lock and hook files:
 
 ```bash
-direnv revoke             # stop auto-loading
-rm flake.lock .envrc      # remove pin + hook
-# `flake.nix` itself is documentation; you can keep or delete it.
+direnv revoke
+rm flake.lock .envrc
 ```
 
-The on-disk `/nix/store` paths the project pulled in stay until the
-next `nix-collect-garbage --delete-older-than 30d` runs (or use
-`--delete-old`).
+2. Reclaim unused `/nix/store` paths when needed:
 
-## Why the `legacyPackages` thing in some flakes
+```bash
+nix-collect-garbage --delete-older-than 30d
+```
 
-`nixpkgs.legacyPackages.${system}` is the standard recommended pattern
-for accessing nixpkgs from a flake — the name is unfortunate but it's
-not deprecated.  See nixpkgs docs.
+## Scope Boundaries
 
-## Where flakes shine
-
-- **Per-paper reproducibility** — pin nixpkgs to a specific git SHA;
-  three years from now `nix develop` rebuilds the same env.
-- **Different Python/CUDA/Node versions per project** — no `pyenv`,
-  no `nvm`, no `rustup override`.
-- **Onboarding** — new collaborator clones repo, runs `direnv allow`,
-  has the exact dev env in seconds.
-
-## Where flakes don't help
-
-- **System packages** — drivers, services, system fonts, etc. stay on apt.
-- **GUI desktop apps** — install via apt (`firefox-esr`, `obs-studio`).
-- **Tools you want everywhere always** — leave on apt unless apt is
-  badly stale (e.g., `yt-dlp`).
+- Use flakes for per-project version isolation, reproducible builds, and rapid collaborator onboarding without `pyenv`, `nvm`, or `rustup override`.
+- Keep system drivers, services, fonts, and desktop applications (`firefox-esr`, `obs-studio`) on `apt`.
+- Keep globally required utilities on `apt` unless Debian ships an outdated release (for example, `yt-dlp`).
+- See [readme/nix.md](../readme/nix.md) for the full Nix architecture and daemon configuration.

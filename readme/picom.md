@@ -1,54 +1,39 @@
-# picom — Compositor
+# picom Compositor
 
-picom draws shadows, fades, transparency, and rounded corners on top of X11
-windows. i3 itself doesn't composite — without picom, transparent terminals
-look black.
+Parent: [README.md](../README.md)
 
-**Config:** `~/.config/picom/picom.conf`
-**Reload after edits:** restart picom (`pkill picom; picom -b`) — picom
-doesn't watch the file. (i3's restart `Mod+Shift+r` also relaunches it.)
+This page documents X11 compositing backends, visual effects, Conky and Polybar exclusions, customization, and troubleshooting for `picom`. Without `picom`, transparent terminals render with solid black backgrounds under i3.
 
----
+- **Configuration:** `~/.config/picom/picom.conf`
+- **Reload:** Restart `picom` manually because it does not watch its config file:
+  ```bash
+  pkill picom; picom --config ~/.config/picom/picom.conf -b
+  ```
+  Restarting i3 (`Mod+Shift+r`) also restarts `picom`.
 
-## Backends
+## Rendering Backends
 
-picom supports two rendering backends:
+The installer selects the backend automatically based on virtualization detection.
 
-| Backend  | When to use                                              |
-|----------|----------------------------------------------------------|
-| `xrender`| Software rendering. Use on **VMs / Hyper-V** — DRI2/GLX  |
-|          |   isn't reliably available. Slower but works everywhere. |
-| `glx`    | OpenGL rendering. Use on **physical hardware with a real GPU**. |
-|          |   Faster, supports more effects.                         |
+| Backend | Target Hardware | Notes |
+|---|---|---|
+| `xrender` | Virtual machines and Hyper-V | Software rendering; works reliably without DRI2/GLX (`use-damage = false`) |
+| `glx` | Physical hardware with a GPU | OpenGL rendering; faster and supports advanced effects (`use-damage = true`) |
 
-The install scripts auto-pick the right backend based on detected
-virtualization. To override manually, edit the line in `picom.conf`:
-
-```
-backend = "xrender";   # or "glx"
-use-damage = false;    # use-damage = true on physical GPU
-```
-
-Then `pkill picom; picom --config ~/.config/picom/picom.conf -b`.
-
----
-
-## What it does on this setup
-
-- Fades windows in and out (`fading = true`)
-- Light shadows on floating windows
-- Transparency for inactive windows / Alacritty
-- Rounded corners
-- VSync to avoid screen tearing
-
-### Conky / Polybar exclusions
-
-Three rules ensure conky's desktop panel and polybar don't fight
-picom's animations (which used to manifest as visible flicker every
-few seconds on the Hyper-V xrender backend):
+To override the backend, update `~/.config/picom/picom.conf` and restart `picom`:
 
 ```ini
-# Skip the fade animation entirely
+backend = "xrender";   # Use "glx" on physical GPUs
+use-damage = false;    # Use true on physical GPUs
+```
+
+## Enabled Effects and Bar Exclusions
+
+The default configuration enables window fading (`fading = true`), light floating-window shadows, inactive-window and Alacritty transparency, rounded corners, and VSync.
+
+Three rule blocks prevent `Conky` and `Polybar` from flickering on the Hyper-V `xrender` backend during focus changes:
+
+```ini
 fade-exclude = [
     "class_g = 'Conky'",
     "class_g = 'Polybar'",
@@ -56,62 +41,50 @@ fade-exclude = [
     "class_g ?= 'Notify-osd'"
 ];
 
-# Pin them at 100% — without this, inactive-opacity = 0.92 fades them
-# 92% ↔ 100% on every focus change, triggering a full-screen blit on
-# xrender (use-damage=false) every time
 opacity-rule = [
-    …
     "100:class_g = 'Conky'",
     "100:class_g = 'Polybar'"
 ];
 
 wintypes: {
-    …
-    # Conky uses _NET_WM_WINDOW_TYPE_DESKTOP — turn off picom effects
-    # for that class entirely (conky already draws its own ARGB).
     desktop = { fade = false; shadow = false; opacity = 1; focus = false; };
 };
 ```
 
----
+Pinning `Conky` and `Polybar` at `100` opacity prevents `inactive-opacity = 0.92` from triggering full-screen redraws on focus changes. Disabling effects on `_NET_WM_WINDOW_TYPE_DESKTOP` (`desktop`) lets Conky manage its own ARGB transparency.
 
-## Common tweaks
+## Common Customizations
 
 ```ini
-# Stronger transparency on inactive windows
-inactive-opacity        = 0.85
+# Stronger transparency on unfocused windows
+inactive-opacity          = 0.85
 inactive-opacity-override = false
 
-# Round more / less
-corner-radius           = 6      # pixels
+# Adjust corner rounding (pixels)
+corner-radius             = 6
 
-# Disable shadows entirely (cleaner look on a small screen)
-shadow                  = false
+# Disable shadows
+shadow                    = false
 
-# Per-class rules — never blur Firefox, full-opacity for video players
+# Keep specific applications opaque
 opacity-rule = [
     "100:class_g = 'firefox'",
     "100:class_g = 'mpv'",
 ];
 ```
 
----
-
 ## Troubleshooting
 
-| Symptom                              | Likely fix                                          |
-|--------------------------------------|-----------------------------------------------------|
-| Black or transparent windows on Hyper-V | Set `backend = "xrender"`                        |
-| Tearing on video                     | Set `vsync = true` in config; switch to `glx`       |
-| Slow on integrated graphics          | Try `backend = "xrender"`, set `fading = false`     |
-| Picom not starting                   | `picom --config ~/.config/picom/picom.conf` (no -b) |
-|                                      | to see the error                                    |
-| Alacritty looks black instead of dim | picom not running — check `pgrep picom`             |
+| Symptom | Cause and Fix |
+|---|---|
+| Black or broken windows on Hyper-V | Set `backend = "xrender"` in `picom.conf` |
+| Video screen tearing | Set `vsync = true` and switch to `backend = "glx"` |
+| Sluggish UI on integrated graphics | Switch to `backend = "xrender"` and set `fading = false` |
+| `picom` fails to start | Run `picom --config ~/.config/picom/picom.conf` in the foreground to read errors |
+| Alacritty background is solid black | `picom` is not running; verify with `pgrep picom` |
 
----
-
-## Further reading
+## Further Reading
 
 - `man picom`
-- [picom GitHub](https://github.com/yshui/picom)
-- [`~/.config/picom/picom.conf`](../config/picom/picom.conf)
+- [picom Repository](https://github.com/yshui/picom)
+- [config/picom/picom.conf](../config/picom/picom.conf)

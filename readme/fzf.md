@@ -1,89 +1,67 @@
-# fzf — Fuzzy Finder
+# fzf Fuzzy Finder
 
-`fzf` is a generic fuzzy filter. Pipe anything in, get an interactive picker.
-It's the backbone for half the keybindings in this dotfiles set — telescope
-in nvim, the tmux session menu, `Ctrl-r` history search, and more.
+Parent: [README.md](../README.md)
 
-**Configured via:** `~/.zshrc` (`FZF_DEFAULT_OPTS`, `FZF_DEFAULT_COMMAND`)
-**Theme colours** are pre-set to match the cyberpunk palette.
+This page documents interactive `fzf` usage, `zsh` bindings, custom helper functions, `tmux` integrations, theming, and command recipes.
 
----
+- **Configuration:** `~/.zshrc` (`FZF_DEFAULT_OPTS`, `FZF_DEFAULT_COMMAND`)
+- **Theme:** Cyberpunk Neon palette applied automatically to all `fzf` sessions.
 
-## Direct invocation
+## Direct Usage and Picker Controls
+
+Pipe any line-oriented command into `fzf` to filter items interactively:
 
 ```bash
-fzf                       # filter your command's stdin
-fzf < file.txt            # pick a line from a file
-ls | fzf                  # pick a filename
-ps aux | fzf              # pick a process
+fzf                       # Filter standard input
+fzf < file.txt            # Pick a line from a file
+ls | fzf                  # Pick a filename
+ps aux | fzf              # Pick a process
 ```
 
-Inside the picker:
+| Keys | Action |
+|---|---|
+| Type characters | Case-insensitive fuzzy filter |
+| `Ctrl-j` / `Down` | Move down one item |
+| `Ctrl-k` / `Up` | Move up one item |
+| `Tab` / `Shift-Tab` | Mark / unmark item (multi-select mode) |
+| `Enter` | Confirm selection |
+| `Esc` or `Ctrl-c` | Cancel |
+| `Ctrl-/` | Toggle preview pane |
 
-| Keys              | Action                              |
-|-------------------|-------------------------------------|
-| Type to filter    | Subsequence match (case-insensitive)|
-| `Ctrl-j` / `↓`    | Down one item                       |
-| `Ctrl-k` / `↑`    | Up one item                         |
-| `Tab`             | Multi-select (mark)                 |
-| `Shift-Tab`       | Multi-deselect                      |
-| `Enter`           | Confirm                             |
-| `Esc` / `Ctrl-c`  | Cancel                              |
-| `Ctrl-/`          | Toggle preview pane                 |
+## Shell Keybindings and Helpers
 
----
+The Oh My Zsh `fzf` plugin binds prompt hotkeys, and `~/.zshrc` defines three helper functions. `FZF_DEFAULT_COMMAND` lists files with `rg` first, `fd` second, and `find` as fallback (including hidden files while excluding `.git/`).
 
-## Shell key bindings (in zsh, via OMZ's `fzf` plugin)
+| Trigger | Action |
+|---|---|
+| `Ctrl-r` | Search shell history |
+| `Ctrl-t` | Pick a file and insert its path at the cursor |
+| `Alt-c` | Pick a directory and change into it |
+| `**<Tab>` | Fuzzy-complete the current command argument |
+| `ff [dir]` | Pick a file under `[dir]` and open it in `nvim` |
+| `fcd [dir]` | Pick a directory under `[dir]` and change into it |
+| `fcp [dir]` | Pick any path under `[dir]` and copy it to the clipboard (`xclip`) |
 
-These work at any shell prompt:
-
-| Keys              | Action                                        |
-|-------------------|-----------------------------------------------|
-| `Ctrl-r`          | Fuzzy search shell history                    |
-| `Ctrl-t`          | Fuzzy-pick a file → insert its path           |
-| `Alt-c`           | Fuzzy-pick a directory → cd into it           |
-| `**<Tab>`         | Fuzzy-complete the previous word              |
-
-`Ctrl-t` and `**<Tab>` use `FZF_DEFAULT_COMMAND` to source the file list:
-ripgrep first, fd second, find as fallback. Hidden files included; `.git/`
-excluded.
-
----
-
-## Custom shell helpers (defined in `.zshrc`)
-
-| Function       | What it does                                              |
-|----------------|-----------------------------------------------------------|
-| `ff [dir]`     | Fuzzy-pick a file under `[dir]` → open in nvim            |
-| `fcd [dir]`    | Fuzzy-pick a directory → cd into it                       |
-| `fcp [dir]`    | Fuzzy-pick any path → copy to clipboard (xclip)           |
-
-Example:
-```
-$ ff src                    # interactive file picker rooted at ./src
-$ fcd ~/projects            # interactive directory picker
-$ fcp ~/Documents           # copy a path to clipboard
+```bash
+ff src                    # Open a file under ./src in nvim
+fcd ~/projects            # Change into a directory under ~/projects
+fcp ~/Documents           # Copy a selected path to the clipboard
 ```
 
----
+## tmux Integration
 
-## tmux integration
+See [tmux.md](tmux.md) for full `tmux` usage.
 
-Inside tmux:
+| Keys | Action |
+|---|---|
+| `prefix C-f` | Pick a file under `~` and open it in `$EDITOR` (`nvim`) |
+| `prefix C-p` | Pick any path under `~` and paste it into the previous pane |
+| `prefix C-g` | Live-grep code files under `$HOME` and open the match at its line |
+| `prefix F` | Open the `tmux-fzf` menu (sessions, windows, panes, keys, clipboard) |
 
-| Keys              | Action                                          |
-|-------------------|-------------------------------------------------|
-| prefix `C-f`      | tmux-fzf menu (sessions/windows/panes/keys/clipboard) |
-| prefix `C-p`      | Fuzzy-pick a path → paste into the previous pane |
-| prefix `C-g`      | Live grep across `$HOME` code → open at line    |
+## Theme Configuration
 
-See [tmux.md](tmux.md) for details.
-
----
-
-## Theme
-
-Colours and behaviour configured in `~/.zshrc`:
+Edit `FZF_DEFAULT_OPTS` in `~/.zshrc` and run `reload` to apply changes:
 
 ```sh
 export FZF_DEFAULT_OPTS="
@@ -101,35 +79,19 @@ export FZF_DEFAULT_OPTS="
 "
 ```
 
-Edit any of those and `reload` to apply.
+## Common Recipes
 
----
-
-## Useful one-off recipes
+Use `-m` for multi-select (`Tab` to mark) and `--preview "head -100 {}"` to show a side preview pane.
 
 ```bash
-# Switch git branches interactively
-git checkout $(git branch | fzf)
-
-# Kill a process
-kill $(ps aux | fzf | awk '{print $2}')
-
-# Pick & copy a directory path to clipboard
-find ~ -type d | fzf | xclip -selection clipboard
-
-# Open recent files in nvim
-nvim $(rg --files --no-messages | fzf -m)    # -m = multi-select
-
-# Shell-history scrollback (built-in: Ctrl-r)
+git checkout $(git branch | fzf)                        # Switch Git branch
+kill $(ps aux | fzf | awk '{print $2}')                 # Terminate a process
+find ~ -type d | fzf | xclip -selection clipboard       # Copy a directory path
+nvim $(rg --files --no-messages | fzf -m)               # Open multiple files in nvim
 ```
 
-`-m` enables multi-select (`Tab` to mark). `--preview "head -100 {}"` pops a
-preview pane on the right.
-
----
-
-## Further reading
+## Further Reading
 
 - `man fzf`
-- [fzf README](https://github.com/junegunn/fzf) — extensive examples
-- [`~/.zshrc`](../config/zsh/.zshrc) — see the fzf, helpers, and Functions sections
+- [fzf Repository](https://github.com/junegunn/fzf)
+- [config/zsh/.zshrc](../config/zsh/.zshrc)

@@ -1,28 +1,31 @@
-# Project Instructions (dotfiles)
+# Repository Instructions (dotfiles)
 
-## Research / R&D scratch space
-- All agent research, fetched sources, experiment notes, and test
-  artifacts go under **`.research/`** — never `/tmp` (except genuinely
-  ephemeral runtime files that die with the process).
-- Layout: `context/` (kept reference material) · `fetch/` (raw downloads,
-  named `<origin>-<ref>-<what>.<ext>`) · `notes/` (experiment findings,
-  one file per topic) · `plasma/` (conky→widget migration experiments +
-  test harness) · `tmp/` (throwaway).
-- When a scratch file becomes a deliverable, move it into the real tree
-  (`config/`, `scripts/`, `readme/`) and delete it from `.research/`.
-- `.research/` is git-ignored; it is never deployed by local_setup.sh.
+This page defines scratch-space rules, test environment details, and deployment conventions for contributors and automated agents.
 
-## Environment notes
-- The development KVM VM is a live Debian 13 test box with the dotfiles
-  provisioned (`~/.config/conky/`, sddm, plasma-desktop 6.3).
-- Plasma test session harness lives in `~/.plasma-test/` (Xvfb :99 +
-  startplasma-x11); harness scripts are kept in `.research/plasma/`.
-- Drive the live desktop via D-Bus: `qdbus6 org.kde.plasmashell /PlasmaShell …`,
-  `qdbus6 org.kde.KWin /KWin reconfigure`. Screenshots: `DISPLAY=:99 scrot`.
+## Research and Scratch Space
 
-## Repo conventions
-- `local_setup.sh` is the single entry point; config is deployed from
-  `config/<tool>/` via `CONFIG_MAP_*` or explicit plasma `install -D` lines.
-- Plasma-side destinations under `~/.local/share` are SHARED dirs — deploy
-  with `install -D` per file, never `rsync --delete` (see deploy_one note).
-- Keep i3/X11 path intact; plasma work must be additive.
+- Store all research notes, fetched sources, experiment scripts, and test artifacts under `.research/`.
+- Do not write scratch files to `/tmp` unless they are ephemeral runtime files deleted on process exit.
+- Follow the `.research/` layout:
+  - `context/` — retained reference material.
+  - `fetch/` — raw downloads named `<origin>-<ref>-<what>.<ext>`.
+  - `notes/` — experiment findings (one file per topic).
+  - `plasma/` — Plasma widget experiments and test harness scripts.
+  - `tmp/` — throwaway scratch files.
+- Move completed deliverables into `config/`, `scripts/`, or `readme/`, then delete the scratch copy from `.research/`.
+- `.research/` is excluded from version control and is never deployed by `local_setup.sh`.
+
+## Test Environment
+
+- The development KVM VM runs Debian 13 with provisioned dotfiles (`~/.config/conky/`, SDDM, and Plasma 6.3).
+- The Plasma headless test harness resides in `~/.plasma-test/` (`Xvfb :99` and `startplasma-x11`); harness scripts reside in `.research/plasma/`.
+- Drive the live Plasma session over D-Bus with `qdbus6 org.kde.plasmashell /PlasmaShell ...` and `qdbus6 org.kde.KWin /KWin reconfigure`.
+- Capture headless display screenshots with `DISPLAY=:99 scrot`.
+
+## Repository Conventions
+
+- `local_setup.sh` is the single entry point for installation, deployment, validation, and security controls.
+- Deploy tool configurations from `config/<tool>/` through `CONFIG_MAP_*` or explicit `install -D` commands.
+- Never use `rsync --delete` against shared directories under `~/.local/share`; deploy individual files with `install -D`.
+- Keep the i3/X11 desktop path intact. All KDE Plasma additions must remain additive.
+- Store runtime per-app lockfiles outside the repository in `~/.local/state/dotfiles/locks/` (or `/var/lib/dotfiles/locks` when root).

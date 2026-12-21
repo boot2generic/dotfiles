@@ -1,227 +1,102 @@
-# Neovim — Editor
+# Neovim Editor
 
-Modal editor with LSP, treesitter syntax highlighting, fuzzy file/buffer/grep
-search, autocomplete, git gutter, file tree, and a snappy startup. All plugins
-are pinned to versions that work on **nvim 0.10+** (Debian 13's stock nvim).
+Parent: [README.md](../README.md)
 
-**Config:** `~/.config/nvim/init.lua` (single-file Lua config)
-**Plugin manager:** [`lazy.nvim`](https://github.com/folke/lazy.nvim) — auto-bootstraps on first run
-**Leader key:** **`Space`**
+This page documents the Neovim configuration, plugin commands, LSP servers, Treesitter parsers, and keybindings. All plugins are pinned for Neovim 0.10+ (Debian 13 default).
 
----
+- **Configuration:** `~/.config/nvim/init.lua`
+- **Plugin manager:** [lazy.nvim](https://github.com/folke/lazy.nvim) (bootstraps automatically on first launch)
+- **Leader key:** `Space`
 
-## First-time setup
+## Setup and Maintenance Commands
 
-The dotfiles install runs `:Lazy! sync` and `:TSUpdateSync` headlessly during
-provisioning, so first launch is instant. If you ever land on a fresh machine
-without the install scripts:
+The dotfiles installer runs plugin and parser synchronization headlessly. To run the same bootstrap on a fresh system:
 
 ```bash
 nvim --headless '+Lazy! sync' '+TSUpdateSync' +qa
 ```
 
-Inside nvim, useful first commands:
-| Command          | Action                                                   |
-|------------------|----------------------------------------------------------|
-| `:Lazy`          | Open the plugin manager UI                               |
-| `:Mason`         | Manage LSP / formatter / linter servers                  |
-| `:checkhealth`   | Diagnose plugin/runtime issues                           |
-| `:TSUpdate`      | Update treesitter parsers                                |
-| `:TSInstallInfo` | List parsers (installed vs available)                    |
+| Command | Action |
+|---|---|
+| `:Lazy` | Open the plugin manager interface |
+| `:Mason` | Install or update LSP servers, formatters, and linters |
+| `:checkhealth` | Diagnose runtime and plugin issues |
+| `:TSUpdate` / `:TSInstallInfo` | Update or list Treesitter parsers |
 
----
+## Core, Buffer, and Motion Keymaps
 
-## File / buffer navigation (telescope)
+| Keys | Action |
+|---|---|
+| `<leader>w` / `<leader>q` / `<leader>Q` | Save / quit / quit all without saving |
+| `<leader>nc` | Open `~/.config/nvim/init.lua` |
+| `Esc` | Clear search highlight |
+| `s` / `S` | Jump to visible characters / Treesitter nodes (`flash.nvim`) |
+| `<S-l>` / `<S-h>` / `<leader>bd` | Next buffer / previous buffer / delete buffer |
+| `<C-h/j/k/l>` | Move between editor splits and `tmux` panes |
+| `Alt+j` / `Alt+k` | Move selected lines down / up in visual mode |
+| `gcc` / `gc{motion}` | Toggle line or motion comments (`Comment.nvim`) |
+| `cs"'` | Change surrounding double quotes to single quotes (`nvim-surround`) |
 
-| Keys              | Action                              |
-|-------------------|-------------------------------------|
-| `<leader>ff`      | Find files                          |
-| `<leader>fg`      | Live grep across project            |
-| `<leader>fb`      | Open buffers                        |
-| `<leader>fh`      | Help tags                           |
-| `<leader>fr`      | Recently-opened files               |
-| `<leader>fs`      | LSP document symbols                |
-| `<leader>/`       | Fuzzy-find inside current buffer    |
+## Telescope and File Tree
 
----
+| Keys | Action |
+|---|---|
+| `<leader>ff` / `<leader>fg` | Find files / live grep across project |
+| `<leader>fb` / `<leader>fr` | List open buffers / recently opened files |
+| `<leader>fh` / `<leader>fs` | Search help tags / LSP document symbols |
+| `<leader>/` | Fuzzy-search inside the current buffer |
+| `<leader>e` / `<leader>ef` | Toggle file tree / locate current file in tree |
 
-## File tree
+Inside `nvim-tree`: press `Enter` to open, `o` to open while staying in the tree, `O` to expand recursively, `a` to create, `r` to rename, `d` to delete, `x`/`p` to cut/paste, and `g?` to list all bindings.
 
-| Keys              | Action                              |
-|-------------------|-------------------------------------|
-| `<leader>e`       | Toggle file tree                    |
-| `<leader>ef`      | Find current file in the tree       |
+## LSP and Autocomplete
 
-Inside the tree:
-- `Enter` opens, `o` opens (and stays in tree), `O` recursively expand
-- `a` create, `r` rename, `d` delete, `x`/`p` cut/paste
-- `g?` show all bindings
+Mason installs these servers on first launch: `pyright` (Python), `clangd` (C/C++), `rust-analyzer` (Rust), `lua-language-server` (Lua), `intelephense` (PHP), `html-lsp` (HTML), `json-lsp` (JSON), and `yaml-language-server` (YAML). To add another server, run `:Mason`, highlight it, and press `i`.
 
----
+| Keys | Context | Action |
+|---|---|---|
+| `gd` / `gD` / `gI` / `gr` | LSP | Go to definition / declaration / implementation / references |
+| `K` / `<leader>rn` / `<leader>ca` | LSP | Hover docs / rename symbol / code action |
+| `<leader>ld` / `[d` / `]d` | LSP | Show line diagnostics / previous or next diagnostic |
+| `Tab` / `Shift+Tab` | Insert popup | Next item or expand snippet / previous item (`friendly-snippets`) |
+| `Ctrl-n` / `Ctrl-p` | Insert popup | Next / previous completion item |
+| `Enter` / `Ctrl-Space` | Insert popup | Confirm selection / trigger completion manually |
+| `Ctrl-d` / `Ctrl-f` / `Ctrl-e` | Insert popup | Scroll docs down or up / cancel completion |
 
-## LSP (Language Server Protocol)
+## Treesitter and Git
 
-Mason auto-installs these on first launch:
+Preinstalled parsers: `bash`, `c`, `cpp`, `html`, `javascript`, `json`, `lua`, `markdown`, `markdown_inline`, `php`, `python`, `rust`, `toml`, `vim`, `vimdoc`, and `yaml`. Run `:TSInstall <lang>` to add a parser.
 
-| Server             | Languages                |
-|--------------------|--------------------------|
-| pyright            | Python                   |
-| clangd             | C / C++                  |
-| rust-analyzer      | Rust                     |
-| lua-language-server| Lua                      |
-| intelephense       | PHP                      |
-| html-lsp           | HTML                     |
-| json-lsp           | JSON                     |
-| yaml-language-server| YAML                    |
+> **Note:** The `typescript` parser is omitted because its upstream grammar has a compilation error (`anon_syi_STAR`).
 
-LSP keybinds (active when an LSP attaches to the buffer):
+| Keys | Feature | Action |
+|---|---|---|
+| `Ctrl-Space` / `Ctrl-s` / `Alt-Space` | Treesitter | Start or expand selection / expand to scope / shrink selection |
+| `]g` / `[g` | `gitsigns` | Next / previous Git hunk |
+| `<leader>gb` / `<leader>gd` | `gitsigns` | Blame current line / diff current file |
 
-| Keys              | Action                              |
-|-------------------|-------------------------------------|
-| `gd`              | Go to definition                    |
-| `gD`              | Go to declaration                   |
-| `gI`              | Go to implementation                |
-| `gr`              | List references                     |
-| `K`               | Hover docs                          |
-| `<leader>rn`      | Rename symbol                       |
-| `<leader>ca`      | Code action                         |
-| `<leader>ld`      | Show diagnostics for current line   |
-| `[d` / `]d`       | Previous / next diagnostic          |
+## Installed Plugins
 
-To install a server not on the list: `:Mason`, find the server, press `i`.
+- **Theme and UI:** `cyberdream`, `lualine.nvim`, `bufferline.nvim`, `indent-blankline.nvim`, `which-key.nvim`, `todo-comments.nvim`
+- **Navigation and editing:** `telescope.nvim`, `telescope-fzf-native`, `nvim-tree.lua`, `flash.nvim`, `nvim-autopairs`, `Comment.nvim`, `nvim-surround`
+- **Code intelligence and Git:** `nvim-treesitter`, `nvim-lspconfig`, `mason.nvim`, `mason-lspconfig`, `fidget.nvim`, `nvim-cmp`, `LuaSnip`, `friendly-snippets`, `gitsigns.nvim`
 
----
+## Customization
 
-## Autocomplete (cmp + LuaSnip)
-
-Active in insert mode whenever the popup appears:
-
-| Keys              | Action                              |
-|-------------------|-------------------------------------|
-| `Tab`             | Next item / expand snippet          |
-| `Shift+Tab`       | Previous item                       |
-| `Ctrl-n` / `C-p`  | Next / previous (alt to Tab)        |
-| `Enter`           | Confirm selection                   |
-| `Ctrl-Space`      | Trigger completion manually         |
-| `Ctrl-d` / `C-f`  | Scroll docs in the popup            |
-| `Ctrl-e`          | Abort                               |
-
-Snippets come from `friendly-snippets` (VSCode-style). Available snippet names
-appear in the completion popup; tab to expand.
-
----
-
-## Treesitter (syntax + structure)
-
-Already installed parsers: bash, c, cpp, html, javascript, json, lua,
-markdown, markdown_inline, php, python, rust, toml, vim, vimdoc, yaml.
-
-> Note: `typescript` is intentionally omitted — its upstream parser source has
-> a known typo (`anon_syi_STAR`) that breaks compilation. Re-add once fixed.
-
-Incremental selection (mind-blowingly useful for refactoring):
-
-| Keys              | Action                                          |
-|-------------------|-------------------------------------------------|
-| `Ctrl-Space`      | Start selection / expand to next node           |
-| `Ctrl-s`          | Expand selection to enclosing scope             |
-| `Alt-Space`       | Shrink selection                                |
-
-Add a parser: `:TSInstall <lang>`. List available: `:TSInstallInfo`.
-
----
-
-## Git (gitsigns)
-
-Signs in the gutter show added / changed / deleted lines.
-
-| Keys              | Action                              |
-|-------------------|-------------------------------------|
-| `]g` / `[g`       | Next / previous hunk                |
-| `<leader>gb`      | Blame the current line              |
-| `<leader>gd`      | Diff current file                   |
-
----
-
-## Movement / refactoring helpers
-
-| Keys              | Action                                  |
-|-------------------|-----------------------------------------|
-| `s`               | Flash jump (label any visible char)     |
-| `S`               | Flash jump using treesitter nodes       |
-| `<S-l>`           | Next buffer                             |
-| `<S-h>`           | Previous buffer                         |
-| `<leader>bd`      | Delete buffer                           |
-| `<C-h/j/k/l>`     | Move between splits (also tmux-aware)   |
-| `Alt+j` / `Alt+k` | Move selected lines down / up (visual)  |
-
-`gcc` (Comment.nvim) toggles a line comment; `gc{motion}` comments a region.
-`cs"'` (nvim-surround) changes surrounding `"` to `'` on the cursor word.
-
----
-
-## Top-level keymaps
-
-| Keys              | Action                              |
-|-------------------|-------------------------------------|
-| `<leader>w`       | Save                                |
-| `<leader>q`       | Quit                                |
-| `<leader>Q`       | Quit all (no save)                  |
-| `<leader>nc`      | Edit `init.lua`                     |
-| `Esc`             | Clear search highlight              |
-
----
-
-## Plugin list
-
-Top-level plugins (see `init.lua` for the full set):
-
-- **cyberdream** — colorscheme matching the rest of the dotfiles
-- **nvim-treesitter** — syntax + indentation
-- **telescope.nvim** + **telescope-fzf-native** — fuzzy finder
-- **nvim-tree.lua** — file explorer
-- **lualine.nvim** + **bufferline.nvim** — statusline + tab bar
-- **nvim-lspconfig** + **mason.nvim** + **mason-lspconfig** — LSP
-- **fidget.nvim** — LSP progress notifications
-- **nvim-cmp** + **LuaSnip** + **friendly-snippets** — autocomplete + snippets
-- **gitsigns.nvim** — git status in gutter
-- **nvim-autopairs** — auto-close brackets
-- **Comment.nvim** — toggle comments
-- **indent-blankline.nvim** — visible indentation guides
-- **which-key.nvim** — popup hints for pending key chords
-- **todo-comments.nvim** — highlight TODO/FIXME/HACK
-- **nvim-surround** — manipulate surrounding pairs
-- **flash.nvim** — fast cursor jumps
-
-To add or remove plugins, edit `~/.config/nvim/init.lua` then `:Lazy sync`.
-
----
-
-## Customising
-
-`init.lua` is heavily commented and self-documenting. Common tweaks:
+Edit `~/.config/nvim/init.lua`, save, and run `:Lazy sync` for plugin changes or `:source %` (or restart Neovim) for options and keymaps.
 
 ```lua
--- Switch colorscheme
-vim.cmd("colorscheme tokyonight")  -- need to add the plugin first
-
--- Add a leader binding
+vim.cmd("colorscheme tokyonight")
 vim.keymap.set("n", "<leader>z", "<cmd>ZenMode<cr>", { desc = "Zen mode" })
 
--- Tabs vs spaces, indent width
 opt.tabstop    = 2
 opt.shiftwidth = 2
-opt.expandtab  = true   -- false to use real tabs
+opt.expandtab  = true
 ```
 
-Save the file, open nvim — lazy.nvim picks up plugin changes automatically;
-keymaps and options take effect on the next launch (or `:source %`).
+## Further Reading
 
----
-
-## Further reading
-
-- [`~/.config/nvim/init.lua`](../config/nvim/init.lua) — every plugin and binding
-- [`:help lazy.nvim`](https://github.com/folke/lazy.nvim) — plugin manager docs
-- `:Telescope help_tags` — search nvim's built-in help
-- [LearnVim Cheatsheet](https://learnvim.irian.to/) — for new users
+- [config/nvim/init.lua](../config/nvim/init.lua)
+- [lazy.nvim Documentation](https://github.com/folke/lazy.nvim)
+- `:Telescope help_tags`
+- [LearnVim Cheatsheet](https://learnvim.irian.to/)

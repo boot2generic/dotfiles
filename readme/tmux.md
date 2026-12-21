@@ -1,178 +1,107 @@
-# tmux — Terminal Multiplexer
+# tmux Terminal Multiplexer
 
-tmux gives you persistent shells you can detach from, attach to from another
-terminal, split into panes, and group into sessions. If you SSH from a flaky
-network, a tmux session survives the disconnect — reconnect and `tmux attach`.
+Parent: [README.md](../README.md)
 
-**Config:** `~/.config/tmux/tmux.conf` (deployed from `config/tmux/tmux.conf`)
-**Reload after edits:** inside tmux: prefix + `R`
+This page documents session management, the SSH nested-session guard, keybindings, copy mode, `fzf` helpers, and session persistence for `tmux`.
 
-> **Prefix is `Ctrl-b`** (tmux's default). Every binding below that says
-> "prefix" means: press `Ctrl-b`, release, then press the next key.
+- **Configuration:** `~/.config/tmux/tmux.conf` (deployed from `config/tmux/tmux.conf`)
+- **Prefix key:** `Ctrl-b` (press `Ctrl-b`, release, then press the command key)
+- **Reload:** Press `prefix R`.
 
----
+## Auto-Start and SSH Nested-Session Guard
 
-## First-time use
+Local desktop terminals auto-start or reattach to a detached `tmux` session from `~/.zshrc`. Incoming SSH sessions (`$SSH_CONNECTION` or `$SSH_TTY`) and shells inside an outer multiplexer (`TERM=tmux*` or `screen*`) skip auto-start, so SSHing from a local `tmux` session does not nest a remote `tmux` session.
+
+| Task | Command |
+|---|---|
+| Start or attach `tmux` manually over SSH | `tmux` or `tmux a` |
+| Skip auto-start for one local shell | `NO_TMUX=1 zsh` |
+| Opt a remote host into auto-start (non-tmux client) | `mkdir -p ~/.config/dotfiles-local && touch ~/.config/dotfiles-local/ssh-auto-tmux` |
+
+## Session Commands and Aliases
 
 ```bash
-tmux                      # start a new unnamed session
-tmux new -s work          # named session
-tmux ls                   # list sessions
-tmux attach -t work       # re-attach (or 'tmux a' for short)
-tmux kill-session -t work # nuke a session
+tmux                      # Start an unnamed session
+tmux new -s work          # Start a named session
+tmux ls                   # List active sessions
+tmux attach -t work       # Reattach to a session (short form: tmux a)
+tmux kill-session -t work # Terminate a session
 ```
 
-Aliases in `.zshrc`:
-- `t` → tmux
-- `ta <name>` → attach
-- `tl` → list
-- `tn <name>` → new
+Shell aliases in `~/.zshrc`: `t` (`tmux`), `ta <name>` (attach), `tl` (list), and `tn <name>` (new).
 
----
+## Panes, Windows, and Sessions
 
-## Splits and panes
+Splits and new windows inherit the current pane working directory.
 
-| Keys                | Action                                          |
-|---------------------|-------------------------------------------------|
-| prefix `\|`         | Split pane horizontally (side-by-side)          |
-| prefix `-`          | Split pane vertically (stacked)                 |
-| `Ctrl-h/j/k/l`      | Move between panes (no prefix; vim-aware)       |
-| prefix `h/j/k/l`    | Same, with prefix                               |
-| prefix `H/J/K/L`    | Resize current pane (5 cells)                   |
-| prefix `q`          | Show pane numbers (then press a number to jump) |
-| prefix `x`          | Kill pane                                       |
+| Keys | Action |
+|---|---|
+| `prefix %` / `prefix "` | Split pane horizontally (side by side) / vertically (stacked) |
+| `Ctrl-h/j/k/l` | Move between panes without prefix (editor-aware) |
+| `prefix h/j/k/l` | Move between panes with prefix |
+| `prefix H/J/K/L` | Resize current pane by 5 cells |
+| `prefix q` / `prefix x` | Display pane numbers / close current pane |
+| `prefix c` | Create a new window in the current directory |
+| `Shift+Left` / `Shift+Right` | Switch to previous / next window |
+| `prefix Tab` / `prefix b` | Toggle last window / open window chooser |
+| `prefix r` / `prefix W` | Rename window and pane / rename window only |
+| `prefix X` / `prefix 1..9` | Close current window / jump to window `N` |
+| `prefix S` / `prefix N` | Interactive session chooser / create named session |
+| `prefix $` / `prefix d` | Rename current session / detach from session |
 
-The `Ctrl-hjkl` bindings detect if a vim-style modal editor is the
-active program in the focused pane and forward the keystroke to it
-instead — so you can move between tmux panes *and* the editor's
-internal splits with the same chord. The detection regex matches:
+`Ctrl-h/j/k/l` forwards keystrokes to the active editor when the focused pane runs `vim`, `view`, `vimdiff`, `nvim`, `nvimx`, `nvimdiff`, `nvim-qt`, `helix`, or `hx` (following the `vim-tmux-navigator` pattern).
 
-- `vim` / `view` / `vimdiff` (classic vim)
-- `nvim` / `nvimx` / `nvimdiff` (neovim)
-- `nvim-qt` (neovim Qt frontend)
-- `helix` / `hx` (modern Rust-based modal editor with vim-like splits)
+## Copy Mode (vi Keys)
 
-(Magic via the [`vim-tmux-navigator`](https://github.com/christoomey/vim-tmux-navigator)
-detection trick built into the config.)
+Mouse selection is enabled and copies to the system clipboard on release via `tmux-yank` (`wl-copy` on Wayland, `xclip` on X11).
 
----
+| Keys | Action |
+|---|---|
+| `prefix Enter` | Enter copy mode |
+| `h/j/k/l` | Move cursor |
+| `/` or `?` | Search forward or backward |
+| `v` / `V` / `Ctrl-v` | Start character / line / block selection |
+| `y` / `Y` | Copy selection / copy to end of line to system clipboard |
+| `Esc` / `q` | Cancel selection / exit copy mode |
 
-## Windows (tabs)
+## fzf Integrations
 
-A "window" in tmux is a tab — a screen full of panes.
+Each binding opens a temporary `fzf` window that closes after selection.
 
-| Keys                | Action                                  |
-|---------------------|-----------------------------------------|
-| prefix `c`          | New window (in current path)            |
-| `Shift+Left`        | Previous window                         |
-| `Shift+Right`       | Next window                             |
-| prefix `Tab`        | Last window (toggle)                    |
-| prefix `b`          | Choose-window menu                      |
-| prefix `r`          | Rename current window AND pane          |
-| prefix `W`          | Rename window only                      |
-| prefix `X`          | Kill entire window                      |
-| prefix `1..9`       | Jump to window N                        |
+> **Note:** The `tmux-fzf` plugin uses `prefix F` (uppercase) so it does not conflict with the file opener on `prefix C-f`.
 
----
+| Keys | Source | Action |
+|---|---|---|
+| `prefix C-f` | Files under `~` | Open selected file in `$EDITOR` (`nvim`) |
+| `prefix C-p` | Paths under `~` | Paste selected path into the previous pane |
+| `prefix C-g` | Live grep across code files in `~` | Open matched file at the matched line |
+| `prefix F` | `tmux-fzf` plugin | Manage sessions, windows, panes, commands, keybinds, clipboard, or processes |
 
-## Sessions
+## Persistence and Utilities
 
-| Keys             | Action                                            |
-|------------------|---------------------------------------------------|
-| prefix `S`       | Choose session menu (interactive)                 |
-| prefix `N`       | New session (prompts for name)                    |
-| prefix `$`       | Rename current session                            |
-| prefix `d`       | Detach (session keeps running, your terminal exits)|
+`tmux-continuum` saves session layout and Neovim sessions every 10 minutes and restores them automatically when `tmux` starts after a reboot.
 
----
+> **Note:** `@resurrect-capture-pane-contents` is set to `off` so pane scrollback containing credentials is never written to disk in plaintext.
 
-## Copy mode (vi-style)
+| Keys | Action |
+|---|---|
+| `prefix Ctrl-s` / `prefix Ctrl-r` | Save session immediately / restore last saved session |
+| `prefix R` / `prefix t` | Reload `tmux.conf` / display 24-hour clock (`Esc` to close) |
+| `prefix ?` / `prefix :` | List all keybindings / open `tmux` command prompt |
+| `prefix I` / `prefix U` / `prefix Alt-u` | TPM: install / update / remove plugins |
 
-| Keys              | Action                                       |
-|-------------------|----------------------------------------------|
-| prefix `Enter`    | Enter copy mode                              |
-| `h/j/k/l`         | Move cursor                                  |
-| `/` / `?`         | Search forward / backward                    |
-| `v`               | Begin selection (char-wise)                  |
-| `V`               | Begin selection (line-wise)                  |
-| `Ctrl-v`          | Begin selection (block)                      |
-| `y`               | Copy selection to system clipboard (xclip)   |
-| `Y`               | Copy from cursor to end of line              |
-| `Esc`             | Cancel selection                             |
-| `q`               | Leave copy mode                              |
+## Customization
 
-Mouse mode is on, so you can also click-and-drag to select; release to copy
-to the system clipboard. (Configured via `tmux-yank`.)
-
----
-
-## fzf integrations
-
-These bindings pop a fzf panel in a new window — pick something, the new
-window self-closes.
-
-| Keys              | Picks                                       | Action                                   |
-|-------------------|---------------------------------------------|------------------------------------------|
-| prefix `C-f`      | Files under `~`                             | Open in `$EDITOR` (nvim)                 |
-| prefix `C-p`      | Any path under `~`                          | Paste path into the previous pane        |
-| prefix `C-g`      | Live grep across common code files in `~`   | Open the matched file at the matched line |
-| prefix `F`        | tmux-fzf plugin                             | Sessions / windows / panes / commands / keybinds / clipboard / processes |
-
-> Earlier versions of this config used `prefix C-f` for the tmux-fzf
-> plugin, which collided with the custom file picker (the plugin won
-> because it loads last). The plugin was moved to `prefix F`.
-
----
-
-## Persistence (resurrect + continuum)
-
-The config auto-saves every 10 minutes via `tmux-continuum`:
-
-| Keys               | Action                                     |
-|--------------------|--------------------------------------------|
-| prefix `Ctrl-s`    | Save session NOW                           |
-| prefix `Ctrl-r`    | Restore last saved session                 |
-
-After a reboot, just run `tmux` and your old layout/processes come back
-automatically (continuum-restore is on). Pane contents and nvim sessions
-are also restored.
-
----
-
-## Misc
-
-| Keys              | Action                                   |
-|-------------------|------------------------------------------|
-| prefix `R`        | Reload `tmux.conf`                       |
-| prefix `t`        | Big neon clock (Esc to dismiss)          |
-| prefix `?`        | List every keybinding                    |
-| prefix `:`        | Tmux command prompt                      |
-
----
-
-## Customising
-
-Open `~/.config/tmux/tmux.conf`, change a binding, hit prefix + `R`.
+Edit `~/.config/tmux/tmux.conf` and press `prefix R` to reload. Plugins are managed by [tpm](https://github.com/tmux-plugins/tpm) under `~/.tmux/plugins/` via `set -g @plugin '...'`.
 
 ```tmux
-# Example: re-add the old C-a prefix on top of C-b
+# Add Ctrl-a as a secondary prefix alongside Ctrl-b
 set -g prefix2 C-a
 bind C-a send-prefix
 ```
 
-Plugins are managed by [tpm](https://github.com/tmux-plugins/tpm). After
-adding a `set -g @plugin '…'` line:
-
-| Keys              | Action                                |
-|-------------------|---------------------------------------|
-| prefix `I`        | Install new plugins                   |
-| prefix `U`        | Update plugins                        |
-| prefix `Alt-u`    | Uninstall removed plugins             |
-
----
-
-## Further reading
+## Further Reading
 
 - `man tmux`
-- [tmux wiki](https://github.com/tmux/tmux/wiki)
-- [`~/.config/tmux/tmux.conf`](../config/tmux/tmux.conf) — the canonical source
+- [tmux Wiki](https://github.com/tmux/tmux/wiki)
+- [config/tmux/tmux.conf](../config/tmux/tmux.conf)
