@@ -9,8 +9,8 @@
         "Icon": "knotes-symbolic",
         "Category": "Utilities",
         "Version": "1.0",
-        "License": [ "GPL-3.0+" ],
-        "Author": "generic",
+        "License": [ "AGPL-3.0+" ],
+        "Author": "boot2generic",
         "Dependencies": {
             "Plasma": "6.3",
             "Qt": "6.5"

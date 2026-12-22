@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * dotfiles-ebpf-guard.c — First-party, zero-telemetry Linux eBPF event
  * collector, synchronous kernel outbound C2 guard, and anti-sniffing

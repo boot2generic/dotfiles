@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
  * dotfiles-seclog-rotate.c — zero-argument compiled ELF helper for rotating
  * /var/log/dotfiles/security.log -> security.log.1..8 when >= 2 MiB.

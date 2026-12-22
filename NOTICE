@@ -1,0 +1,43 @@
+Cyberpunk Neon Dotfiles
+Copyright (c) 2026 boot2generic (https://github.com/boot2generic)
+
+## Open-Source License
+
+This repository is licensed under the GNU Affero General Public License
+version 3 or later (AGPL-3.0-or-later). See the `LICENSE` file in this
+directory for the complete license text.
+
+Exception for Linux kernel eBPF compatibility:
+`config/system/usr/local/lib/dotfiles/dotfiles-ebpf-guard.c` is licensed
+under the GNU General Public License version 2 or later (GPL-2.0-or-later)
+so its kernel eBPF programs comply with Linux kernel GPL-only BPF helper
+rules while remaining compatible with GPL-3.0 and AGPL-3.0 Section 13.
+
+## Additional Terms (AGPL-3.0 Section 7)
+
+Under Section 7 of the GNU Affero General Public License version 3, the
+following additional terms apply to this software:
+
+1. Attribution Preservation (Section 7(b)):
+   You must preserve all copyright notices, this `NOTICE` file, and visible
+   author credit to `boot2generic` (https://github.com/boot2generic) in all
+   copies, forks, and derivative works.
+
+2. Modified Version Marking (Section 7(c)):
+   You must mark modified versions clearly as changed so users do not
+   mistake them for the official upstream project.
+
+3. Trademark Reservation (Section 7(e)):
+   This license does not grant permission to use the names `Generic-OS`,
+   `GenericStandards`, `Cyberpunk Neon Dotfiles`, or `boot2generic` to
+   endorse, market, or sell third-party products, pre-installed hardware,
+   or commercial services without prior written approval.
+
+## Commercial Dual-Licensing
+
+If you want to distribute, embed, pre-install, or monetize this software
+(or any derivative work) in a closed-source, proprietary, or OEM product
+without complying with the full copyleft and source-disclosure obligations
+of AGPL-3.0-or-later, you must obtain a separate written commercial license.
+
+Commercial licensing inquiries: https://github.com/boot2generic

@@ -111,3 +111,9 @@ Run these read-only checks to verify code integrity, security posture, and deskt
 ./local_setup.sh telemetry-mode status
 ./local_setup.sh widget-diag          # diagnose Plasma security panel widget
 ```
+
+## License
+
+This project is licensed under **AGPL-3.0-or-later** (see [LICENSE](LICENSE)) with mandatory attribution and trademark terms in [NOTICE](NOTICE). `config/system/usr/local/lib/dotfiles/dotfiles-ebpf-guard.c` is licensed under **GPL-2.0-or-later** for Linux kernel eBPF compatibility.
+
+For closed-source, proprietary, or commercial licensing without AGPL-3.0 obligations, contact `boot2generic` at [https://github.com/boot2generic](https://github.com/boot2generic).
