@@ -395,10 +395,6 @@ retire_conky_plasma() {
   # package surgery).  Idempotent: a second run detects nothing and
   # is a no-op.
   local detected=()
-  # our_conky = evidence THIS repo's conky integration exists (any of
-  # detectors 1–3).  Detector 4 alone (a running conky) may be the
-  # user's OWN custom conky — the pkill below must not fire on that.
-  local our_conky=0
   local conky_running=0
 
   # 1) XDG autostart entries — classify by CONTENT, not filename (the
@@ -407,8 +403,7 @@ retire_conky_plasma() {
   #    (Exec=…(@HOME@|~)/.config/conky/…, as the old deploy shipped), or
   #    carries the old "cyberpunk dotfiles" Name → remove.  A conky
   #    entry pointing elsewhere (another tool's) is DETECTED (so the
-  #    user sees it) but is not ours → warn, leave, and it must NOT set
-  #    our_conky (no pkill on it).
+  #    user sees it) but is not ours → warn and leave alone.
   local c
   local -a autostarts=()          # ours → removed below
   local -a foreign_autostarts=()  # foreign conky → warn, leave
@@ -417,7 +412,7 @@ retire_conky_plasma() {
     if grep -qEi '^[[:space:]]*exec=.*((\.config/|@HOME@/)conky/|conky.*/conky\.conf)' "$c" 2>/dev/null \
        || { grep -qi 'conky' "$c" 2>/dev/null && grep -qi 'cyberpunk dotfiles' "$c" 2>/dev/null; }; then
       detected+=("autostart/$(basename "$c")")
-      autostarts+=("$c"); our_conky=1
+      autostarts+=("$c")
     elif grep -qi 'conky' "$c" 2>/dev/null; then
       detected+=("autostart/$(basename "$c") (foreign conky)")
       foreign_autostarts+=("$c")
@@ -437,7 +432,6 @@ retire_conky_plasma() {
   if [[ -f "$kwinrulesrc" ]] \
      && grep -q 'conky-desktop-pin' "$kwinrulesrc" 2>/dev/null; then
     detected+=("kwinrulesrc conky-desktop-pin rule")
-    our_conky=1
   fi
   # 3) conky.conf still carrying the old plasma patch
   #    (own_window_type='normal' was the plasma marker this script's
@@ -446,7 +440,6 @@ retire_conky_plasma() {
   if [[ -f "$conf" ]] \
      && grep -q "own_window_type[[:space:]]*=[[:space:]]*'normal'" "$conf" 2>/dev/null; then
     detected+=("conky.conf own_window_type='normal' (pre-patch residue)")
-    our_conky=1
   fi
   # 4) running conky process(es) — on Plasma, ANY running conky window
   # (including `/usr/bin/conky --daemonize --pause=1` respawned by KDE
@@ -455,7 +448,6 @@ retire_conky_plasma() {
   if have pgrep && pgrep -u "${UID:-$(id -u)}" -x conky >/dev/null 2>&1; then
     conky_running=1
     detected+=("running conky process(es)")
-    our_conky=1
   fi
   # 5) KDE session-restore files (X11 ksmserverrc + Plasma 6 Wayland
   # plasmasessionrestore + ~/.config/session/*conky*) carrying saved conky
@@ -464,18 +456,14 @@ retire_conky_plasma() {
   if [[ -f "$ksmrc" ]] && grep -qi 'conky' "$ksmrc" 2>/dev/null \
      && ! grep -qiE '^excludeApps=.*conky' "$ksmrc" 2>/dev/null; then
     detected+=("ksmserverrc saved conky session")
-    our_conky=1
   elif [[ -f "$ksmrc" ]] && grep -qiE '^(command|program|restartCommand)[0-9]+=.*conky' "$ksmrc" 2>/dev/null; then
     detected+=("ksmserverrc saved conky session")
-    our_conky=1
   fi
   if [[ -f "$psr_state" ]] && grep -qi 'conky' "$psr_state" 2>/dev/null; then
     detected+=("plasmasessionrestore saved conky entry")
-    our_conky=1
   fi
   if compgen -G "${HOME}/.config/session/*conky*" >/dev/null 2>&1; then
     detected+=("session/*conky* residue")
-    our_conky=1
   fi
   # 6) Mask /usr/share/applications/conky.desktop for KDE if conky.desktop
   # exists system-wide (prevents KService / plasma-fallback-session-restore
@@ -484,7 +472,6 @@ retire_conky_plasma() {
   if [[ -f /usr/share/applications/conky.desktop ]] \
      && ! grep -q '^Hidden=true$' "$user_conky_app" 2>/dev/null; then
     detected+=("unmasked system conky.desktop")
-    our_conky=1
   fi
 
   if [[ ${#detected[@]} -eq 0 ]]; then
@@ -821,7 +808,7 @@ install_security_panel_widget() {
     rm -rf "${HOME}/.cache/plasmashell/qmlcache" 2>/dev/null || true
     ok "purged legacy ~/.cache/plasmashell/qmlcache"
   fi
-  mkdir -p -m 0700 "${HOME}/.cache/plasmashell"
+  mkdir -p "${HOME}/.cache/plasmashell"
   chmod 0700 "${HOME}/.cache/plasmashell" 2>/dev/null || true
   if [[ -f "${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc" ]]; then
     chmod 0600 "${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc" 2>/dev/null || true

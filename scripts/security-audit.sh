@@ -1098,6 +1098,58 @@ def gate_syntax_static() -> None:
         if r.returncode != 0:
             findings.append(f"shell syntax error in {sf}: {r.stdout.strip()[:160]}")
 
+    # Execute CI-parity shellcheck (-S warning) against all workflow targets
+    ci_wf = repo / ".github/workflows/ci.yml"
+    sc_targets: list[str] = []
+    if ci_wf.is_file():
+        import shlex as _shlex
+        collapsed = re.sub(r"\\\r?\n[ \t]*", " ", ci_wf.read_text(encoding="utf-8", errors="ignore"))
+        for m_sc in re.finditer(r"(?m)^[ \t]*shellcheck\b([^\n]+)$", collapsed):
+            try:
+                toks = _shlex.split(m_sc.group(1))
+            except ValueError:
+                toks = m_sc.group(1).split()
+            skip_next = False
+            for t in toks:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in ("-S", "-s", "-e", "-i", "-f", "-P"):
+                    skip_next = True
+                    continue
+                if not t.startswith("-") and t not in sc_targets:
+                    sc_targets.append(t)
+    if sc_targets:
+        missing_sc = [t for t in sc_targets if not (repo / t).is_file()]
+        for mt in missing_sc:
+            findings.append(f"ci.yml shellcheck target missing: {mt}")
+        sc_bin = shutil.which("shellcheck")
+        if not sc_bin:
+            nix_sc = Path.home() / ".nix-profile/bin/shellcheck"
+            if nix_sc.is_file() and os.access(nix_sc, os.X_OK):
+                sc_bin = str(nix_sc)
+        if not sc_bin:
+            for cand in sorted(Path("/nix/store").glob("*-shellcheck-*/bin/shellcheck")):
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    sc_bin = str(cand)
+                    break
+        if not sc_bin:
+            findings.append("shellcheck binary not found locally — required for CI-parity Gate 6")
+        elif not missing_sc:
+            r_sc = subprocess.run(
+                [sc_bin, "-S", "warning", *sc_targets],
+                cwd=str(repo),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+            )
+            if r_sc.returncode != 0:
+                first_lines = " | ".join(
+                    ln.strip() for ln in r_sc.stdout.splitlines() if ln.strip()
+                )[:240]
+                findings.append(f"shellcheck -S warning failed on CI targets: {first_lines}")
+
     rot_c = repo / "config/system/usr/local/lib/dotfiles/dotfiles-seclog-rotate.c"
     ebpf_c2 = repo / "config/system/usr/local/lib/dotfiles/dotfiles-ebpf-guard.c"
     gcc_bin = shutil.which("gcc")
