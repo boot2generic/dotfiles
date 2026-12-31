@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """
 sectop.py — Interactive btop-style live terminal Security & Traffic Console.
 

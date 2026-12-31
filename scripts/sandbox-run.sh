@@ -457,6 +457,10 @@ ARGS=(
   --ro-bind-try /var/cache/fontconfig /var/cache/fontconfig
   --ro-bind-try /var/lib/ca-certificates /var/lib/ca-certificates
   --ro-bind-try /sys /sys
+  --unsetenv LD_PRELOAD
+  --unsetenv LD_AUDIT
+  --unsetenv GCONV_PATH
+  --unsetenv MALLOC_PRELOAD
 )
 
 # Canonical host path of $HOME (handles symlinked /home -> /mnt/home or similar)

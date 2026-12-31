@@ -90,31 +90,15 @@ ebpf_guard_status() {
     _svc_st="$(systemctl is-active dotfiles-ebpf-guard.service 2>/dev/null || true)"
     echo "  service: ${_svc_st:-inactive}"
   fi
-  local _ec_py="${DOTFILES_DIR}/conky/ebpf_client.py"
-  [[ -f "$_ec_py" ]] || _ec_py="${HOME}/.config/conky/ebpf_client.py"
+  local _ec_py="${HOME}/.config/conky/ebpf_client.py"
+  local -a _ec_args=(--status)
+  if [[ ! -f "$_ec_py" ]]; then
+    _ec_py="${DOTFILES_DIR}/conky/ebpf_client.py"
+    if [[ -f /etc/dotfiles/collector-hashes.sha256 ]]; then
+      _ec_args+=(--cache-only)
+    fi
+  fi
   if [[ -f "$_ec_py" ]]; then
-    /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc - "$_ec_py" <<'PYEOF'
-import importlib.util, json, os, sys
-spec = importlib.util.spec_from_file_location("ebpf_client", sys.argv[1])
-if spec and spec.loader:
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    st = mod.get_status(os.path.join(xdg, "dotfiles", "securitypanel"))
-    if st:
-        print("  stream:  " + json.dumps({
-            "active": st.get("active"),
-            "enforce": st.get("enforce"),
-            "hooks_attached": st.get("hooks_attached"),
-            "ioc_v4": st.get("ioc_v4"),
-            "ioc_v6": st.get("ioc_v6"),
-            "connects_total": st.get("connects_total"),
-            "execs_total": st.get("execs_total"),
-            "blocked_total": st.get("blocked_total"),
-            "sniff_total": st.get("sniff_total"),
-        }))
-    else:
-        print("  stream:  unavailable (daemon inactive or peer not in collector-hashes.sha256)")
-PYEOF
+    /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc "$_ec_py" "${_ec_args[@]}"
   fi
 }

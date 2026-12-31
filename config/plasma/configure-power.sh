@@ -222,7 +222,7 @@ Theme=org.kde.breezedark.desktop
 WallpaperPlugin=org.kde.slideshow
 
 [Greeter][Wallpaper][org.kde.slideshow][General]
-SlidePaths=/home/generic/Pictures/Walls
+SlidePaths=/home/user/Pictures/Walls
 EOF
 
   XDG_CONFIG_HOME="$dcfg" DOTFILES_CHASSIS_OVERRIDE=desktop "$SELF_PATH" --no-reload >/dev/null
@@ -233,7 +233,7 @@ EOF
     [[ "$(kreadconfig6 --file "$dcfg/kscreenlockerrc" --group Daemon --key Autolock)" == "true" ]]
     [[ "$(kreadconfig6 --file "$dcfg/kscreenlockerrc" --group Daemon --key LockGrace)" == "0" ]]
     [[ "$(kreadconfig6 --file "$dcfg/kscreenlockerrc" --group Greeter --key WallpaperPlugin)" == "org.kde.slideshow" ]]
-    [[ "$(kreadconfig6 --file "$dcfg/kscreenlockerrc" --group Greeter --group Wallpaper --group org.kde.slideshow --group General --key SlidePaths)" == "/home/generic/Pictures/Walls" ]]
+    [[ "$(kreadconfig6 --file "$dcfg/kscreenlockerrc" --group Greeter --group Wallpaper --group org.kde.slideshow --group General --key SlidePaths)" == "/home/user/Pictures/Walls" ]]
 
     [[ "$(kreadconfig6 --file "$dcfg/powerdevilrc" --group Migration --key MigratedProfilesToPlasma6)" == "true" ]]
     [[ "$(kreadconfig6 --file "$dcfg/powerdevilrc" --group AC --group Display --key TurnOffDisplayWhenIdle)" == "true" ]]

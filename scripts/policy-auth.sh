@@ -61,13 +61,14 @@ PUB_KEY="${POLICY_DIR}/policy.pub"
 SIG_FILE="${POLICY_DIR}/policy.sig"
 FPR_FILE="${HOME}/.local/state/dotfiles/policy-pubkey.fpr"
 
-# Exact canonical 16-entry list (sorted lexicographically; MUST match health.py
+# Exact canonical 18-entry list (sorted lexicographically; MUST match health.py
 # and /usr/local/lib/dotfiles/critfile-hashes).
 SEALED_POLICY_FILES=(
   "/etc/apparmor.d/dotfiles-sandboxed-viewers"
   "/etc/audit/rules.d/dotfiles.rules"
   "/etc/dotfiles/allowlist-anchor.state"
   "/etc/dotfiles/collector-hashes.sha256"
+  "/etc/dotfiles/ebpf-guard.env"
   "/etc/dotfiles/trusted-lan.conf"
   "/etc/dotfiles/u2f_keys"
   "/etc/dotfiles/usb-allowlist.conf"
@@ -77,6 +78,7 @@ SEALED_POLICY_FILES=(
   "/etc/pam.d/sudo"
   "/etc/sudoers"
   "/etc/sysctl.d/90-dotfiles-hardening.conf"
+  "/etc/systemd/system/dotfiles-ebpf-guard.service"
   "/etc/usbguard/rules.conf"
   "/etc/usbguard/usbguard-daemon.conf"
   "SUDOERS_D:/etc/sudoers.d"
@@ -88,6 +90,7 @@ SEALED_POLICY_FILES=(
 IMMUTABLE_FILES=(
   "/etc/dotfiles/allowlist-anchor.state"
   "/etc/dotfiles/collector-hashes.sha256"
+  "/etc/dotfiles/ebpf-guard.env"
   "/etc/dotfiles/trusted-lan.conf"
   "/etc/dotfiles/usb-allowlist.conf"
   "/etc/dotfiles/u2f_keys"
@@ -1318,7 +1321,7 @@ PYEOF
   printf '%s\n' "profile dotfiles_evince {}" > "$sroot/etc/apparmor.d/dotfiles-sandboxed-viewers"
   printf '%s\n' "-w /etc/dotfiles -p wa -k policy_tamper" > "$sroot/etc/audit/rules.d/dotfiles.rules"
   printf '%s\n' '{"seq":1,"head_hmac":"abcd"}' > "$pdir/allowlist-anchor.state"
-  printf '%s\n' "0000000000000000000000000000000000000000000000000000000000000000  /home/generic/.config/conky/health.py" > "$pdir/collector-hashes.sha256"
+  printf '%s\n' "0000000000000000000000000000000000000000000000000000000000000000  /home/user/.config/conky/health.py" > "$pdir/collector-hashes.sha256"
   printf '%s\n' "192.168.122.20" > "$pdir/trusted-lan.conf"
   printf '%s\n' "generic:KEYHANDLE12345678,PUBKEY1234567890" > "$pdir/u2f_keys"
   printf '%s\n' "1050:0407" > "$pdir/usb-allowlist.conf"

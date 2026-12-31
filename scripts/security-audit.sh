@@ -374,7 +374,7 @@ def gate_privilege_boundaries() -> None:
     # Verify health._is_trusted_sys_lib_dir imports cleanly and blocks traversal/prefix bypasses
     try:
         sys.path.insert(0, str(repo / "config/conky"))
-        import health as _hmod  # type: ignore
+        import health as _hmod  # type: ignore[import-not-found]
         assert _hmod._is_trusted_sys_lib_dir("/usr/lib") is True
         assert _hmod._is_trusted_sys_lib_dir("/usr/lib/../../tmp") is False
         assert _hmod._is_trusted_sys_lib_dir("/libevil") is False
@@ -765,7 +765,7 @@ def gate_privilege_boundaries() -> None:
         if gpg_bin:
             r_nv = subprocess.run(
                 [gpg_bin, "--show-keys", "--with-colons", str(nv_kr)],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=15,
             )
             nv_fps = []
             in_pub = False
@@ -796,7 +796,7 @@ def gate_privilege_boundaries() -> None:
             findings.append(f"proc_forensics.py missing required symbol: {tok}")
     try:
         sys.path.insert(0, str(repo / "config/conky"))
-        import proc_forensics as _pfmod  # type: ignore
+        import proc_forensics as _pfmod  # type: ignore[import-not-found]
         assert _pfmod.is_root_owned_immutable_bin("/usr/bin/python3") is True
         assert _pfmod.is_root_owned_immutable_bin("/tmp/nonexistent-bin") is False
         ok_unv, badge_unv, _ = _pfmod.evaluate_app_conn(
@@ -842,7 +842,7 @@ def gate_privilege_boundaries() -> None:
         try:
             import ipaddress as _ipmod
             sys.path.insert(0, str(repo / "config/conky"))
-            import threat_intel as _timod  # type: ignore
+            import threat_intel as _timod  # type: ignore[import-not-found]
             assert _timod.validate_network(_ipmod.ip_network("0.0.0.0/0"), allow_doc=False) is False
             assert _timod.validate_network(_ipmod.ip_network("192.168.0.0/16"), allow_doc=False) is False
             assert _timod.validate_network(_ipmod.ip_network("127.0.0.1/32"), allow_doc=False) is False
@@ -869,7 +869,7 @@ def gate_privilege_boundaries() -> None:
     try:
         import ipaddress as _ip2
         sys.path.insert(0, str(repo / "config/conky"))
-        import proc_forensics as _pf2  # type: ignore
+        import proc_forensics as _pf2  # type: ignore[import-not-found]
         _pol = {
             "gateways": frozenset({_ip2.ip_address("192.168.1.1")}),
             "dns": frozenset({_ip2.ip_address("192.168.1.1")}),
@@ -950,8 +950,8 @@ def gate_crypto_parity() -> None:
     if "SUDOERS_D:/etc/sudoers.d" in ch_txt:
         ch_set.add("SUDOERS_D:/etc/sudoers.d")
 
-    if len(pa_set) != 16:
-        findings.append(f"policy-auth.sh SEALED_POLICY_FILES has {len(pa_set)} entries (expected 16)")
+    if len(pa_set) != 18:
+        findings.append(f"policy-auth.sh SEALED_POLICY_FILES has {len(pa_set)} entries (expected 18)")
     if "/etc/dotfiles/collector-hashes.sha256" not in pa_set:
         findings.append("policy-auth.sh SEALED_POLICY_FILES missing /etc/dotfiles/collector-hashes.sha256")
     if pa_set != h_set:

@@ -44,6 +44,7 @@ if _HERE not in sys.path:
 
 SYSTEM_DIR = "/var/lib/dotfiles/threat-intel"
 SYSTEM_INDEX = f"{SYSTEM_DIR}/index.json"
+SYSTEM_TIER1_EBPF = f"{SYSTEM_DIR}/tier1-ebpf.conf"
 SYSTEM_DENY = f"{SYSTEM_DIR}/local-deny.conf"
 SYSTEM_ALLOW = f"{SYSTEM_DIR}/local-allow.conf"
 
@@ -387,15 +388,105 @@ def compile_index_dict(
     }
 
 
-def _atomic_write_json(path: str, doc: dict, mode: int = 0o644) -> None:
+def _subtract_int_ranges(
+    intervals: list[tuple[int, int]],
+    exclusions: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Subtract sorted exclusion ranges from `[s, e]` intervals."""
+    if not intervals or not exclusions:
+        return list(intervals)
+    out: list[tuple[int, int]] = []
+    for s, e in intervals:
+        cur = s
+        for xs, xe in exclusions:
+            if xe < cur:
+                continue
+            if xs > e:
+                break
+            if xs > cur:
+                out.append((cur, xs - 1))
+            cur = max(cur, xe + 1)
+            if cur > e:
+                break
+        if cur <= e:
+            out.append((cur, e))
+    return out
+
+
+def compile_tier1_ebpf_lines(doc: dict) -> list[str]:
+    """Emit pre-subtracted Tier-1 IPv4/IPv6 CIDRs for fast kernel eBPF LPM loading."""
+    tags = doc.get("tags") or []
+    tier1_ids = {idx for idx, row in enumerate(tags) if len(row) >= 2 and int(row[1]) == 1}
+    if not tier1_ids:
+        return []
+
+    allow_v4 = list(zip(doc.get("allow_v4_starts") or [], doc.get("allow_v4_ends") or []))
+    allow_v6 = [
+        (int(s, 16), int(e, 16))
+        for s, e in zip(doc.get("allow_v6_starts") or [], doc.get("allow_v6_ends") or [])
+    ]
+    for ip_s in (doc.get("allow_exact") or []):
+        try:
+            ip_o = ipaddress.ip_address(ip_s)
+        except ValueError:
+            continue
+        iv = int(ip_o)
+        if ip_o.version == 4:
+            allow_v4.append((iv, iv))
+        else:
+            allow_v6.append((iv, iv))
+    av4_s, av4_e = _coalesce_simple_ranges(allow_v4)
+    av6_s, av6_e = _coalesce_simple_ranges(allow_v6)
+    ex_v4 = list(zip(av4_s, av4_e))
+    ex_v6 = list(zip(av6_s, av6_e))
+
+    raw_v4: list[tuple[int, int]] = []
+    raw_v6: list[tuple[int, int]] = []
+    for ip_s, tid in (doc.get("exact") or {}).items():
+        if tid not in tier1_ids:
+            continue
+        try:
+            ip_o = ipaddress.ip_address(ip_s)
+        except ValueError:
+            continue
+        iv = int(ip_o)
+        if ip_o.version == 4:
+            raw_v4.append((iv, iv))
+        else:
+            raw_v6.append((iv, iv))
+
+    for s, e, tid in zip(doc.get("v4_starts") or [], doc.get("v4_ends") or [], doc.get("v4_tags") or []):
+        if tid in tier1_ids:
+            raw_v4.append((int(s), int(e)))
+    for s_h, e_h, tid in zip(doc.get("v6_starts") or [], doc.get("v6_ends") or [], doc.get("v6_tags") or []):
+        if tid in tier1_ids:
+            raw_v6.append((int(s_h, 16), int(e_h, 16)))
+
+    mv4_s, mv4_e = _coalesce_simple_ranges(raw_v4)
+    mv6_s, mv6_e = _coalesce_simple_ranges(raw_v6)
+    net_v4 = _subtract_int_ranges(list(zip(mv4_s, mv4_e)), ex_v4)
+    net_v6 = _subtract_int_ranges(list(zip(mv6_s, mv6_e)), ex_v6)
+
+    cidrs: list[str] = []
+    for s, e in net_v4:
+        for net in ipaddress.summarize_address_range(ipaddress.IPv4Address(s), ipaddress.IPv4Address(e)):
+            cidrs.append(str(net))
+    for s, e in net_v6:
+        for net in ipaddress.summarize_address_range(ipaddress.IPv6Address(s), ipaddress.IPv6Address(e)):
+            cidrs.append(str(net))
+    return cidrs
+
+
+def _atomic_write_text(path: str, payload: str, mode: int = 0o644) -> None:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, mode=0o755 if mode == 0o644 else 0o700, exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh, separators=(",", ":"))
+            fh.write(payload)
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     finally:
@@ -404,6 +495,10 @@ def _atomic_write_json(path: str, doc: dict, mode: int = 0o644) -> None:
                 os.unlink(tmp)
             except OSError:
                 pass
+
+
+def _atomic_write_json(path: str, doc: dict, mode: int = 0o644) -> None:
+    _atomic_write_text(path, json.dumps(doc, separators=(",", ":")), mode=mode)
 
 
 def build_and_write_index(
@@ -458,6 +553,13 @@ def build_and_write_index(
         feed_nets, allow_nets, feeds_ok=feeds_ok, feeds_total=feeds_total,
     )
     _atomic_write_json(idx_path, doc, mode=mode)
+    tier1_lines = compile_tier1_ebpf_lines(doc)
+    tier1_path = os.path.join(dest_dir, "tier1-ebpf.conf")
+    tier1_body = (
+        "# Auto-generated pre-subtracted Tier-1 CIDRs for dotfiles-ebpf-guard\n"
+        + ("\n".join(tier1_lines) + "\n" if tier1_lines else "")
+    )
+    _atomic_write_text(tier1_path, tier1_body, mode=mode)
     if not quiet:
         m = doc["meta"]
         print(

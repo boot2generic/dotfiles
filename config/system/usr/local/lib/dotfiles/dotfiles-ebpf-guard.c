@@ -43,6 +43,7 @@
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -53,6 +54,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -68,6 +70,8 @@
 #ifndef BPF_RINGBUF_HDR_SZ
 #define BPF_RINGBUF_HDR_SZ      8U
 #endif
+#define BPF_FUNC_PROBE_READ_KERNEL     113
+#define BPF_FUNC_PROBE_READ_KERNEL_STR 115
 
 /* ── Default system paths ──────────────────────────────────────────────── */
 #define DEFAULT_SOCK_DIR        "/run/dotfiles-ebpf"
@@ -75,8 +79,10 @@
 #define DEFAULT_CGROUP_PATH     "/sys/fs/cgroup"
 #define DEFAULT_COLLECTOR_HASH  "/etc/dotfiles/collector-hashes.sha256"
 #define DEFAULT_THREAT_JSON     "/var/lib/dotfiles/threat-intel/index.json"
+#define DEFAULT_TIER1_CONF      "/var/lib/dotfiles/threat-intel/tier1-ebpf.conf"
 #define DEFAULT_LOCAL_DENY      "/var/lib/dotfiles/threat-intel/local-deny.conf"
 #define DEFAULT_LOCAL_ALLOW     "/var/lib/dotfiles/threat-intel/local-allow.conf"
+#define DEFAULT_BTF_VMLINUX     "/sys/kernel/btf/vmlinux"
 #define ROOT_NET_DEFENSE_PROBE  "/usr/local/lib/dotfiles/net-defense-probe"
 #define ROOT_EBPF_GUARD_BIN     "/usr/local/lib/dotfiles/dotfiles-ebpf-guard"
 
@@ -104,7 +110,11 @@ struct ebpf_event {
     uint8_t  dst[16];
     char     comm[16];
     uint64_t _rsv;
+    char     filename[192];
 };
+
+_Static_assert(offsetof(struct ebpf_event, filename) == 64, "ebpf_event base header must be 64 bytes");
+_Static_assert(sizeof(struct ebpf_event) == 256, "ebpf_event must be 256 bytes");
 
 struct lpm_v4_key {
     uint32_t prefixlen;
@@ -156,6 +166,7 @@ struct guard_state {
     gid_t    owner_gid;
     char     collector_hash_path[PATH_MAX];
     char     threat_json_path[PATH_MAX];
+    char     tier1_conf_path[PATH_MAX];
     char     local_deny_path[PATH_MAX];
     char     local_allow_path[PATH_MAX];
     bool     selftest_allow_nonroot_exe;
@@ -445,11 +456,11 @@ static size_t build_connect4_prog(struct bpf_insn *out, size_t cap,
         /* Store blocked flag into event */
         INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_7, -64 + (int16_t)offsetof(struct ebpf_event, blocked)),
 
-        /* Push event into ringbuf */
+        /* Push event into ringbuf (64-byte connect header) */
         INSN_LD_MAP_FD(BPF_REG_1, rb_fd),
         INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
         INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -64),
-        INSN_MOV64_IMM(BPF_REG_3, (int32_t)sizeof(struct ebpf_event)),
+        INSN_MOV64_IMM(BPF_REG_3, (int32_t)offsetof(struct ebpf_event, filename)),
         INSN_MOV64_IMM(BPF_REG_4, 0),
         INSN_CALL(BPF_FUNC_ringbuf_output),
 
@@ -548,7 +559,7 @@ static size_t build_connect6_prog(struct bpf_insn *out, size_t cap,
         INSN_LD_MAP_FD(BPF_REG_1, rb_fd),
         INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
         INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -64),
-        INSN_MOV64_IMM(BPF_REG_3, (int32_t)sizeof(struct ebpf_event)),
+        INSN_MOV64_IMM(BPF_REG_3, (int32_t)offsetof(struct ebpf_event, filename)),
         INSN_MOV64_IMM(BPF_REG_4, 0),
         INSN_CALL(BPF_FUNC_ringbuf_output),
 
@@ -564,93 +575,255 @@ static size_t build_connect6_prog(struct bpf_insn *out, size_t cap,
     return n;
 }
 
+/* ── Minimal /sys/kernel/btf/vmlinux parser for struct linux_binprm.filename ── */
+static char *read_all_fd(int fd, size_t max_bytes, size_t *out_len) {
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0 || (size_t)sb.st_size > max_bytes) {
+        return NULL;
+    }
+    size_t want = (size_t)sb.st_size;
+    char *buf = malloc(want + 1);
+    if (!buf) return NULL;
+    size_t got = 0;
+    while (got < want) {
+        ssize_t nr = read(fd, buf + got, want - got);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return NULL;
+        }
+        if (nr == 0) break;
+        got += (size_t)nr;
+    }
+    buf[got] = '\0';
+    if (out_len) *out_len = got;
+    return buf;
+}
+
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int resolve_btf_binprm_filename_offset(const char *btf_path) {
+    int fd = open(btf_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t sz = 0;
+    uint8_t *buf = (uint8_t *)read_all_fd(fd, 32U * 1024U * 1024U, &sz);
+    close(fd);
+    if (!buf || sz < 24) {
+        free(buf);
+        return -1;
+    }
+    uint16_t magic = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+    uint32_t hdr_len = rd_u32_le(buf + 4);
+    uint32_t type_off = rd_u32_le(buf + 8);
+    uint32_t type_len = rd_u32_le(buf + 12);
+    uint32_t str_off = rd_u32_le(buf + 16);
+    uint32_t str_len = rd_u32_le(buf + 20);
+    if (magic != 0xeb9fU || hdr_len < 24 ||
+        (size_t)hdr_len + type_off + type_len > sz ||
+        (size_t)hdr_len + str_off + str_len > sz) {
+        free(buf);
+        return -1;
+    }
+    const uint8_t *tbase = buf + hdr_len + type_off;
+    const char *sbase = (const char *)(buf + hdr_len + str_off);
+    size_t pos = 0;
+    int result = -1;
+    while (pos + 12 <= type_len) {
+        uint32_t name_off = rd_u32_le(tbase + pos);
+        uint32_t info = rd_u32_le(tbase + pos + 4);
+        pos += 12;
+        uint32_t kind = (info >> 24) & 0x1fU;
+        uint32_t vlen = info & 0xffffU;
+        uint32_t kflag = (info >> 31) & 1U;
+        if (kind == 4 || kind == 5) { /* BTF_KIND_STRUCT / UNION */
+            size_t mbytes = (size_t)vlen * 12;
+            if (pos + mbytes > type_len) break;
+            if (kind == 4 && name_off < str_len &&
+                strnlen(sbase + name_off, str_len - name_off) == 12 &&
+                memcmp(sbase + name_off, "linux_binprm", 12) == 0) {
+                for (uint32_t m = 0; m < vlen; ++m) {
+                    const uint8_t *mp = tbase + pos + (size_t)m * 12;
+                    uint32_t mn_off = rd_u32_le(mp);
+                    uint32_t m_off = rd_u32_le(mp + 8);
+                    if (mn_off < str_len &&
+                        strnlen(sbase + mn_off, str_len - mn_off) == 8 &&
+                        memcmp(sbase + mn_off, "filename", 8) == 0) {
+                        uint32_t bit_off = kflag ? (m_off & 0xffffffU) : m_off;
+                        result = (int)(bit_off / 8U);
+                        break;
+                    }
+                }
+                break;
+            }
+            pos += mbytes;
+        } else if (kind == 1 || kind == 14 || kind == 17) { /* INT / VAR / DECL_TAG */
+            pos += 4;
+        } else if (kind == 3) { /* ARRAY */
+            pos += 12;
+        } else if (kind == 6 || kind == 13) { /* ENUM / FUNC_PROTO */
+            pos += (size_t)vlen * 8;
+        } else if (kind == 15 || kind == 19) { /* DATASEC / ENUM64 */
+            pos += (size_t)vlen * 12;
+        }
+    }
+    free(buf);
+    return result;
+}
+
 /*
  * Build BPF_PROG_TYPE_RAW_TRACEPOINT program for sched_process_exec:
- * captures {ts_ns, pid, uid, kind=EV_KIND_EXEC, comm[16]} into ringbuf.
+ * captures {ts_ns, pid, uid, kind=EV_KIND_EXEC, comm[16], filename[192]}
+ * directly in-kernel via BTF-resolved bprm->filename so sub-millisecond
+ * staging payloads in /tmp or /dev/shm cannot evade /proc/<pid>/exe polling.
  */
-static size_t build_exec_prog(struct bpf_insn *out, size_t cap, int rb_fd) {
-    struct bpf_insn prog[] = {
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -64, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -56, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -48, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -40, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -32, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -24, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -16, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -8,  0),
+static size_t build_exec_prog(struct bpf_insn *out, size_t cap, int rb_fd, int filename_off) {
+    size_t n = 0;
+#define EMIT(INS) do { if (n >= cap) return 0; out[n++] = (INS); } while (0)
+    /* Save raw_tracepoint ctx (r1) in r6 */
+    EMIT(INSN_MOV64_REG(BPF_REG_6, BPF_REG_1));
 
-        INSN_CALL(BPF_FUNC_ktime_get_ns),
-        INSN_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, ts_ns)),
+    /* Zero 256-byte struct ebpf_event [fp-256 .. fp-1] + 8-byte ptr scratch [fp-264] */
+    for (int off = -264; off < 0; off += 8) {
+        EMIT(INSN_ST_MEM(BPF_DW, BPF_REG_10, (int16_t)off, 0));
+    }
 
-        INSN_CALL(BPF_FUNC_get_current_pid_tgid),
-        INSN_ALU64_IMM(BPF_RSH, BPF_REG_0, 32),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, pid)),
+    EMIT(INSN_CALL(BPF_FUNC_ktime_get_ns));
+    EMIT(INSN_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -256 + (int16_t)offsetof(struct ebpf_event, ts_ns)));
 
-        INSN_CALL(BPF_FUNC_get_current_uid_gid),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, uid)),
+    EMIT(INSN_CALL(BPF_FUNC_get_current_pid_tgid));
+    EMIT(INSN_ALU64_IMM(BPF_RSH, BPF_REG_0, 32));
+    EMIT(INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -256 + (int16_t)offsetof(struct ebpf_event, pid)));
 
-        INSN_ST_MEM(BPF_B, BPF_REG_10, -64 + (int16_t)offsetof(struct ebpf_event, kind), EV_KIND_EXEC),
+    EMIT(INSN_CALL(BPF_FUNC_get_current_uid_gid));
+    EMIT(INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -256 + (int16_t)offsetof(struct ebpf_event, uid)));
 
-        INSN_MOV64_REG(BPF_REG_1, BPF_REG_10),
-        INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -64 + (int32_t)offsetof(struct ebpf_event, comm)),
-        INSN_MOV64_IMM(BPF_REG_2, 16),
-        INSN_CALL(BPF_FUNC_get_current_comm),
+    EMIT(INSN_ST_MEM(BPF_B, BPF_REG_10, -256 + (int16_t)offsetof(struct ebpf_event, kind), EV_KIND_EXEC));
 
-        INSN_LD_MAP_FD(BPF_REG_1, rb_fd),
-        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
-        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -64),
-        INSN_MOV64_IMM(BPF_REG_3, (int32_t)sizeof(struct ebpf_event)),
-        INSN_MOV64_IMM(BPF_REG_4, 0),
-        INSN_CALL(BPF_FUNC_ringbuf_output),
+    EMIT(INSN_MOV64_REG(BPF_REG_1, BPF_REG_10));
+    EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -256 + (int32_t)offsetof(struct ebpf_event, comm)));
+    EMIT(INSN_MOV64_IMM(BPF_REG_2, 16));
+    EMIT(INSN_CALL(BPF_FUNC_get_current_comm));
 
-        INSN_MOV64_IMM(BPF_REG_0, 0),
-        INSN_EXIT(),
-    };
-    size_t n = sizeof(prog) / sizeof(prog[0]);
-    if (n > cap) return 0;
-    memcpy(out, prog, sizeof(prog));
+    if (filename_off >= 0 && filename_off < 4096) {
+        /* raw_tracepoint sched_process_exec args: [0]=task, [1]=old_pid, [2]=bprm */
+        EMIT(INSN_LDX_MEM(BPF_DW, BPF_REG_3, BPF_REG_6, 16));
+        size_t jmp_null_bprm = n;
+        EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_3, 0, 0));
+        if (filename_off > 0) {
+            EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_3, filename_off));
+        }
+        EMIT(INSN_MOV64_REG(BPF_REG_1, BPF_REG_10));
+        EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -264));
+        EMIT(INSN_MOV64_IMM(BPF_REG_2, 8));
+        EMIT(INSN_CALL(BPF_FUNC_PROBE_READ_KERNEL));
+        EMIT(INSN_LDX_MEM(BPF_DW, BPF_REG_3, BPF_REG_10, -264));
+        size_t jmp_null_fn = n;
+        EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_3, 0, 0));
+        EMIT(INSN_MOV64_REG(BPF_REG_1, BPF_REG_10));
+        EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -256 + (int32_t)offsetof(struct ebpf_event, filename)));
+        EMIT(INSN_MOV64_IMM(BPF_REG_2, (int32_t)sizeof(((struct ebpf_event *)0)->filename)));
+        EMIT(INSN_CALL(BPF_FUNC_PROBE_READ_KERNEL_STR));
+        out[jmp_null_bprm].off = (int16_t)(n - jmp_null_bprm - 1);
+        out[jmp_null_fn].off = (int16_t)(n - jmp_null_fn - 1);
+    }
+
+    if (n + 2 > cap) return 0;
+    out[n++] = INSN_RAW(BPF_LD | BPF_DW | BPF_IMM, BPF_REG_1, BPF_PSEUDO_MAP_FD, 0, (int32_t)rb_fd);
+    out[n++] = INSN_RAW(0, 0, 0, 0, 0);
+    EMIT(INSN_MOV64_REG(BPF_REG_2, BPF_REG_10));
+    EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -256));
+    EMIT(INSN_MOV64_IMM(BPF_REG_3, (int32_t)sizeof(struct ebpf_event)));
+    EMIT(INSN_MOV64_IMM(BPF_REG_4, 0));
+    EMIT(INSN_CALL(BPF_FUNC_ringbuf_output));
+
+    EMIT(INSN_MOV64_IMM(BPF_REG_0, 0));
+    EMIT(INSN_EXIT());
+#undef EMIT
     return n;
 }
 
 /* ── CIDR / anti-lockout parsing & LPM loading ─────────────────────────── */
+static uint32_t v4_to_u32(const uint8_t ip[4]) {
+    return ((uint32_t)ip[0] << 24) | ((uint32_t)ip[1] << 16) |
+           ((uint32_t)ip[2] << 8) | (uint32_t)ip[3];
+}
+
+static void u32_to_v4(uint32_t v, uint8_t out[4]) {
+    out[0] = (uint8_t)((v >> 24) & 0xffU);
+    out[1] = (uint8_t)((v >> 16) & 0xffU);
+    out[2] = (uint8_t)((v >> 8) & 0xffU);
+    out[3] = (uint8_t)(v & 0xffU);
+}
+
+static bool v4_cidrs_overlap(uint32_t a_ip, uint32_t a_plen, uint32_t b_ip, uint32_t b_plen) {
+    uint32_t am = (a_plen == 0) ? 0U : ((a_plen == 32) ? 0xffffffffU : (~0U << (32U - a_plen)));
+    uint32_t bm = (b_plen == 0) ? 0U : ((b_plen == 32) ? 0xffffffffU : (~0U << (32U - b_plen)));
+    uint32_t a_s = a_ip & am, a_e = a_s | ~am;
+    uint32_t b_s = b_ip & bm, b_e = b_s | ~bm;
+    return a_s <= b_e && b_s <= a_e;
+}
+
+static bool v6_prefix_overlap(const uint8_t a[16], uint32_t a_plen,
+                              const uint8_t b[16], uint32_t b_plen) {
+    uint32_t p = a_plen < b_plen ? a_plen : b_plen;
+    uint32_t full = p / 8U;
+    uint32_t rem = p % 8U;
+    if (full > 0 && memcmp(a, b, full) != 0) return false;
+    if (rem > 0) {
+        uint8_t mask = (uint8_t)(0xffU << (8U - rem));
+        if ((a[full] & mask) != (b[full] & mask)) return false;
+    }
+    return true;
+}
+
 static bool is_protected_v4(const uint8_t ip[4], uint32_t plen) {
     if (plen < 8 || plen > 32) return true;
-    /* 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
-     * 192.168.0.0/16, 100.64.0.0/10, 224.0.0.0/4+ */
-    if (ip[0] == 0 || ip[0] == 10 || ip[0] == 127 || ip[0] >= 224) return true;
-    if (ip[0] == 169 && ip[1] == 254) return true;
-    if (ip[0] == 172 && (ip[1] >= 16 && ip[1] <= 31)) return true;
-    if (ip[0] == 192 && ip[1] == 168) return true;
-    if (ip[0] == 100 && (ip[1] >= 64 && ip[1] <= 127)) return true;
-    /* Core public DNS resolvers never blocked */
-    static const uint8_t dns_ips[][4] = {
-        {1, 1, 1, 1}, {1, 0, 0, 1},
-        {9, 9, 9, 9}, {149, 112, 112, 112},
-        {8, 8, 8, 8}, {8, 8, 4, 4},
+    uint32_t net = v4_to_u32(ip);
+    static const struct { uint8_t a, b, c, d; uint32_t plen; } prot[] = {
+        {0, 0, 0, 0, 8},        /* RFC1122 unspecified */
+        {10, 0, 0, 0, 8},       /* RFC1918 */
+        {100, 64, 0, 0, 10},    /* CGNAT */
+        {127, 0, 0, 0, 8},      /* loopback */
+        {169, 254, 0, 0, 16},   /* link-local */
+        {172, 16, 0, 0, 12},    /* RFC1918 */
+        {192, 168, 0, 0, 16},   /* RFC1918 */
+        {224, 0, 0, 0, 3},      /* multicast + reserved (224..255) */
+        /* Core public DNS resolvers */
+        {1, 1, 1, 1, 32}, {1, 0, 0, 1, 32},
+        {9, 9, 9, 9, 32}, {149, 112, 112, 112, 32},
+        {8, 8, 8, 8, 32}, {8, 8, 4, 4, 32},
     };
-    uint32_t mask = (plen == 32) ? 0xffffffffU : (~0U << (32U - plen));
-    uint32_t net = ((uint32_t)ip[0] << 24) | ((uint32_t)ip[1] << 16) |
-                   ((uint32_t)ip[2] << 8) | (uint32_t)ip[3];
-    net &= mask;
-    for (size_t i = 0; i < sizeof(dns_ips) / sizeof(dns_ips[0]); ++i) {
-        uint32_t d = ((uint32_t)dns_ips[i][0] << 24) | ((uint32_t)dns_ips[i][1] << 16) |
-                     ((uint32_t)dns_ips[i][2] << 8) | (uint32_t)dns_ips[i][3];
-        if ((d & mask) == net) return true;
+    for (size_t i = 0; i < sizeof(prot) / sizeof(prot[0]); ++i) {
+        uint8_t p[4] = { prot[i].a, prot[i].b, prot[i].c, prot[i].d };
+        if (v4_cidrs_overlap(net, plen, v4_to_u32(p), prot[i].plen)) return true;
     }
     return false;
 }
 
 static bool is_protected_v6(const uint8_t ip[16], uint32_t plen) {
     if (plen < 16 || plen > 128) return true;
-    /* ::/128, ::1/128, fe80::/10, fc00::/7, ff00::/8 */
-    bool all_zero_15 = true;
-    for (int i = 0; i < 15; ++i) {
-        if (ip[i] != 0) { all_zero_15 = false; break; }
+    static const struct { const char *cidr; uint32_t plen; } prot[] = {
+        {"::", 128},
+        {"::1", 128},
+        {"::ffff:0:0", 96},        /* IPv4-mapped IPv6 */
+        {"fc00::", 7},             /* ULA */
+        {"fe80::", 10},            /* link-local */
+        {"ff00::", 8},             /* multicast */
+        {"2606:4700:4700::1111", 128},
+        {"2606:4700:4700::1001", 128},
+        {"2620:fe::fe", 128},
+        {"2620:fe::9", 128},
+        {"2001:4860:4860::8888", 128},
+        {"2001:4860:4860::8844", 128},
+    };
+    for (size_t i = 0; i < sizeof(prot) / sizeof(prot[0]); ++i) {
+        uint8_t p[16];
+        if (inet_pton(AF_INET6, prot[i].cidr, p) == 1) {
+            if (v6_prefix_overlap(ip, plen, p, prot[i].plen)) return true;
+        }
     }
-    if (all_zero_15 && (ip[15] == 0 || ip[15] == 1)) return true;
-    if ((ip[0] & 0xfeU) == 0xfcU) return true;
-    if (ip[0] == 0xfeU && (ip[1] & 0xc0U) == 0x80U) return true;
-    if (ip[0] == 0xffU) return true;
     return false;
 }
 
@@ -692,34 +865,6 @@ struct allow_list {
     size_t            n6;
 };
 
-static bool v4_in_allow(const struct allow_list *al, const uint8_t ip[4]) {
-    uint32_t x = ((uint32_t)ip[0] << 24) | ((uint32_t)ip[1] << 16) |
-                 ((uint32_t)ip[2] << 8) | (uint32_t)ip[3];
-    for (size_t i = 0; i < al->n4; ++i) {
-        uint32_t p = al->v4[i].prefixlen;
-        uint32_t mask = (p == 0) ? 0U : ((p == 32) ? 0xffffffffU : (~0U << (32U - p)));
-        uint32_t a = ((uint32_t)al->v4[i].data[0] << 24) | ((uint32_t)al->v4[i].data[1] << 16) |
-                     ((uint32_t)al->v4[i].data[2] << 8) | (uint32_t)al->v4[i].data[3];
-        if ((x & mask) == (a & mask)) return true;
-    }
-    return false;
-}
-
-static bool v6_in_allow(const struct allow_list *al, const uint8_t ip[16]) {
-    for (size_t i = 0; i < al->n6; ++i) {
-        uint32_t p = al->v6[i].prefixlen;
-        uint32_t full = p / 8U;
-        uint32_t rem = p % 8U;
-        if (full > 0 && memcmp(ip, al->v6[i].data, full) != 0) continue;
-        if (rem > 0) {
-            uint8_t mask = (uint8_t)(0xffU << (8U - rem));
-            if ((ip[full] & mask) != (al->v6[i].data[full] & mask)) continue;
-        }
-        return true;
-    }
-    return false;
-}
-
 static void load_allow_file(const char *path, struct allow_list *al) {
     al->n4 = 0;
     al->n6 = 0;
@@ -751,6 +896,53 @@ static void load_allow_file(const char *path, struct allow_list *al) {
     fclose(fp);
 }
 
+static void lpm_v4_insert(struct guard_state *st, uint32_t net_u32, uint32_t plen) {
+    uint8_t addr[4];
+    u32_to_v4(net_u32, addr);
+    if (is_protected_v4(addr, plen)) return;
+    struct lpm_v4_key k;
+    k.prefixlen = plen;
+    memcpy(k.data, addr, 4);
+    uint32_t val = 1;
+    if (st->lpm_v4_fd >= 0) {
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.map_fd = (uint32_t)st->lpm_v4_fd;
+        attr.key = (uint64_t)(uintptr_t)&k;
+        attr.value = (uint64_t)(uintptr_t)&val;
+        attr.flags = BPF_ANY;
+        if (sys_bpf(BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr)) == 0) {
+            st->ioc_v4_count++;
+        }
+    } else {
+        st->ioc_v4_count++;
+    }
+}
+
+static void add_ioc_v4_carving(struct guard_state *st, const struct allow_list *al,
+                               uint32_t net_u32, uint32_t plen, int depth) {
+    uint32_t mask = (plen == 32) ? 0xffffffffU : (~0U << (32U - plen));
+    net_u32 &= mask;
+    /* Check if fully covered by or overlapping any allow entry */
+    bool partial_overlap = false;
+    for (size_t i = 0; i < al->n4; ++i) {
+        uint32_t a_ip = v4_to_u32(al->v4[i].data);
+        uint32_t a_pl = al->v4[i].prefixlen;
+        if (!v4_cidrs_overlap(net_u32, plen, a_ip, a_pl)) continue;
+        if (a_pl <= plen) return; /* entirely allowed */
+        partial_overlap = true;
+    }
+    if (!partial_overlap) {
+        lpm_v4_insert(st, net_u32, plen);
+        return;
+    }
+    if (plen >= 32 || depth >= 24) return;
+    uint32_t next_pl = plen + 1;
+    uint32_t half = 1U << (32U - next_pl);
+    add_ioc_v4_carving(st, al, net_u32, next_pl, depth + 1);
+    add_ioc_v4_carving(st, al, net_u32 | half, next_pl, depth + 1);
+}
+
 static void add_ioc_token(struct guard_state *st, const struct allow_list *al, const char *tok) {
     int fam = 0;
     uint32_t plen = 0;
@@ -758,25 +950,13 @@ static void add_ioc_token(struct guard_state *st, const struct allow_list *al, c
     if (parse_cidr(tok, &fam, &plen, addr) != 0) return;
     uint32_t val = 1;
     if (fam == AF_INET) {
-        if (is_protected_v4(addr, plen) || v4_in_allow(al, addr)) return;
-        struct lpm_v4_key k;
-        k.prefixlen = plen;
-        memcpy(k.data, addr, 4);
-        if (st->lpm_v4_fd >= 0) {
-            union bpf_attr attr;
-            memset(&attr, 0, sizeof(attr));
-            attr.map_fd = (uint32_t)st->lpm_v4_fd;
-            attr.key = (uint64_t)(uintptr_t)&k;
-            attr.value = (uint64_t)(uintptr_t)&val;
-            attr.flags = BPF_ANY;
-            if (sys_bpf(BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr)) == 0) {
-                st->ioc_v4_count++;
-            }
-        } else {
-            st->ioc_v4_count++;
-        }
+        if (is_protected_v4(addr, plen)) return;
+        add_ioc_v4_carving(st, al, v4_to_u32(addr), plen, 0);
     } else if (fam == AF_INET6) {
-        if (is_protected_v6(addr, plen) || v6_in_allow(al, addr)) return;
+        if (is_protected_v6(addr, plen)) return;
+        for (size_t i = 0; i < al->n6; ++i) {
+            if (v6_prefix_overlap(addr, plen, al->v6[i].data, al->v6[i].prefixlen)) return;
+        }
         struct lpm_v6_key k;
         k.prefixlen = plen;
         memcpy(k.data, addr, 16);
@@ -796,82 +976,166 @@ static void add_ioc_token(struct guard_state *st, const struct allow_list *al, c
     }
 }
 
+static void clear_lpm_map(int map_fd, size_t key_sz) {
+    if (map_fd < 0 || key_sz > 32) return;
+    uint8_t cur[32], nxt[32];
+    bool has_cur = false;
+    for (size_t iter = 0; iter < MAX_IOC_ENTRIES * 2U; ++iter) {
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.map_fd = (uint32_t)map_fd;
+        attr.key = has_cur ? (uint64_t)(uintptr_t)cur : 0;
+        attr.next_key = (uint64_t)(uintptr_t)nxt;
+        int rc = sys_bpf(BPF_MAP_GET_NEXT_KEY, &attr, sizeof(attr));
+        if (has_cur) {
+            union bpf_attr del;
+            memset(&del, 0, sizeof(del));
+            del.map_fd = (uint32_t)map_fd;
+            del.key = (uint64_t)(uintptr_t)cur;
+            sys_bpf(BPF_MAP_DELETE_ELEM, &del, sizeof(del));
+        }
+        if (rc != 0) break;
+        memcpy(cur, nxt, key_sz);
+        has_cur = true;
+    }
+}
+
+static bool load_cidr_file_nofollow(struct guard_state *st, const struct allow_list *al, const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) { close(fd); return false; }
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = '\0';
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        char *e = p + strlen(p);
+        while (e > p && isspace((unsigned char)e[-1])) *--e = '\0';
+        if (*p) add_ioc_token(st, al, p);
+    }
+    fclose(fp);
+    return true;
+}
+
+static void parse_index_json_tier1(struct guard_state *st, const struct allow_list *al, const char *buf) {
+    /* 1. Determine which integer tag IDs have tier == 1 from "tags":[[key,tier,...],...] */
+    uint32_t tier1_mask = 0x0fU; /* default ids 0..3: local, feodo, drop, et_block */
+    const char *tags_k = strstr(buf, "\"tags\":");
+    if (tags_k) {
+        const char *p = strchr(tags_k + 7, '[');
+        if (p) {
+            p++;
+            uint32_t mask = 0;
+            int tid = 0;
+            while (*p && *p != ']' && tid < 32) {
+                while (*p && *p != '[' && *p != ']') p++;
+                if (*p != '[') break;
+                const char *comma = strchr(p, ',');
+                const char *end_row = strchr(p, ']');
+                if (!comma || !end_row || comma > end_row) break;
+                long tier = strtol(comma + 1, NULL, 10);
+                if (tier == 1) mask |= (1U << (unsigned)tid);
+                tid++;
+                p = end_row + 1;
+            }
+            if (tid > 0) tier1_mask = mask;
+        }
+    }
+
+    /* 2. Parse "exact":{"<ip>":<tid>,...} */
+    const char *ex_k = strstr(buf, "\"exact\":");
+    if (ex_k) {
+        const char *p = strchr(ex_k + 8, '{');
+        if (p) {
+            p++;
+            while (*p && *p != '}') {
+                while (*p && *p != '"' && *p != '}') p++;
+                if (*p != '"') break;
+                const char *q2 = strchr(p + 1, '"');
+                if (!q2) break;
+                size_t tlen = (size_t)(q2 - (p + 1));
+                const char *colon = strchr(q2 + 1, ':');
+                if (!colon) break;
+                char *endp = NULL;
+                long tid = strtol(colon + 1, &endp, 10);
+                if (tlen >= 2 && tlen < 64 && tid >= 0 && tid < 32 && (tier1_mask & (1U << (unsigned)tid))) {
+                    char tok[64];
+                    memcpy(tok, p + 1, tlen);
+                    tok[tlen] = '\0';
+                    add_ioc_token(st, al, tok);
+                }
+                p = endp ? endp : (colon + 1);
+            }
+        }
+    }
+
+    /* 3. Parse parallel "v4_tags":[...] / "v4_cidrs":[...] and "v6_tags":[...] / "v6_cidrs":[...] */
+    static const char *const tag_keys[2] = { "\"v4_tags\":", "\"v6_tags\":" };
+    static const char *const cidr_keys[2] = { "\"v4_cidrs\":", "\"v6_cidrs\":" };
+    for (int f = 0; f < 2; ++f) {
+        const char *tk = strstr(buf, tag_keys[f]);
+        const char *ck = strstr(buf, cidr_keys[f]);
+        if (!tk || !ck) continue;
+        const char *tp = strchr(tk + strlen(tag_keys[f]), '[');
+        const char *cp = strchr(ck + strlen(cidr_keys[f]), '[');
+        if (!tp || !cp) continue;
+        tp++;
+        cp++;
+        while (*tp && *tp != ']' && *cp && *cp != ']') {
+            while (*tp && !isdigit((unsigned char)*tp) && *tp != ']') tp++;
+            while (*cp && *cp != '"' && *cp != ']') cp++;
+            if (*tp == ']' || *cp != '"') break;
+            char *tend = NULL;
+            long tid = strtol(tp, &tend, 10);
+            const char *cq2 = strchr(cp + 1, '"');
+            if (!cq2 || !tend || tend == tp) break;
+            size_t clen = (size_t)(cq2 - (cp + 1));
+            if (clen >= 3 && clen < 64 && tid >= 0 && tid < 32 && (tier1_mask & (1U << (unsigned)tid))) {
+                char tok[64];
+                memcpy(tok, cp + 1, clen);
+                tok[clen] = '\0';
+                add_ioc_token(st, al, tok);
+            }
+            tp = tend;
+            cp = cq2 + 1;
+        }
+    }
+}
+
 /*
- * Parse Tier-1 IOCs from /var/lib/dotfiles/threat-intel/index.json and
- * local-deny.conf.  In index.json we extract quoted IP/CIDR tokens that are
- * tagged Tier-1 (feodo / spamhaus_drop / spamhaus_dropv6 / et_compromised /
- * local_deny) without pulling in Tier-2/Tier-3 scanner or Tor lists.
+ * Reload Tier-1 IOCs into kernel LPM tries, evicting removed/allowlisted keys.
+ * Prefers pre-subtracted tier1-ebpf.conf emitted atomically by threat_intel.py,
+ * and falls back to parsing threat_intel.py's integer-tag index.json schema.
  */
 static void reload_iocs(struct guard_state *st) {
     struct allow_list al;
     load_allow_file(st->local_allow_path, &al);
+    clear_lpm_map(st->lpm_v4_fd, sizeof(struct lpm_v4_key));
+    clear_lpm_map(st->lpm_v6_fd, sizeof(struct lpm_v6_key));
     st->ioc_v4_count = 0;
     st->ioc_v6_count = 0;
 
     /* 1. local-deny.conf (always Tier-1) */
-    FILE *fp = fopen(st->local_deny_path, "re");
-    if (fp) {
-        char line[256];
-        while (fgets(line, sizeof(line), fp)) {
-            char *hash = strchr(line, '#');
-            if (hash) *hash = '\0';
-            char *p = line;
-            while (*p && isspace((unsigned char)*p)) p++;
-            char *e = p + strlen(p);
-            while (e > p && isspace((unsigned char)e[-1])) *--e = '\0';
-            if (*p) add_ioc_token(st, &al, p);
-        }
-        fclose(fp);
-    }
+    load_cidr_file_nofollow(st, &al, st->local_deny_path);
 
-    /* 2. index.json — scan for Tier-1 entries ("tier":1 or "tier": 1) */
-    int fd = open(st->threat_json_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return;
-    struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0 || sb.st_size > 16 * 1024 * 1024) {
-        close(fd);
+    /* 2. Prefer pre-subtracted tier1-ebpf.conf when present */
+    if (st->tier1_conf_path[0] && load_cidr_file_nofollow(st, &al, st->tier1_conf_path)) {
         return;
     }
-    char *buf = malloc((size_t)sb.st_size + 1);
-    if (!buf) { close(fd); return; }
-    ssize_t nr = read(fd, buf, (size_t)sb.st_size);
-    close(fd);
-    if (nr <= 0) { free(buf); return; }
-    buf[nr] = '\0';
 
-    /* Look for `"<ip_or_cidr>": { ... "tier": 1` or `["<cidr>", ..., 1]` patterns
-     * generated by threat_intel.compile_index_dict(). */
-    const char *p = buf;
-    while (*p) {
-        const char *q1 = strchr(p, '"');
-        if (!q1) break;
-        const char *q2 = strchr(q1 + 1, '"');
-        if (!q2) break;
-        size_t tlen = (size_t)(q2 - (q1 + 1));
-        if (tlen >= 7 && tlen <= 43) {
-            char tok[64];
-            memcpy(tok, q1 + 1, tlen);
-            tok[tlen] = '\0';
-            int fam = 0;
-            uint32_t plen = 0;
-            uint8_t addr[16];
-            if (parse_cidr(tok, &fam, &plen, addr) == 0) {
-                /* Inspect up to 160 bytes following the token for Tier-1 feed marker */
-                size_t rem = (size_t)(buf + nr - (q2 + 1));
-                size_t win = rem < 160 ? rem : 160;
-                char snip[164];
-                memcpy(snip, q2 + 1, win);
-                snip[win] = '\0';
-                if (strstr(snip, "\"tier\":1") || strstr(snip, "\"tier\": 1") ||
-                    strstr(snip, "\"feodo\"") || strstr(snip, "\"spamhaus_drop\"") ||
-                    strstr(snip, "\"spamhaus_dropv6\"") || strstr(snip, "\"et_compromised\"") ||
-                    strstr(snip, "\"local_deny\"")) {
-                    add_ioc_token(st, &al, tok);
-                }
-            }
-        }
-        p = q2 + 1;
+    /* 3. Fallback: parse threat_intel.py index.json directly (integer tag IDs) */
+    int fd = open(st->threat_json_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t nr = 0;
+    char *buf = read_all_fd(fd, 16U * 1024U * 1024U, &nr);
+    close(fd);
+    if (!buf || nr == 0) {
+        free(buf);
+        return;
     }
+    parse_index_json_tier1(st, &al, buf);
     free(buf);
 }
 
@@ -1016,25 +1280,53 @@ static void extract_python_script_arg(pid_t pid, char *script_out, size_t cap) {
     if (n <= 0) return;
     buf[n] = '\0';
 
-    /* Walk argv[1..]: skip interpreter flags (-I, -B, -u, -s, -E, -X <opt>, -W <opt>) */
+    /* Strictly whitelist safe isolated interpreter flags before the script path:
+     * require -I, allow only -B/-u/-s/-S/-E/-O/-OO and -X pycache_prefix=*|utf8*,
+     * and reject -, --, -c*, -m*, -i*, -W*, or any unknown flag. */
     ssize_t i = 0;
     while (i < n && buf[i] != '\0') i++;
     i++; /* skip argv[0] */
-    bool skip_next = false;
+    bool seen_isolated = false;
+    bool expect_x_val = false;
     while (i < n) {
         const char *arg = buf + i;
         size_t alen = strlen(arg);
         if (alen > 0) {
-            if (skip_next) {
-                skip_next = false;
-            } else if (strcmp(arg, "-X") == 0 || strcmp(arg, "-W") == 0 || strcmp(arg, "-m") == 0) {
-                skip_next = true;
-            } else if (arg[0] == '-') {
-                if (strcmp(arg, "-c") == 0) {
-                    /* Inline python -c is never an authorized collector script */
+            if (expect_x_val) {
+                if (strncmp(arg, "pycache_prefix=", 15) != 0 &&
+                    strcmp(arg, "utf8") != 0 && strncmp(arg, "utf8=", 5) != 0) {
                     return;
                 }
+                expect_x_val = false;
+            } else if (strcmp(arg, "-X") == 0) {
+                expect_x_val = true;
+            } else if (strncmp(arg, "-X", 2) == 0 && alen > 2) {
+                const char *xv = arg + 2;
+                if (strncmp(xv, "pycache_prefix=", 15) != 0 &&
+                    strcmp(xv, "utf8") != 0 && strncmp(xv, "utf8=", 5) != 0) {
+                    return;
+                }
+            } else if (arg[0] == '-') {
+                if (alen == 1 || arg[1] == '-') {
+                    /* Reject stdin `-` and `--` */
+                    return;
+                }
+                /* Allow short combined flags strictly from {I, B, u, s, S, E, O} */
+                for (size_t k = 1; k < alen; ++k) {
+                    char fl = arg[k];
+                    if (fl == 'I') {
+                        seen_isolated = true;
+                    } else if (fl == 'B' || fl == 'u' || fl == 's' || fl == 'S' || fl == 'E' || fl == 'O') {
+                        /* safe isolated flag */
+                    } else {
+                        /* Reject -c, -m, -i, -W, -q, etc. */
+                        return;
+                    }
+                }
             } else {
+                if (!seen_isolated || arg[0] != '/') {
+                    return;
+                }
                 snprintf(script_out, cap, "%s", arg);
                 return;
             }
@@ -1140,9 +1432,10 @@ static void record_sniff_attempt(struct guard_state *st, const struct ucred *cre
 /* ── Ringbuf event handling ────────────────────────────────────────────── */
 static bool is_suspicious_exec_path(const char *exe) {
     if (!exe || exe[0] != '/') return false;
-    return (strncmp(exe, "/tmp/", 5) == 0 && strncmp(exe, "/tmp/.mount_", 12) != 0) ||
+    return strncmp(exe, "/tmp/", 5) == 0 ||
            strncmp(exe, "/dev/shm/", 9) == 0 ||
            strncmp(exe, "/var/tmp/", 9) == 0 ||
+           strncmp(exe, "/run/user/", 10) == 0 ||
            strstr(exe, " (deleted)") != NULL;
 }
 
@@ -1156,22 +1449,33 @@ static void handle_ebpf_event(struct guard_state *st, const struct ebpf_event *e
 
     char raw_exe[PATH_MAX];
     char exe[192];
-    if (read_proc_exe((pid_t)ev->pid, raw_exe, sizeof(raw_exe))) {
+    bool have_proc_exe = read_proc_exe((pid_t)ev->pid, raw_exe, sizeof(raw_exe));
+    if (have_proc_exe) {
         sanitize_str(exe, sizeof(exe), raw_exe);
     } else {
+        raw_exe[0] = '\0';
         snprintf(exe, sizeof(exe), "?");
     }
 
     if (ev->kind == EV_KIND_EXEC) {
         st->execs_total++;
-        if (is_suspicious_exec_path(raw_exe)) {
+        char kern_fn[192];
+        memcpy(kern_fn, ev->filename, sizeof(kern_fn));
+        kern_fn[sizeof(kern_fn) - 1] = '\0';
+        const char *susp = NULL;
+        if (is_suspicious_exec_path(kern_fn)) {
+            susp = kern_fn;
+        } else if (have_proc_exe && is_suspicious_exec_path(raw_exe)) {
+            susp = raw_exe;
+        }
+        if (susp) {
             struct exec_rec *er = &st->recent_execs[st->recent_execs_head];
             memset(er, 0, sizeof(*er));
             er->ts = now;
             er->pid = ev->pid;
             er->uid = ev->uid;
             snprintf(er->comm, sizeof(er->comm), "%s", comm);
-            snprintf(er->exe, sizeof(er->exe), "%s", exe);
+            sanitize_str(er->exe, sizeof(er->exe), susp);
             st->recent_execs_head = (st->recent_execs_head + 1) % MAX_RECENT_EXECS;
             if (st->recent_execs_count < MAX_RECENT_EXECS) st->recent_execs_count++;
         }
@@ -1241,9 +1545,11 @@ static void drain_ringbuf(struct guard_state *st) {
         }
         unsigned long payload_len = len & ~(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT);
         unsigned long step = (payload_len + BPF_RINGBUF_HDR_SZ + 7UL) & ~7UL;
-        if (!(len & BPF_RINGBUF_DISCARD_BIT) && payload_len >= sizeof(struct ebpf_event)) {
+        if (!(len & BPF_RINGBUF_DISCARD_BIT) && payload_len >= offsetof(struct ebpf_event, filename)) {
             struct ebpf_event ev;
-            memcpy(&ev, data + (cpos & mask) + BPF_RINGBUF_HDR_SZ, sizeof(ev));
+            memset(&ev, 0, sizeof(ev));
+            size_t cpy = payload_len < sizeof(ev) ? (size_t)payload_len : sizeof(ev);
+            memcpy(&ev, data + (cpos & mask) + BPF_RINGBUF_HDR_SZ, cpy);
             handle_ebpf_event(st, &ev);
         }
         cpos += step;
@@ -1252,13 +1558,32 @@ static void drain_ringbuf(struct guard_state *st) {
 }
 
 /* ── JSON response serialization ───────────────────────────────────────── */
+static void buf_appendf(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+
+static void buf_appendf(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+    if (*pos + 1 >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n >= cap - *pos) {
+        *pos = cap - 1;
+        buf[*pos] = '\0';
+    } else {
+        *pos += (size_t)n;
+    }
+}
+
 static void send_json_status(const struct guard_state *st, int cfd) {
     char out[32768];
     size_t pos = 0;
+    out[0] = '\0';
     int hooks = (st->hooks_connect4 ? 1 : 0) + (st->hooks_connect6 ? 1 : 0) + (st->hooks_exec ? 1 : 0);
 
-    pos += (size_t)snprintf(
-        out + pos, sizeof(out) - pos,
+    buf_appendf(
+        out, sizeof(out), &pos,
         "{\"active\":%s,\"enforce\":%s,\"hooks_attached\":%d,"
         "\"ioc_v4\":%u,\"ioc_v6\":%u,"
         "\"connects_total\":%" PRIu64 ",\"execs_total\":%" PRIu64 ","
@@ -1272,13 +1597,13 @@ static void send_json_status(const struct guard_state *st, int cfd) {
     );
 
     /* recent_blocked */
-    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "\"recent_blocked\":[");
+    buf_appendf(out, sizeof(out), &pos, "\"recent_blocked\":[");
     size_t emit = st->recent_blocks_count < 16 ? st->recent_blocks_count : 16;
-    for (size_t i = 0; i < emit && pos + 320 < sizeof(out); ++i) {
+    for (size_t i = 0; i < emit && pos + 512 < sizeof(out); ++i) {
         size_t idx = (st->recent_blocks_head + MAX_RECENT_BLOCKS - 1 - i) % MAX_RECENT_BLOCKS;
         const struct conn_rec *r = &st->recent_blocks[idx];
-        pos += (size_t)snprintf(
-            out + pos, sizeof(out) - pos,
+        buf_appendf(
+            out, sizeof(out), &pos,
             "%s{\"ts\":%lld,\"pid\":%u,\"uid\":%u,\"dst\":\"%s\",\"dport\":%u,\"proto\":\"%s\",\"comm\":\"%s\",\"exe\":\"%s\"}",
             i ? "," : "", (long long)r->ts, r->pid, r->uid, r->dst, (unsigned)r->dport,
             (r->proto == IPPROTO_UDP) ? "udp" : "tcp", r->comm, r->exe
@@ -1286,15 +1611,15 @@ static void send_json_status(const struct guard_state *st, int cfd) {
     }
 
     /* recent_connects (newest 32 non-blocked) */
-    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "],\"recent_connects\":[");
+    buf_appendf(out, sizeof(out), &pos, "],\"recent_connects\":[");
     emit = st->recent_conns_count < 32 ? st->recent_conns_count : 32;
     size_t written = 0;
-    for (size_t i = 0; i < emit && pos + 320 < sizeof(out); ++i) {
+    for (size_t i = 0; i < emit && pos + 512 < sizeof(out); ++i) {
         size_t idx = (st->recent_conns_head + MAX_RECENT_CONNS - 1 - i) % MAX_RECENT_CONNS;
         const struct conn_rec *r = &st->recent_conns[idx];
         if (r->blocked) continue;
-        pos += (size_t)snprintf(
-            out + pos, sizeof(out) - pos,
+        buf_appendf(
+            out, sizeof(out), &pos,
             "%s{\"ts\":%lld,\"pid\":%u,\"uid\":%u,\"dst\":\"%s\",\"dport\":%u,\"proto\":\"%s\",\"comm\":\"%s\",\"exe\":\"%s\"}",
             written ? "," : "", (long long)r->ts, r->pid, r->uid, r->dst, (unsigned)r->dport,
             (r->proto == IPPROTO_UDP) ? "udp" : "tcp", r->comm, r->exe
@@ -1303,36 +1628,44 @@ static void send_json_status(const struct guard_state *st, int cfd) {
     }
 
     /* recent_susp_execs */
-    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "],\"recent_susp_execs\":[");
+    buf_appendf(out, sizeof(out), &pos, "],\"recent_susp_execs\":[");
     emit = st->recent_execs_count < 16 ? st->recent_execs_count : 16;
-    for (size_t i = 0; i < emit && pos + 280 < sizeof(out); ++i) {
+    for (size_t i = 0; i < emit && pos + 512 < sizeof(out); ++i) {
         size_t idx = (st->recent_execs_head + MAX_RECENT_EXECS - 1 - i) % MAX_RECENT_EXECS;
         const struct exec_rec *r = &st->recent_execs[idx];
-        pos += (size_t)snprintf(
-            out + pos, sizeof(out) - pos,
+        buf_appendf(
+            out, sizeof(out), &pos,
             "%s{\"ts\":%lld,\"pid\":%u,\"uid\":%u,\"comm\":\"%s\",\"exe\":\"%s\"}",
             i ? "," : "", (long long)r->ts, r->pid, r->uid, r->comm, r->exe
         );
     }
 
     /* sniff_attempts */
-    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "],\"sniff_attempts\":[");
+    buf_appendf(out, sizeof(out), &pos, "],\"sniff_attempts\":[");
     emit = st->sniff_count < 16 ? st->sniff_count : 16;
-    for (size_t i = 0; i < emit && pos + 340 < sizeof(out); ++i) {
+    for (size_t i = 0; i < emit && pos + 512 < sizeof(out); ++i) {
         size_t idx = (st->sniff_head + MAX_SNIFF_ALERTS - 1 - i) % MAX_SNIFF_ALERTS;
         const struct sniff_rec *r = &st->sniff_alerts[idx];
-        pos += (size_t)snprintf(
-            out + pos, sizeof(out) - pos,
+        buf_appendf(
+            out, sizeof(out), &pos,
             "%s{\"ts\":%lld,\"pid\":%u,\"uid\":%u,\"comm\":\"%s\",\"exe\":\"%s\",\"reason\":\"%s\"}",
             i ? "," : "", (long long)r->ts, r->pid, r->uid, r->comm, r->exe, r->reason
         );
     }
-    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "]}\n");
+    buf_appendf(out, sizeof(out), &pos, "]}\n");
 
     size_t sent = 0;
     while (sent < pos) {
         ssize_t nw = send(cfd, out + sent, pos - sent, MSG_NOSIGNAL);
-        if (nw <= 0) break;
+        if (nw < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd wpf = { .fd = cfd, .events = POLLOUT };
+                if (poll(&wpf, 1, 250) > 0 && (wpf.revents & POLLOUT)) continue;
+            }
+            break;
+        }
+        if (nw == 0) break;
         sent += (size_t)nw;
     }
 }
@@ -1383,23 +1716,27 @@ static int setup_ebpf(struct guard_state *st) {
     attr.flags = BPF_ANY;
     sys_bpf(BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr));
 
-    st->rb_cons_map = mmap(NULL, st->page_sz, PROT_READ | PROT_WRITE, MAP_SHARED, st->rb_fd, 0);
-    st->rb_prod_map = mmap(NULL, st->page_sz + 2 * st->ring_sz, PROT_READ, MAP_SHARED,
-                           st->rb_fd, (off_t)st->page_sz);
-    if (st->rb_cons_map == MAP_FAILED || st->rb_prod_map == MAP_FAILED) {
+    void *cons_m = mmap(NULL, st->page_sz, PROT_READ | PROT_WRITE, MAP_SHARED, st->rb_fd, 0);
+    void *prod_m = mmap(NULL, st->page_sz + 2 * st->ring_sz, PROT_READ, MAP_SHARED,
+                        st->rb_fd, (off_t)st->page_sz);
+    if (cons_m == MAP_FAILED || prod_m == MAP_FAILED) {
+        if (cons_m != MAP_FAILED) munmap(cons_m, st->page_sz);
+        if (prod_m != MAP_FAILED) munmap(prod_m, st->page_sz + 2 * st->ring_sz);
         st->rb_cons_map = NULL;
         st->rb_prod_map = NULL;
         return -1;
     }
+    st->rb_cons_map = cons_m;
+    st->rb_prod_map = prod_m;
 
     st->cgroup_fd = open(DEFAULT_CGROUP_PATH, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 
-    struct bpf_insn insns[128];
+    struct bpf_insn insns[256];
     char logbuf[4096];
     static const char lic[] = "GPL";
 
     /* Load & attach connect4 */
-    size_t n4 = build_connect4_prog(insns, 128, st->rb_fd, st->lpm_v4_fd, st->cfg_fd);
+    size_t n4 = build_connect4_prog(insns, 256, st->rb_fd, st->lpm_v4_fd, st->cfg_fd);
     if (n4 > 0 && st->cgroup_fd >= 0) {
         memset(&attr, 0, sizeof(attr));
         attr.prog_type = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
@@ -1426,7 +1763,7 @@ static int setup_ebpf(struct guard_state *st) {
     }
 
     /* Load & attach connect6 */
-    size_t n6 = build_connect6_prog(insns, 128, st->rb_fd, st->lpm_v6_fd, st->cfg_fd);
+    size_t n6 = build_connect6_prog(insns, 256, st->rb_fd, st->lpm_v6_fd, st->cfg_fd);
     if (n6 > 0 && st->cgroup_fd >= 0) {
         memset(&attr, 0, sizeof(attr));
         attr.prog_type = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
@@ -1452,8 +1789,9 @@ static int setup_ebpf(struct guard_state *st) {
         }
     }
 
-    /* Load & attach raw_tracepoint/sched_process_exec */
-    size_t ne = build_exec_prog(insns, 128, st->rb_fd);
+    /* Load & attach raw_tracepoint/sched_process_exec (with BTF bprm->filename capture) */
+    int fn_off = resolve_btf_binprm_filename_offset(DEFAULT_BTF_VMLINUX);
+    size_t ne = build_exec_prog(insns, 256, st->rb_fd, fn_off);
     if (ne > 0) {
         memset(&attr, 0, sizeof(attr));
         attr.prog_type = BPF_PROG_TYPE_RAW_TRACEPOINT;
@@ -1464,6 +1802,18 @@ static int setup_ebpf(struct guard_state *st) {
         attr.log_size = sizeof(logbuf);
         attr.log_buf = (uint64_t)(uintptr_t)logbuf;
         st->prog_exec_fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+        if (st->prog_exec_fd < 0 && fn_off >= 0) {
+            /* Graceful fallback if kernel disallows probe_read on this tracepoint */
+            ne = build_exec_prog(insns, 256, st->rb_fd, -1);
+            if (ne > 0) {
+                memset(&attr, 0, sizeof(attr));
+                attr.prog_type = BPF_PROG_TYPE_RAW_TRACEPOINT;
+                attr.insn_cnt = (uint32_t)ne;
+                attr.insns = (uint64_t)(uintptr_t)insns;
+                attr.license = (uint64_t)(uintptr_t)lic;
+                st->prog_exec_fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+            }
+        }
         if (st->prog_exec_fd >= 0) {
             static const char tp_name[] = "sched_process_exec";
             memset(&attr, 0, sizeof(attr));
@@ -1586,16 +1936,34 @@ static int run_selftest(void) {
     memset(&al, 0, sizeof(al));
     add_ioc_token(&st, &al, "0.0.0.0/0");
     add_ioc_token(&st, &al, "192.168.1.1/32");
+    add_ioc_token(&st, &al, "172.0.0.0/8");
+    add_ioc_token(&st, &al, "192.128.0.0/9");
     add_ioc_token(&st, &al, "10.0.0.5/32");
     add_ioc_token(&st, &al, "127.0.0.1/32");
     add_ioc_token(&st, &al, "1.1.1.1/32");
     add_ioc_token(&st, &al, "9.9.9.9/32");
     add_ioc_token(&st, &al, "fe80::1/128");
     add_ioc_token(&st, &al, "::1/128");
+    add_ioc_token(&st, &al, "::ffff:127.0.0.1/128");
+    add_ioc_token(&st, &al, "2606:4700:4700::1111/128");
     if (st.ioc_v4_count != 0 || st.ioc_v6_count != 0) {
-        fprintf(stderr, "FAIL: protected/private CIDR was accepted!\n");
+        fprintf(stderr, "FAIL: protected/private/superset CIDR was accepted (v4=%u v6=%u)!\n",
+                st.ioc_v4_count, st.ioc_v6_count);
         return 1;
     }
+    /* Test /32 allow carved out of /24 deny -> 8 disjoint sub-prefixes */
+    al.v4[0].prefixlen = 32;
+    inet_pton(AF_INET, "198.51.100.5", al.v4[0].data);
+    al.n4 = 1;
+    add_ioc_token(&st, &al, "198.51.100.0/24");
+    if (st.ioc_v4_count != 8) {
+        fprintf(stderr, "FAIL: /32 allow carving from /24 expected 8 prefixes, got %u\n", st.ioc_v4_count);
+        return 1;
+    }
+    al.n4 = 0;
+    st.ioc_v4_count = 0;
+    st.ioc_v6_count = 0;
+
     add_ioc_token(&st, &al, "162.243.103.246/32");
     add_ioc_token(&st, &al, "2001:db8:dead::/48");
     if (st.ioc_v4_count != 1 || st.ioc_v6_count != 1) {
@@ -1603,11 +1971,37 @@ static int run_selftest(void) {
         return 1;
     }
 
+    /* 2b. Verify integer-tag index.json parser loads Tier-1 exact + CIDR and skips Tier-2/3 */
+    struct guard_state st_idx;
+    memset(&st_idx, 0, sizeof(st_idx));
+    st_idx.rb_fd = st_idx.lpm_v4_fd = st_idx.lpm_v6_fd = st_idx.cfg_fd = -1;
+    const char *sample_idx =
+        "{\"version\":1,\"tags\":[[\"local\",1],[\"feodo\",1],[\"drop\",1],[\"et_block\",1],[\"et_comp\",2],[\"cins\",2],[\"tor_exit\",3]],"
+        "\"exact\":{\"162.243.103.246\":1,\"198.51.100.77\":5,\"203.0.113.9\":0},"
+        "\"v4_tags\":[2,6],\"v4_cidrs\":[\"198.51.100.0/24\",\"203.0.113.0/24\"],"
+        "\"v6_tags\":[2,6],\"v6_cidrs\":[\"2001:db8:1::/48\",\"2001:db8:2::/48\"]}";
+    parse_index_json_tier1(&st_idx, &al, sample_idx);
+    if (st_idx.ioc_v4_count != 3 || st_idx.ioc_v6_count != 1) {
+        fprintf(stderr, "FAIL: index.json Tier-1 parser expected v4=3 v6=1, got v4=%u v6=%u\n",
+                st_idx.ioc_v4_count, st_idx.ioc_v6_count);
+        return 1;
+    }
+
+    /* 2c. Verify BTF offset resolution when /sys/kernel/btf/vmlinux is present */
+    if (access(DEFAULT_BTF_VMLINUX, R_OK) == 0) {
+        int btf_off = resolve_btf_binprm_filename_offset(DEFAULT_BTF_VMLINUX);
+        if (btf_off <= 0) {
+            fprintf(stderr, "FAIL: could not resolve linux_binprm.filename from BTF (%d)\n", btf_off);
+            return 1;
+        }
+    }
+
     /* 3. Verify BPF program builders emit non-empty valid instruction arrays */
-    struct bpf_insn insns[128];
-    if (build_connect4_prog(insns, 128, 3, 4, 5) == 0 ||
-        build_connect6_prog(insns, 128, 3, 4, 5) == 0 ||
-        build_exec_prog(insns, 128, 3) == 0) {
+    struct bpf_insn insns[256];
+    if (build_connect4_prog(insns, 256, 3, 4, 5) == 0 ||
+        build_connect6_prog(insns, 256, 3, 4, 5) == 0 ||
+        build_exec_prog(insns, 256, 3, 96) == 0 ||
+        build_exec_prog(insns, 256, 3, -1) == 0) {
         fprintf(stderr, "FAIL: BPF program builder returned 0\n");
         return 1;
     }
@@ -1681,7 +2075,46 @@ static int run_selftest(void) {
         return 1;
     }
 
-    /* 4b. Authorized SHA-256-matched client MUST receive JSON containing sniff_total:1 */
+    /* 4a-bis. Stdin `-` spoof (`python3 -I - <good_py>`) MUST be blocked & trigger TAMPER_SNIFF */
+    int pfd_stdin[2], pin_stdin[2];
+    if (pipe(pfd_stdin) != 0 || pipe(pin_stdin) != 0) return 1;
+    pid_t pid_stdin = fork();
+    if (pid_stdin == 0) {
+        close(sfd);
+        close(pfd_stdin[0]);
+        close(pin_stdin[1]);
+        dup2(pin_stdin[0], STDIN_FILENO);
+        dup2(pfd_stdin[1], STDOUT_FILENO);
+        close(pin_stdin[0]);
+        close(pfd_stdin[1]);
+        execle("/usr/bin/python3", "python3", "-I", "-B", "-", good_py, sock_p, (char *)NULL, clean_env);
+        _exit(127);
+    }
+    close(pfd_stdin[1]);
+    close(pin_stdin[0]);
+    const char *stdin_code =
+        "import socket, sys\n"
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "s.connect(sys.argv[2])\n"
+        "sys.stdout.buffer.write(s.recv(4096))\n";
+    if (write(pin_stdin[1], stdin_code, strlen(stdin_code)) < 0) { /* best effort */ }
+    close(pin_stdin[1]);
+    if (poll(&pf, 1, 3000) > 0) {
+        int cfd = accept4(sfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (cfd >= 0) handle_client_fd(&st, cfd);
+    }
+    char stdin_out[256];
+    ssize_t stdin_n = read(pfd_stdin[0], stdin_out, sizeof(stdin_out));
+    close(pfd_stdin[0]);
+    waitpid(pid_stdin, NULL, 0);
+    if (stdin_n != 0 || st.sniff_total != 2) {
+        fprintf(stderr, "FAIL: python3 - stdin spoof was NOT blocked (bytes=%zd sniff_total=%" PRIu64 ")\n",
+                stdin_n, st.sniff_total);
+        close(sfd);
+        return 1;
+    }
+
+    /* 4b. Authorized SHA-256-matched client MUST receive JSON containing sniff_total:2 */
     int pfd_good[2];
     if (pipe(pfd_good) != 0) return 1;
     pid_t pid_good = fork();
@@ -1695,7 +2128,7 @@ static int run_selftest(void) {
     }
     close(pfd_good[1]);
     if (poll(&pf, 1, 3000) > 0) {
-        int cfd = accept4(sfd, NULL, NULL, SOCK_CLOEXEC);
+        int cfd = accept4(sfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (cfd >= 0) handle_client_fd(&st, cfd);
     }
     char good_out[8192];
@@ -1710,11 +2143,11 @@ static int run_selftest(void) {
         return 1;
     }
     good_out[good_n] = '\0';
-    if (!strstr(good_out, "\"sniff_total\":1") || !strstr(good_out, "\"ioc_v4\":1")) {
+    if (!strstr(good_out, "\"sniff_total\":2") || !strstr(good_out, "\"ioc_v4\":1")) {
         fprintf(stderr, "FAIL: authorized JSON missing expected fields: %s\n", good_out);
         return 1;
     }
-    printf("dotfiles-ebpf-guard: selftest OK (sha256, anti-lockout LPM, BPF insns, SO_PEERCRED + TAMPER_SNIFF)\n");
+    printf("dotfiles-ebpf-guard: selftest OK (sha256, anti-lockout LPM, Tier-1 JSON, BTF, BPF insns, SO_PEERCRED + TAMPER_SNIFF)\n");
     return 0;
 }
 
@@ -1728,6 +2161,7 @@ int main(int argc, char **argv) {
     st.owner_gid = 0;
     snprintf(st.collector_hash_path, sizeof(st.collector_hash_path), "%s", DEFAULT_COLLECTOR_HASH);
     snprintf(st.threat_json_path, sizeof(st.threat_json_path), "%s", DEFAULT_THREAT_JSON);
+    snprintf(st.tier1_conf_path, sizeof(st.tier1_conf_path), "%s", DEFAULT_TIER1_CONF);
     snprintf(st.local_deny_path, sizeof(st.local_deny_path), "%s", DEFAULT_LOCAL_DENY);
     snprintf(st.local_allow_path, sizeof(st.local_allow_path), "%s", DEFAULT_LOCAL_ALLOW);
 
@@ -1787,7 +2221,7 @@ int main(int argc, char **argv) {
             }
             if (pfds[1].revents & POLLIN) {
                 for (;;) {
-                    int cfd = accept4(sfd, NULL, NULL, SOCK_CLOEXEC);
+                    int cfd = accept4(sfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
                     if (cfd < 0) break;
                     handle_client_fd(&st, cfd);
                 }

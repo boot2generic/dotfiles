@@ -477,7 +477,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             bproto = str(blk.get("proto") or "tcp").upper()[:3]
             bcomm = str(blk.get("comm") or "?")[:40]
             bpid = str(blk.get("pid") or "")
-            frem = f"{dst_ip}:{dport_s}"
+            frem = f"[{dst_ip}]:{dport_s}" if ":" in dst_ip else f"{dst_ip}:{dport_s}"
             conns.append({
                 "proto": bproto, "dir": "→ OUT", "lport": "0",
                 "raddr": short_addr(frem), "full_remote": frem,
@@ -486,7 +486,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
                 "sent": 0, "recv": 0, "key": f"ebpf-blk:{bproto}:{frem}:{bpid}:{int(bts)}",
                 "age": max(0.0, now - bts), "is_new": True, "is_long": False,
                 "is_public": not is_private(dst_ip), "is_lan": _is_lan_peer(dst_ip),
-                "is_pivot_bad": True, "ti_tier": 1,
+                "is_pivot_bad": True, "_ebpf_blocked": True, "ti_tier": 1,
                 "ti_hit": {"badge": "[BLOCKED:eBPF!]", "tier": 1, "feed": "ebpf_lpm",
                            "desc": "Kernel eBPF cgroup/connect dropped outbound Tier-1 C2",
                            "matched": dst_ip},
@@ -507,7 +507,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             if (dst_ip, dport_s, ecomm) in seen_live_remotes:
                 continue
             seen_live_remotes.add((dst_ip, dport_s, ecomm))
-            frem = f"{dst_ip}:{dport_s}"
+            frem = f"[{dst_ip}]:{dport_s}" if ":" in dst_ip else f"{dst_ip}:{dport_s}"
             conns.append({
                 "proto": eproto, "dir": "→ OUT", "lport": "ephm",
                 "raddr": short_addr(frem), "full_remote": frem,
@@ -588,7 +588,11 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         )
         c["local_eval"] = local_eval
         is_out_lan = c["dir"].startswith("→") and c["is_lan"] and rport_i not in (53, 67, 68, 123, 853)
-        if local_eval is not None:
+        if c.get("_ebpf_blocked"):
+            c["is_pivot_bad"] = True
+            c["is_pivot_adm"] = False
+            is_untrusted_lan_target = False
+        elif local_eval is not None:
             is_rule_viol = bool(local_eval.get("rule_violation"))
             c["is_pivot_bad"] = bool(is_rule_viol and proc_base not in ADMIN_CLIENTS)
             c["is_pivot_adm"] = bool(is_rule_viol and proc_base in ADMIN_CLIENTS)
@@ -648,16 +652,25 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         # Zero-leak local IP/CIDR threat-intelligence check (Tier 1 C2/DROP/ET,
         # Tier 2 compromised/scanners, Tier 3 Tor exit on non-browser processes).
         # Any hit breaks out of workstation app folding immediately.
-        ti_hit = None
+        ti_hit = c.get("ti_hit") if c.get("_ebpf_blocked") else None
         if _ti is not None and c["is_public"]:
             cand_ti = _ti.lookup_ip(c["rip"])
             if cand_ti is not None:
-                if not (cand_ti.get("tier") == 3 and b_name is not None):
+                if c.get("_ebpf_blocked"):
+                    base_hit = dict(ti_hit) if isinstance(ti_hit, dict) else {
+                        "badge": "[BLOCKED:eBPF!]", "tier": 1, "feed": "ebpf_lpm",
+                        "matched": c["rip"],
+                    }
+                    base_hit["desc"] = f"Kernel eBPF dropped outbound {cand_ti.get('desc') or 'Tier-1 C2'}"
+                    base_hit["feed"] = str(cand_ti.get("feed") or "ebpf_lpm")
+                    base_hit["matched"] = str(cand_ti.get("matched") or c["rip"])
+                    ti_hit = base_hit
+                elif not (cand_ti.get("tier") == 3 and b_name is not None):
                     ti_hit = cand_ti
         c["ti_hit"] = ti_hit
-        c["ti_tier"] = int(ti_hit["tier"]) if ti_hit else 0
-        c["ti_badge"] = str(ti_hit["badge"]) if ti_hit else None
-        if ti_hit is not None:
+        c["ti_tier"] = 1 if c.get("_ebpf_blocked") else (int(ti_hit["tier"]) if ti_hit else 0)
+        c["ti_badge"] = "[BLOCKED:eBPF!]" if c.get("_ebpf_blocked") else (str(ti_hit["badge"]) if ti_hit else None)
+        if ti_hit is not None or c.get("_ebpf_blocked"):
             app_group = None
             c["app_group"] = None
 
@@ -877,7 +890,14 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         dn_tot = fmt_bytes(rc.get("recv", 0))
         import shlex as _shlex
         full_r = rc.get("full_remote", rc.get("raddr", ""))
-        rhost_q = _shlex.quote(str(full_r).split(":")[0])
+        raw_r = str(full_r)
+        if raw_r.startswith("[") and "]" in raw_r:
+            rhost_raw = raw_r[1:].split("]", 1)[0]
+        elif raw_r.count(":") == 1:
+            rhost_raw = raw_r.rsplit(":", 1)[0]
+        else:
+            rhost_raw = raw_r
+        rhost_q = _shlex.quote(rhost_raw)
         closed_json.append({
             "marker": "×",
             "proto": rc.get("proto", "tcp"),
@@ -1101,7 +1121,8 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             else:
                 proc_disp = f"{ab}{proc_disp}"
         elif c.get("ti_badge"):
-            proc_disp = f"{c['ti_badge']}{proc_disp}"
+            if not proc_disp.startswith(str(c["ti_badge"])):
+                proc_disp = f"{c['ti_badge']}{proc_disp}"
         elif ab and ab not in ("[LAN]", "[LAN?]"):
             proc_disp = f"{ab}{proc_disp}"
         elif c.get("is_bypass"):

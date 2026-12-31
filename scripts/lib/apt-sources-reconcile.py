@@ -558,6 +558,7 @@ def _assert_apt_zero_warnings(etc_apt: Path, label: str) -> None:
             f"Dir::State::lists={lists_dir}",
         ],
         capture_output=True,
+        timeout=30,
         text=True,
         check=False,
     )
@@ -780,19 +781,19 @@ def _run_selftest() -> int:
         r1 = subprocess.run(
             ["/usr/bin/python3", "-I", "-B", "-X", "pycache_prefix=/dev/null/no-pyc",
              self_path, "--etc-apt", str(ea), "--codename", "trixie", "--mode", "dedupe-only", "--check"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=30,
         )
         assert r1.returncode == 10, f"s7: expected rc=10 when dirty, got {r1.returncode}"
         r2 = subprocess.run(
             ["/usr/bin/python3", "-I", "-B", "-X", "pycache_prefix=/dev/null/no-pyc",
              self_path, "--etc-apt", str(ea), "--codename", "trixie", "--mode", "dedupe-only"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=30,
         )
         assert r2.returncode == 0, f"s7: apply failed rc={r2.returncode}: {r2.stderr}"
         r3 = subprocess.run(
             ["/usr/bin/python3", "-I", "-B", "-X", "pycache_prefix=/dev/null/no-pyc",
              self_path, "--etc-apt", str(ea), "--codename", "trixie", "--mode", "dedupe-only", "--check"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=30,
         )
         assert r3.returncode == 0, f"s7: expected rc=0 when clean, got {r3.returncode}"
         _assert_apt_zero_warnings(ea, "s7")

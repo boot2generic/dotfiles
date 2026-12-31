@@ -132,7 +132,7 @@ def _gen_content(path: Path, token: str) -> str:
     if "aws" in full or "credential" in name:
         return (
             "[default]\n"
-            "aws_access_key_id = AKIAZXCV5R7Q2W8N4T1B\n"
+            "aws_access_key_id = AKIAZXCV5R7Q2W8N4T1B\n"  # hygiene: ignore
             f"aws_secret_access_key = {token}\n"
             "region = us-east-1\n"
             "output = json\n"
@@ -145,7 +145,7 @@ def _gen_content(path: Path, token: str) -> str:
             "cDeFgHiJkLmNoPqRsTuVwXyZ0123456789AAAAAGZ1bGwtZGlzay1iYWNrdXAA",
         ])
         return (
-            "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n"  # hygiene: ignore
             f"{body}\n"
             "-----END OPENSSH PRIVATE KEY-----\n"
         )

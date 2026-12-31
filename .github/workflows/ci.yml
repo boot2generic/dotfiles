@@ -45,6 +45,7 @@ jobs:
             scripts/lib/detect-hw.sh \
             scripts/lib/ebpf-guard.sh \
             scripts/lib/hardened-malloc.sh \
+            scripts/lib/plasma-widgets.sh \
             tests/run-tests.sh
 
       - name: Run pytest security suite

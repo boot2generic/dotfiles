@@ -2215,6 +2215,18 @@ def is_pid_runtime_hijacked(
                 else:
                     # Bare SONAME: already verified every LD_LIBRARY_PATH segment above
                     continue
+            elif base in ("libhardened_malloc.so", "libhardened_malloc-light.so"):
+                if "/" not in tok:
+                    continue
+                try:
+                    real_hm = os.path.realpath(tok)
+                except OSError:
+                    return True
+                if not (
+                    real_hm.startswith(("/usr/local/lib/", "/usr/lib/", "/lib/", "/usr/lib64/"))
+                    and is_root_owned_immutable_bin(real_hm)
+                ):
+                    return True
             else:
                 return True
 

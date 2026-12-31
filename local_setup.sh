@@ -294,6 +294,10 @@ SCRIPTS_DIR="${SCRIPT_DIR}/scripts"
 LOG_DIR="$(mktemp -d -t dotfiles-setup.XXXXXX)" \
     || { echo "[!!] mktemp -d failed — cannot continue" >&2; exit 1; }
 chmod 700 "$LOG_DIR" 2>/dev/null || true
+_cleanup_empty_log_dir() {
+  [[ -n "${LOG_DIR:-}" && -d "$LOG_DIR" ]] && rmdir "$LOG_DIR" 2>/dev/null || true
+}
+trap _cleanup_empty_log_dir EXIT
 
 # Colour helpers (only when stdout is a TTY)
 if [[ -t 1 ]]; then
@@ -322,23 +326,10 @@ for _lib in detect-hw.sh plasma-widgets.sh ebpf-guard.sh hardened-malloc.sh; do
 done
 
 # ============================================================
-# Sanity checks
+# Sanity checks (EUID==0 refusal runs AFTER CLI parsing so multi-action
+# spoofing like `sudo ./local_setup.sh ebpf-status deploy` cannot bypass it
+# and flag-first read-only calls like `--desktop=plasma --show-overrides` work.)
 # ============================================================
-_READONLY_CLI=0
-case "${1:-}" in
-  -h|--help|--show-overrides|ebpf-status|security-audit|widget-diag)
-    _READONLY_CLI=1 ;;
-  hardened-malloc|telemetry-mode)
-    [[ "${2:-status}" == "status" ]] && _READONLY_CLI=1 ;;
-  threat-intel)
-    [[ "${2:-status}" == "status" || "${2:-}" == "lookup" ]] && _READONLY_CLI=1 ;;
-esac
-if (( ! _READONLY_CLI )); then
-  if [[ $EUID -eq 0 ]]; then
-    die "Run as a regular user — sudo will be invoked where needed."
-  fi
-  command -v sudo >/dev/null 2>&1 || die "sudo not installed."
-fi
 # Never trust a caller-spoofed USER env var when writing sudoers/ownership/audit rules.
 USER="$(id -un)"
 [[ "$USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "Invalid username from id -un: $USER"
@@ -3632,7 +3623,7 @@ install -m 0440 -o root -g root "$d/sudoers" /etc/sudoers.d/dotfiles-net
 
   # If this box is already hardened with sealed collector hashes, warn cleanly
   # when deploy updated any ~/.config/conky or securitypanel collector script.
-  if [[ "$HOME" != "/etc/skel" && -f /etc/dotfiles/collector-hashes.sha256 ]]; then
+  if [[ "$HOME" != "/etc/skel" && -r /etc/dotfiles/collector-hashes.sha256 ]]; then
     if ! sha256sum -c --status /etc/dotfiles/collector-hashes.sha256 >/dev/null 2>&1; then
       warn "Hardened collector scripts were updated — run './local_setup.sh baseline' to re-seal /etc/dotfiles/collector-hashes.sha256."
     fi
@@ -4578,7 +4569,7 @@ chattr +i "$dst" 2>/dev/null || true
 set -euo pipefail
 install -d -m 0755 /etc/dotfiles
 chattr -i /etc/dotfiles/collector-hashes.sha256 2>/dev/null || true
-install -m 0600 -o root -g root /dev/stdin /etc/dotfiles/collector-hashes.sha256
+install -m 0644 -o root -g root /dev/stdin /etc/dotfiles/collector-hashes.sha256
 chattr +i /etc/dotfiles/collector-hashes.sha256 2>/dev/null || true
 '
   fi
@@ -4614,15 +4605,17 @@ rm -f /var/log/dotfiles/.chain.state /var/log/dotfiles/.chain.state.tmp \
 unharden_seclog() {
   log "Reverting Tier-2 security log (helpers removed; log kept as record)…"
   [[ -f "$SECLOG_ROOT_LOG" ]] && sudo chattr -a "$SECLOG_ROOT_LOG" 2>/dev/null || true
+  [[ -f /var/log/dotfiles/allowlist-ledger.jsonl ]] && sudo chattr -a /var/log/dotfiles/allowlist-ledger.jsonl 2>/dev/null || true
   local rot
   for rot in 1 2 3 4 5 6 7 8; do
     [[ -f "${SECLOG_ROOT_LOG}.${rot}" ]] && sudo chattr -a "${SECLOG_ROOT_LOG}.${rot}" 2>/dev/null || true
+    [[ -f "/var/log/dotfiles/allowlist-ledger.jsonl.${rot}" ]] && sudo chattr -a "/var/log/dotfiles/allowlist-ledger.jsonl.${rot}" 2>/dev/null || true
   done
   unharden_ebpf_guard || true
   sudo systemctl disable --now dotfiles-threat-intel.timer >/dev/null 2>&1 || true
   sudo rm -f /etc/systemd/system/dotfiles-threat-intel.service /etc/systemd/system/dotfiles-threat-intel.timer 2>/dev/null || true
   sudo systemctl daemon-reload >/dev/null 2>&1 || true
-  sudo chattr -i /etc/dotfiles/collector-hashes.sha256 "$SECLOG_ROTATE_DST" 2>/dev/null || true
+  sudo chattr -i /etc/dotfiles/collector-hashes.sha256 /etc/dotfiles/seclog.hmac /etc/dotfiles/ledger.hmac "$SECLOG_ROTATE_DST" 2>/dev/null || true
   sudo rm -f /etc/dotfiles/collector-hashes.sha256 "$SECLOG_ROTATE_DST" 2>/dev/null || true
   sudo rm -f "$SECLOG_HELPER_DST" "$CRITFILES_HELPER_DST" "$DISKBOOT_HELPER_DST" "$NETDEF_HELPER_DST" "$POLICY_HELPER_DST" "$LEDGER_HELPER_DST" "$THREAT_HELPER_DST"
   sudo rm -rf /usr/local/lib/dotfiles/forensics /var/lib/dotfiles/seclog 2>/dev/null || true
@@ -5263,6 +5256,11 @@ unharden_sysctl() {
     sudo /usr/sbin/sysctl --system >/dev/null 2>&1 || true
     ok "removed ${dst}"
   fi
+  if [[ -f /etc/qemu/qemu-ga.conf ]] && grep -q 'Managed by dotfiles local_setup.sh harden' /etc/qemu/qemu-ga.conf 2>/dev/null; then
+    sudo rm -f /etc/qemu/qemu-ga.conf
+    sudo systemctl try-restart qemu-guest-agent.service >/dev/null 2>&1 || true
+    ok "removed /etc/qemu/qemu-ga.conf"
+  fi
 }
 
 # --- harden orchestrator ------------------------------------
@@ -5727,8 +5725,14 @@ _bsl_state_seclog() {
   if [[ -f "$LEDGER_HELPER_SRC" ]] && { [[ ! -f "$LEDGER_HELPER_DST" ]] || ! cmp -s "$LEDGER_HELPER_SRC" "$LEDGER_HELPER_DST" 2>/dev/null; }; then
     echo partial; return
   fi
-  if [[ ! -f /etc/dotfiles/collector-hashes.sha256 ]] \
-     || ! sha256sum -c --status /etc/dotfiles/collector-hashes.sha256 >/dev/null 2>&1; then
+  if [[ ! -f /etc/dotfiles/collector-hashes.sha256 ]]; then
+    echo partial; return
+  fi
+  if [[ -r /etc/dotfiles/collector-hashes.sha256 ]]; then
+    if ! sha256sum -c --status /etc/dotfiles/collector-hashes.sha256 >/dev/null 2>&1; then
+      echo partial; return
+    fi
+  elif ! sudo sha256sum -c --status /etc/dotfiles/collector-hashes.sha256 >/dev/null 2>&1; then
     echo partial; return
   fi
   if [[ ! -f /usr/local/lib/dotfiles/forensics/proc_forensics.py \
@@ -6820,19 +6824,27 @@ MENU
 ACTION_ARG=""
 ACTION_ARG2=""
 UNHARDEN_UNLOCKED=0
+_ACTION_SEEN=0
+_set_action() {
+  if (( _ACTION_SEEN )); then
+    die "Multiple actions specified ('${ACTION}' and '$1') — pass only one command."
+  fi
+  ACTION="$1"
+  _ACTION_SEEN=1
+}
 while [[ $# -gt 0 ]]; do
   case "$1" in
     setup|detect|install|deploy|terminal|validate|harden|unharden|baseline|status|ai-tools|yubikey-enroll|yubikey-enable|yubikey-disable|enroll-mok|policy-key|policy-verify|policy-disable|allowlist-ack|sudo-ack|forensic-scan|forensics-scan|security-audit|widget-diag|ebpf-status)
-      ACTION="$1" ;;
+      _set_action "$1" ;;
     --internal-unlocked)
       UNHARDEN_UNLOCKED=1 ;;
     lan-allow|usb-allow|telemetry-mode|hardened-malloc)
-      ACTION="$1"
+      _set_action "$1"
       if [[ $# -gt 1 && "$2" != -* ]]; then
         ACTION_ARG="$2"; shift
       fi ;;
     threat-intel)
-      ACTION="$1"
+      _set_action "$1"
       if [[ $# -gt 1 && "$2" != -* ]]; then
         ACTION_ARG="$2"; shift
       fi
@@ -6843,7 +6855,7 @@ while [[ $# -gt 0 ]]; do
       # Read-only inspection of ~/.config/dotfiles-local/.  Implemented
       # as a flag (not a sub-command) so it composes with --desktop=...
       # if the user wants to see what would apply for that path.
-      ACTION="show-overrides" ;;
+      _set_action "show-overrides" ;;
     --hyperv)   FORCE_VIRT="hyperv" ;;
     --vm)       FORCE_VIRT="vm" ;;
     --physical) FORCE_VIRT="physical" ;;
@@ -6893,6 +6905,25 @@ NO_SUDO=0 ;;
   esac
   shift
 done
+
+# Validate final parsed action against EUID==0 & sudo requirements.
+_READONLY_CLI=0
+case "$ACTION" in
+  show-overrides|detect|status|policy-verify|ebpf-status|security-audit|widget-diag)
+    _READONLY_CLI=1 ;;
+  hardened-malloc|telemetry-mode)
+    [[ "${ACTION_ARG:-status}" == "status" ]] && _READONLY_CLI=1 ;;
+  threat-intel)
+    [[ "${ACTION_ARG:-status}" == "status" || "${ACTION_ARG:-}" == "lookup" ]] && _READONLY_CLI=1 ;;
+esac
+if (( ! _READONLY_CLI )); then
+  if [[ $EUID -eq 0 ]]; then
+    die "Run as a regular user — sudo will be invoked where needed."
+  fi
+  if (( ! NO_SUDO )); then
+    command -v sudo >/dev/null 2>&1 || die "sudo not installed."
+  fi
+fi
 
 # Validate desktop selection — fail fast before any apt/sudo work.
 # Empty is allowed here: it means "not pinned on the CLI", and gets
@@ -7005,15 +7036,12 @@ case "$ACTION" in
           || die "Invalid IP or CIDR: ${ACTION_ARG2}"
         if [[ -x "$THREAT_HELPER_DST" || -f /etc/dotfiles-hardened ]] && (( ! NO_SUDO )); then
           _ti_dst="/var/lib/dotfiles/threat-intel/local-${_ti_sub}.conf"
-          _ti_cmd="install -d -m 0755 -o root -g root /var/lib/dotfiles/threat-intel && touch '${_ti_dst}' && chmod 0600 '${_ti_dst}' && chown root:root '${_ti_dst}' && (grep -qxF '${_norm_cidr}' '${_ti_dst}' || printf '%s\n' '${_norm_cidr}' >> '${_ti_dst}')"
+          _ti_script='set -euo pipefail; cidr="$1"; dst="$2"; helper="$3"; install -d -m 0755 -o root -g root /var/lib/dotfiles/threat-intel; touch "$dst"; chmod 0600 "$dst"; chown root:root "$dst"; grep -qxF "$cidr" "$dst" || printf "%s\n" "$cidr" >> "$dst"; if [[ -x "$helper" ]]; then "$helper" --quiet || true; fi'
           if [[ -f /etc/dotfiles-hardened && -x "${SCRIPTS_DIR}/policy-auth.sh" ]]; then
-            "${SCRIPTS_DIR}/policy-auth.sh" gate "threat-${_ti_sub}" -- sudo bash -c "$_ti_cmd"
+            "${SCRIPTS_DIR}/policy-auth.sh" gate "threat-${_ti_sub}" -- sudo bash -c "$_ti_script" _ "$_norm_cidr" "$_ti_dst" "$THREAT_HELPER_DST"
           else
             ensure_sudo
-            sudo bash -c "$_ti_cmd"
-          fi
-          if [[ -x "$THREAT_HELPER_DST" ]]; then
-            sudo "$THREAT_HELPER_DST" --quiet || true
+            sudo bash -c "$_ti_script" _ "$_norm_cidr" "$_ti_dst" "$THREAT_HELPER_DST"
           fi
           ok "threat-intel ${_ti_sub}: added ${_norm_cidr} → ${_ti_dst} and refreshed index"
         else
@@ -7071,7 +7099,7 @@ case "$ACTION" in
     echo "newest cell: ${_newest_c:-none} ($([[ -n "$_newest_c" ]] && stat -c '%y' "$_newest_c" 2>/dev/null || echo n/a))"
     _ck_dir="${HOME}/.config/conky"
     [[ -f "${_ck_dir}/proc_forensics.py" ]] || _ck_dir="${DOTFILES_DIR}/conky"
-    /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc - "$_ck_dir" <<'PYEOF'
+    DOTFILES_NO_EBPF_SOCKET=1 /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc - "$_ck_dir" <<'PYEOF'
 import json, os, stat, sys, time
 sys.path.insert(0, sys.argv[1])
 import proc_forensics as pf

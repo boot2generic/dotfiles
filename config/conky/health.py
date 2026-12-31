@@ -1948,9 +1948,9 @@ def _get_net_defense_probe(state_dir: str | None = None) -> dict:
 
 
 _SYS_PRELOAD_RE = re.compile(
-    r"^lib(?:gamemodeauto|mangohud|asan|tsan|ubsan|fakeroot[-a-z0-9]*)\.so(?:\.[0-9]+)*$"
+    r"^lib(?:gamemodeauto|mangohud|asan|tsan|ubsan|fakeroot[-a-z0-9]*|hardened_malloc(?:-light)?)\.so(?:\.[0-9]+)*$"
 )
-_SYS_LIB_PREFIXES = ("/usr/lib/", "/lib/", "/usr/lib64/", "/usr/lib32/")
+_SYS_LIB_PREFIXES = ("/usr/lib/", "/lib/", "/usr/lib64/", "/usr/lib32/", "/usr/local/lib/")
 
 
 def _ld_library_path_segments(env_raw: bytes) -> list[str]:
@@ -3233,13 +3233,14 @@ def check_egress_guard(state_dir: str | None = None) -> dict:
 
 
 # ── 31b. Offline-passphrase Ed25519 Policy Seal verification ──
-# Exact canonical 16-entry list (sorted lexicographically; MUST match
+# Exact canonical 18-entry list (sorted lexicographically; MUST match
 # scripts/policy-auth.sh and critfile-hashes).
 _SEALED_POLICY_FILES = (
     "/etc/apparmor.d/dotfiles-sandboxed-viewers",
     "/etc/audit/rules.d/dotfiles.rules",
     "/etc/dotfiles/allowlist-anchor.state",
     "/etc/dotfiles/collector-hashes.sha256",
+    "/etc/dotfiles/ebpf-guard.env",
     "/etc/dotfiles/trusted-lan.conf",
     "/etc/dotfiles/u2f_keys",
     "/etc/dotfiles/usb-allowlist.conf",
@@ -3249,6 +3250,7 @@ _SEALED_POLICY_FILES = (
     "/etc/pam.d/sudo",
     "/etc/sudoers",
     "/etc/sysctl.d/90-dotfiles-hardening.conf",
+    "/etc/systemd/system/dotfiles-ebpf-guard.service",
     "/etc/usbguard/rules.conf",
     "/etc/usbguard/usbguard-daemon.conf",
     "SUDOERS_D:/etc/sudoers.d",
@@ -3470,7 +3472,22 @@ def check_ebpf_guard(
         else (_ebpf.get_status(state_dir, probe=probe) if _ebpf else (probe.get("ebpf") or {}))
     )
     now = time.time()
-    sniffs = [s for s in (data.get("sniff_attempts") or []) if isinstance(s, dict)]
+    ack_ts = 0.0
+    try:
+        ack_p = Path("/var/lib/dotfiles/ebpf-ack.ts")
+        if ack_p.is_file() and not ack_p.is_symlink():
+            st_a = ack_p.stat()
+            if st_a.st_uid == 0 and (st_a.st_mode & 0o022) == 0:
+                ack_ts = float(ack_p.read_text(encoding="utf-8", errors="ignore").strip() or 0)
+    except (OSError, ValueError):
+        ack_ts = 0.0
+
+    sniffs = [
+        s for s in (data.get("sniff_attempts") or [])
+        if isinstance(s, dict)
+        and (now - float(s.get("ts", 0) or 0)) <= 900
+        and float(s.get("ts", 0) or 0) > ack_ts
+    ]
     if sniffs:
         top = sniffs[0]
         hdr = f"SNIFF ATTEMPT: {top.get('comm', '?')}[{top.get('pid', '?')}]"
@@ -3499,10 +3516,17 @@ def check_ebpf_guard(
                     cmd="./local_setup.sh ebpf-status",
                     auto_cont=False)
 
-    susp_execs = [
-        e for e in (data.get("recent_susp_execs") or [])
-        if isinstance(e, dict) and (now - float(e.get("ts", 0) or 0)) <= 300
-    ]
+    verified_mounts = _pf.get_verified_appimage_mounts() if _pf else {}
+    susp_execs = []
+    for e in (data.get("recent_susp_execs") or []):
+        if not isinstance(e, dict) or (now - float(e.get("ts", 0) or 0)) > 300:
+            continue
+        exe_p = str(e.get("exe") or "")
+        if exe_p.startswith("/tmp/.mount_") and any(
+            exe_p == mp or exe_p.startswith(mp + "/") for mp in verified_mounts
+        ):
+            continue
+        susp_execs.append(e)
     if susp_execs:
         top = susp_execs[0]
         hdr = f"ephemeral tmp exec: {top.get('comm', '?')}[{top.get('pid', '?')}]"

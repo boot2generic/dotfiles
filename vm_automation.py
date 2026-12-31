@@ -485,7 +485,7 @@ def scp_to_vm(local_path: str, remote_path: str) -> int:
                 local_path, f"{VM_USER}@{VM_HOST}:{remote_path}"]
     cmd = _wrap_with_sshpass(argv)
     result = subprocess.run(cmd, capture_output=True, text=True,
-                            env=_ssh_env())
+                            env=_ssh_env(), timeout=120)
     if result.returncode != 0:
         print(result.stderr.strip())
     return result.returncode
@@ -497,7 +497,7 @@ def scp_from_vm(remote_path: str, local_path: str) -> int:
             f"{VM_USER}@{VM_HOST}:{remote_path}", local_path]
     cmd = _wrap_with_sshpass(argv)
     result = subprocess.run(cmd, capture_output=True, text=True,
-                            env=_ssh_env())
+                            env=_ssh_env(), timeout=120)
     if result.returncode != 0:
         print(result.stderr.strip())
     return result.returncode

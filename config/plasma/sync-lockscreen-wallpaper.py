@@ -385,12 +385,12 @@ def _kread(file_path: Path, groups: list[str], key: str) -> str:
     for g in groups:
         cmd.extend(["--group", g])
     cmd.extend(["--key", key])
-    r = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=15)
     return r.stdout.strip()
 
 
 def cmd_selftest() -> int:
-    have_kread = subprocess.run(["which", "kreadconfig6"], capture_output=True).returncode == 0
+    have_kread = subprocess.run(["which", "kreadconfig6"], capture_output=True, timeout=10).returncode == 0
     with tempfile.TemporaryDirectory(prefix="sync-lockwp-") as td:
         root = Path(td)
         cfg = root / ".config"
@@ -411,7 +411,7 @@ def cmd_selftest() -> int:
             "[Containments][2]\nlastScreen=0\nplugin=org.kde.panel\nwallpaperplugin=org.kde.image\n\n"
             "[Containments][1]\nlastScreen=0\nplugin=org.kde.plasma.folder\nwallpaperplugin=org.kde.image\n\n"
             "[Containments][1][Wallpaper][org.kde.image][General]\n"
-            "Image=file:///home/tester/Pictures/cyber.png\nFillMode=2\n",
+            "Image=file:///home/user/Pictures/cyber.png\nFillMode=2\n",
             encoding="utf-8",
         )
         assert sync_lockscreen(cfg, home_dir=root, no_reload=True) == 0
@@ -419,20 +419,20 @@ def cmd_selftest() -> int:
             assert _kread(lock_rc, ["Daemon"], "Timeout") == "15"
             assert _kread(lock_rc, ["Daemon"], "LockGrace") == "0"
             assert _kread(lock_rc, ["Greeter"], "WallpaperPlugin") == "org.kde.image"
-            assert _kread(lock_rc, ["Greeter", "Wallpaper", "org.kde.image", "General"], "Image") == "file:///home/tester/Pictures/cyber.png"
+            assert _kread(lock_rc, ["Greeter", "Wallpaper", "org.kde.image", "General"], "Image") == "file:///home/user/Pictures/cyber.png"
         print("  [PASS] single custom image synced to kscreenlockerrc (Daemon settings preserved)")
 
         # 2. Switch desktop to slideshow
         appletsrc.write_text(
             "[Containments][1]\nlastScreen=0\nplugin=org.kde.plasma.folder\nwallpaperplugin=org.kde.slideshow\n\n"
             "[Containments][1][Wallpaper][org.kde.slideshow][General]\n"
-            "SlidePaths=/home/tester/Pictures/Slides\nSlideInterval=300\nSlideshowMode=1\nFillMode=2\n",
+            "SlidePaths=/home/user/Pictures/Slides\nSlideInterval=300\nSlideshowMode=1\nFillMode=2\n",
             encoding="utf-8",
         )
         assert sync_lockscreen(cfg, home_dir=root, no_reload=True) == 0
         if have_kread:
             assert _kread(lock_rc, ["Greeter"], "WallpaperPlugin") == "org.kde.slideshow"
-            assert _kread(lock_rc, ["Greeter", "Wallpaper", "org.kde.slideshow", "General"], "SlidePaths") == "/home/tester/Pictures/Slides"
+            assert _kread(lock_rc, ["Greeter", "Wallpaper", "org.kde.slideshow", "General"], "SlidePaths") == "/home/user/Pictures/Slides"
             assert _kread(lock_rc, ["Greeter", "Wallpaper", "org.kde.slideshow", "General"], "SlideInterval") == "300"
             assert _kread(lock_rc, ["Greeter", "Wallpaper", "org.kde.slideshow", "General"], "SlideshowMode") == "1"
             assert _kread(lock_rc, ["Daemon"], "Timeout") == "15"
@@ -449,13 +449,13 @@ def cmd_selftest() -> int:
         appletsrc.write_text(
             "[Containments][1]\nlastScreen=0\nplugin=org.kde.plasma.folder\nwallpaperplugin=org.kde.image\n\n"
             "[Containments][1][Wallpaper][org.kde.image][General]\n"
-            "Image=/home/tester/Pictures/oled.png\n",
+            "Image=/home/user/Pictures/oled.png\n",
             encoding="utf-8",
         )
         assert sync_lockscreen(cfg, home_dir=root, no_reload=True) == 0
         if have_kread:
             assert _kread(lock_rc, ["Greeter"], "WallpaperPlugin") == "org.kde.image"
-            assert _kread(lock_rc, ["Greeter", "Wallpaper", "org.kde.image", "General"], "Image") == "/home/tester/Pictures/oled.png"
+            assert _kread(lock_rc, ["Greeter", "Wallpaper", "org.kde.image", "General"], "Image") == "/home/user/Pictures/oled.png"
         print("  [PASS] slideshow -> single image switch synced cleanly")
 
         # 5. Missing desktop-appletsrc preserves existing lockscreen slideshow
@@ -463,7 +463,7 @@ def cmd_selftest() -> int:
         lock_rc.write_text(
             "[Daemon]\nAutolock=true\nTimeout=15\n\n"
             "[Greeter]\nTheme=org.kde.breezedark.desktop\nWallpaperPlugin=org.kde.slideshow\n\n"
-            "[Greeter][Wallpaper][org.kde.slideshow][General]\nSlidePaths=/home/tester/Walls\n",
+            "[Greeter][Wallpaper][org.kde.slideshow][General]\nSlidePaths=/home/user/Walls\n",
             encoding="utf-8",
         )
         st3 = lock_rc.stat()
@@ -472,7 +472,7 @@ def cmd_selftest() -> int:
         assert (st3.st_ino, st3.st_mtime_ns) == (st4.st_ino, st4.st_mtime_ns)
         if have_kread:
             assert _kread(lock_rc, ["Greeter"], "WallpaperPlugin") == "org.kde.slideshow"
-            assert _kread(lock_rc, ["Greeter", "Wallpaper", "org.kde.slideshow", "General"], "SlidePaths") == "/home/tester/Walls"
+            assert _kread(lock_rc, ["Greeter", "Wallpaper", "org.kde.slideshow", "General"], "SlidePaths") == "/home/user/Walls"
         print("  [PASS] missing desktop-appletsrc preserves existing kscreenlockerrc slideshow")
 
     print("[PASS] sync-lockscreen-wallpaper.py selftest passed!")
