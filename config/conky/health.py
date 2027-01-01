@@ -1061,7 +1061,13 @@ def check_suspicious_paths() -> dict:
                             still_on_disk = st.st_uid == 0 and (st.st_mode & 0o022) == 0
                         except OSError:
                             pass
-                sev = WARN if (from_system and still_on_disk) else BAD
+                upgraded_user_bundle = bool(
+                    not (from_system and still_on_disk)
+                    and _pf
+                    and hasattr(_pf, "is_upgraded_user_vendor_bundle_exe")
+                    and _pf.is_upgraded_user_vendor_bundle_exe(exe_path, pid=pid)
+                )
+                sev = WARN if ((from_system and still_on_disk) or upgraded_user_bundle) else BAD
                 hits.append((sev, f"[{pid}] (del) {exe_path}"))
                 if len(hits) >= 8:
                     break

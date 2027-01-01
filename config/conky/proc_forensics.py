@@ -1721,10 +1721,10 @@ def _is_verified_flatpak_exe(pid: int | str | None, exe: str) -> bool:
 
 
 _DISCORD_USER_BUNDLE_RE = re.compile(
-    r"^\.config/(?:discord|discordcanary|discordptb)/app-\d+(?:\.\d+){1,3}/(?:Discord|DiscordCanary|DiscordPTB)$"
+    r"^\.config/(discord|discordcanary|discordptb)/app-\d+(?:\.\d+){1,3}/(?:Discord|DiscordCanary|DiscordPTB|chrome_crashpad_handler)$"
 )
 _SPOTIFY_LAUNCHER_BUNDLE_RE = re.compile(
-    r"^\.local/share/spotify-launcher/install/usr/share/spotify/spotify$"
+    r"^\.local/share/spotify-launcher/install/usr/share/spotify/(?:spotify|chrome_crashpad_handler)$"
 )
 _SESSION_BOUNDARY_COMMS = frozenset({
     "systemd", "init", "plasmashell", "kwin_wayland", "kwin_wayland_wr",
@@ -1858,20 +1858,29 @@ def is_verified_user_vendor_bundle_exe(
                 proc_uid = os.stat(f"/proc/{pid_i}").st_uid
         except (TypeError, ValueError, OSError):
             proc_uid = None
-    if proc_uid is None:
-        proc_uid = os.getuid()
-    if proc_uid <= 0:
-        return False
 
     if home_dir is not None:
         real_home = os.path.realpath(home_dir)
+        if not real_home or real_home == "/":
+            return False
+        if proc_uid is None:
+            try:
+                proc_uid = os.stat(real_home).st_uid
+            except OSError:
+                proc_uid = os.getuid()
+        if proc_uid < 0:
+            return False
     else:
+        if proc_uid is None:
+            proc_uid = os.getuid()
+        if proc_uid <= 0:
+            return False
         try:
             real_home = os.path.realpath(pwd.getpwuid(proc_uid).pw_dir)
         except (KeyError, OSError):
             real_home = os.path.realpath(os.path.expanduser("~"))
-    if not real_home or real_home == "/":
-        return False
+        if not real_home or real_home == "/":
+            return False
 
     # Case 3: Read-only --user Flatpak mount (/app/... -> ~/.local/share/flatpak/app/...)
     if exe.startswith("/app/"):
@@ -1923,6 +1932,126 @@ def is_verified_user_vendor_bundle_exe(
 
     if _SPOTIFY_LAUNCHER_BUNDLE_RE.match(rel):
         return os.path.isfile(os.path.join(bdir, "icudtl.dat")) or os.path.isfile(os.path.join(bdir, "libcef.so"))
+
+    return False
+
+
+def is_upgraded_user_vendor_bundle_exe(
+    deleted_clean_path: str,
+    pid: int | str | None = None,
+    *,
+    home_dir: str | None = None,
+) -> bool:
+    """True iff `deleted_clean_path` (from `/proc/<pid>/exe` ending in ` (deleted)`)
+    belongs to a canonical user-space vendor desktop bundle (Discord self-updater or
+    Debian `spotify-launcher`, including `chrome_crashpad_handler`) whose live
+    replacement bundle is currently installed and verified on disk for `proc_uid`.
+
+    Prevents upgraded Discord/Spotify crashpad helpers from firing false-positive
+    RED malware alerts while keeping unlinked/self-deleted binaries without a live
+    verified replacement (or outside canonical bundle paths) flagged as BAD."""
+    clean, _ = strip_deleted(deleted_clean_path or "")
+    if not clean or not clean.startswith("/") or ".." in clean.split("/"):
+        return False
+
+    proc_uid: int | None = None
+    if pid is not None:
+        try:
+            pid_i = int(pid)
+            if pid_i > 1:
+                proc_uid = os.stat(f"/proc/{pid_i}").st_uid
+        except (TypeError, ValueError, OSError):
+            proc_uid = None
+
+    if home_dir is not None:
+        real_home = os.path.realpath(home_dir)
+        if not real_home or real_home == "/":
+            return False
+        if proc_uid is None:
+            try:
+                proc_uid = os.stat(real_home).st_uid
+            except OSError:
+                proc_uid = os.getuid()
+        if proc_uid < 0:
+            return False
+    else:
+        if proc_uid is None:
+            proc_uid = os.getuid()
+        if proc_uid <= 0:
+            return False
+        try:
+            real_home = os.path.realpath(pwd.getpwuid(proc_uid).pw_dir)
+        except (KeyError, OSError):
+            real_home = os.path.realpath(os.path.expanduser("~"))
+        if not real_home or real_home == "/":
+            return False
+
+    rel = ""
+    if clean.startswith(real_home + "/"):
+        rel = clean[len(real_home) + 1:]
+    elif home_dir is not None:
+        abs_home = os.path.abspath(home_dir).rstrip("/")
+        if abs_home and clean.startswith(abs_home + "/"):
+            rel = clean[len(abs_home) + 1:]
+    if not rel:
+        return False
+
+    # Reject symlinks along any existing ancestor directory between leaf and real_home,
+    # and require the deepest existing ancestor to pass `_is_user_dir_chain_safe`.
+    cur = os.path.dirname(os.path.join(real_home, rel))
+    existing_anc = ""
+    seen: set[str] = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        if os.path.islink(cur):
+            return False
+        if os.path.exists(cur):
+            if not os.path.isdir(cur):
+                return False
+            existing_anc = cur
+            break
+        if cur == real_home:
+            break
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    if not existing_anc or not _is_user_dir_chain_safe(existing_anc, real_home, proc_uid):
+        return False
+
+    m_disc = _DISCORD_USER_BUNDLE_RE.match(rel)
+    if m_disc:
+        chan_dir = os.path.join(real_home, ".config", m_disc.group(1))
+        if not os.path.isdir(chan_dir) or os.path.islink(chan_dir):
+            return False
+        if not _is_user_dir_chain_safe(chan_dir, real_home, proc_uid):
+            return False
+        try:
+            entries = sorted(os.listdir(chan_dir), reverse=True)
+        except OSError:
+            return False
+        for ent in entries:
+            if not ent.startswith("app-"):
+                continue
+            app_dir = os.path.join(chan_dir, ent)
+            if not os.path.isdir(app_dir) or os.path.islink(app_dir):
+                continue
+            for main_bin in ("Discord", "DiscordCanary", "DiscordPTB"):
+                cand = os.path.join(app_dir, main_bin)
+                if os.path.isfile(cand) and is_verified_user_vendor_bundle_exe(
+                    cand, pid=pid, home_dir=home_dir
+                ):
+                    return True
+        return False
+
+    if _SPOTIFY_LAUNCHER_BUNDLE_RE.match(rel):
+        sp_main = os.path.join(
+            real_home, ".local", "share", "spotify-launcher",
+            "install", "usr", "share", "spotify", "spotify",
+        )
+        return os.path.isfile(sp_main) and is_verified_user_vendor_bundle_exe(
+            sp_main, pid=pid, home_dir=home_dir
+        )
 
     return False
 

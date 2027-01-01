@@ -92,6 +92,13 @@ else
   /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc -m unittest discover -s tests -v
 fi
 
+if [[ "$(id -u)" -ne 0 ]] && command -v unshare >/dev/null 2>&1 && unshare -r true >/dev/null 2>&1; then
+  echo
+  echo "=== 2b/3 Root-UID container parity check (unshare -r) ==="
+  unshare -r /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc tests/test_app_correlation_and_alerts.py -v
+  unshare -r /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc tests/test_ci_uid0_and_crashpad.py -v
+fi
+
 echo
 echo "=== 3/3 Shell & CLI bats suite ==="
 if command -v bats >/dev/null 2>&1; then

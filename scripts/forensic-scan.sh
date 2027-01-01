@@ -403,6 +403,13 @@ for ent in sorted(os.scandir("/proc"), key=lambda e: int(e.name) if e.name.isdig
             print(f"    tree={meta['ancestry']}  sockets={socks}")
             print(f"    cmd={meta['cmdline']}")
             continue
+        elif pf and hasattr(pf, "is_upgraded_user_vendor_bundle_exe") and pf.is_upgraded_user_vendor_bundle_exe(clean, pid=pid):
+            verdict = "UPGRADED_USER_BUNDLE_RESTART_NEEDED"
+            n_upg += 1
+            print(f"[{verdict}] pid={pid} exe={exe} (running_sha={exe_sha})")
+            print(f"    tree={meta['ancestry']}  sockets={socks}")
+            print(f"    cmd={meta['cmdline']}")
+            continue
         else:
             verdict = "SUSPICIOUS_INVESTIGATE"
             n_susp += 1
