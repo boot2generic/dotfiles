@@ -240,6 +240,8 @@ def is_private(addr: str) -> bool:
         ip = ipaddress.ip_address(bare)
     except ValueError:
         return False
+    if ip.is_multicast or (ip.version == 4 and str(ip) == "255.255.255.255"):
+        return True
     nets = _PRIVATE_NETS_V6 if ip.version == 6 else _PRIVATE_NETS_V4
     return any(ip in n for n in nets)
 
@@ -465,7 +467,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         _ebpf = None
     ebpf_data = _ebpf.get_status(state_dir) if _ebpf else {}
     if isinstance(ebpf_data, dict):
-        seen_live_remotes = {(c.get("rip"), str(c.get("rport")), c.get("proc")) for c in conns}
+        seen_live_endpoints = {(c.get("rip"), str(c.get("rport"))) for c in conns}
         for blk in (ebpf_data.get("recent_blocked") or [])[:12]:
             if not isinstance(blk, dict):
                 continue
@@ -504,15 +506,16 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             dport_s = str(int(ec.get("dport", 0) or 0))
             eproto = str(ec.get("proto") or "tcp").upper()[:3]
             ecomm = str(ec.get("comm") or "?")[:40]
-            if (dst_ip, dport_s, ecomm) in seen_live_remotes:
+            if (dst_ip, dport_s) in seen_live_endpoints:
                 continue
-            seen_live_remotes.add((dst_ip, dport_s, ecomm))
+            seen_live_endpoints.add((dst_ip, dport_s))
             frem = f"[{dst_ip}]:{dport_s}" if ":" in dst_ip else f"{dst_ip}:{dport_s}"
             conns.append({
                 "proto": eproto, "dir": "→ OUT", "lport": "ephm",
                 "raddr": short_addr(frem), "full_remote": frem,
                 "local": "eBPF", "rip": dst_ip, "rport": dport_s,
-                "proc": f"[eBPF]{ecomm}", "pid": str(ec.get("pid") or "") or None,
+                "proc": ecomm, "pid": str(ec.get("pid") or "") or None,
+                "_from_ebpf": True,
                 "sent": 0, "recv": 0, "key": f"ebpf-con:{eproto}:{frem}:{ecomm}",
             })
 
@@ -561,6 +564,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
     mounts = _pf.get_verified_appimage_mounts() if _pf else {}
     local_policy = _pf.get_local_network_policy() if _pf else None
     app_cache: dict[tuple[str, str], dict | None] = {}
+    corr_cache: dict[tuple[str, str], dict | None] = {}
     id_cache: dict[tuple[str, str], dict] = {}
     for c in conns:
         old = prev.get(c["key"])
@@ -614,28 +618,47 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
                 id_spoof = id_cache[ik]
         c["id_spoof"] = id_spoof
 
-        # Provenance-verified desktop app behavioral profiling (workstation mode
-        # only; server mode keeps 100% raw socket-by-socket visibility).
+        # Provenance-verified desktop app behavioral profiling & PID/exe correlation
+        # (workstation mode only; server mode keeps 100% raw socket-by-socket visibility).
         # Blocks `/tmp/Discord` / `/tmp/zen` masquerades, `exec -a` spoofs, and
         # `ELECTRON_RUN_AS_NODE` / `LD_PRELOAD` hijacks — those break out in RED at bucket 0.
         app_info = None
+        corr_info = None
         in_envelope = False
         anom_badge = None
         anom_reason = None
         if telemetry_mode == "workstation" and pid_s and _pf:
             ck = (str(pid_s), proc_base)
-            if ck not in app_cache:
-                app_cache[ck] = _pf.classify_desktop_app_pid(pid_s, proc_base, mounts)
-            app_info = app_cache[ck]
+            if ck not in corr_cache:
+                corr_cache[ck] = (
+                    _pf.correlate_process_app(pid_s, proc_base, mounts)
+                    if hasattr(_pf, "correlate_process_app") else None
+                )
+            corr_info = corr_cache[ck]
+            if corr_info and corr_info.get("app_info") is not None:
+                app_info = corr_info["app_info"]
+            else:
+                if ck not in app_cache:
+                    app_cache[ck] = _pf.classify_desktop_app_pid(pid_s, proc_base, mounts)
+                app_info = app_cache[ck]
             if app_info is not None:
                 in_envelope, anom_badge, anom_reason = _pf.evaluate_app_conn(
                     app_info, c["proto"], c["dir"], c["rport"], c["is_public"], c["is_lan"],
                     rip=c["rip"], local_policy=local_policy,
                 )
         c["app_info"] = app_info
+        c["corr_info"] = corr_info
         c["app_in_envelope"] = in_envelope and (id_spoof is None)
         c["app_anom_badge"] = anom_badge
         c["app_anom_reason"] = anom_reason
+        stable_exe = ""
+        if corr_info:
+            stable_exe = str(corr_info.get("backing_exe") or corr_info.get("exe") or "")
+        if not stable_exe and app_info:
+            stable_exe = str(app_info.get("exe") or "")
+        c["corr_exe"] = stable_exe
+        c["corr_root_pid"] = corr_info.get("root_pid") if corr_info else (int(pid_s) if pid_s and str(pid_s).isdigit() else None)
+
         app_group = (
             str(app_info["app"])
             if (app_info and app_info.get("status") == "verified" and in_envelope and id_spoof is None)
@@ -647,6 +670,20 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             else None
         )
         c["app_group"] = app_group
+        c["app_group_key"] = (app_group, stable_exe) if app_group else None
+        c["general_group_key"] = (
+            (str(corr_info["app"]), stable_exe)
+            if (
+                telemetry_mode == "workstation"
+                and app_group is None
+                and app_info is None
+                and corr_info is not None
+                and corr_info.get("verified")
+                and stable_exe
+                and id_spoof is None
+            )
+            else None
+        )
         c["browser_group"] = b_name
 
         # Zero-leak local IP/CIDR threat-intelligence check (Tier 1 C2/DROP/ET,
@@ -673,6 +710,8 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         if ti_hit is not None or c.get("_ebpf_blocked"):
             app_group = None
             c["app_group"] = None
+            c["app_group_key"] = None
+            c["general_group_key"] = None
 
         is_std_web_browser = bool(
             b_name and str(c["rport"]) in ("80", "443")
@@ -834,7 +873,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             c["sent"], c["recv"], c["_first_seen"],
             c["proto"].lower(), "<" if c["dir"].startswith("←") else ">",
             c["lport"], c["raddr"], c.get("full_remote", c["raddr"]),
-            c["proc"], was_alert, bool(c.get("app_group")),
+            c["proc"], was_alert, bool(c.get("app_group") or c.get("general_group_key")),
         ]
 
     # Build recently-closed trail (TTL 15s, max 6) for sockets that vanished since last poll.
@@ -1042,21 +1081,49 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         return (bucket, -c["age"])
     conns.sort(key=_sort_key)
 
+    # Count clean sockets per general verified app so multi-socket apps (>= 2
+    # sockets sharing canonical app name + verified exe path) collapse into one
+    # correlated row in workstation mode while single-socket CLI tools stay inline.
+    general_clean_counts: dict[tuple[str, str], int] = {}
+    if telemetry_mode == "workstation":
+        for c in conns:
+            gk = c.get("general_group_key")
+            if gk is None:
+                continue
+            if (
+                c.get("is_pivot_bad") or c.get("is_lan_sweep") or c.get("is_beacon")
+                or c.get("app_anom_badge") or c.get("ti_hit") or c.get("id_spoof") is not None
+                or (c["is_long"] and c["is_public"])
+            ):
+                continue
+            general_clean_counts[gk] = general_clean_counts.get(gk, 0) + 1
+
     individual: list[dict] = []
-    collapsed:  dict[str, list[dict]] = {}
+    collapsed:  dict[tuple[str, str], list[dict]] = {}
     for c in conns:
-        a_group = c.get("app_group")
+        a_key = c.get("app_group_key")
+        g_key = c.get("general_group_key")
         is_std_app = bool(c.get("_std_app_conn"))
-        should_breakout = bool(
-            c.get("is_pivot_bad") or c.get("is_lan_sweep") or c.get("is_bypass")
+        hard_breakout = bool(
+            c.get("is_pivot_bad") or c.get("is_lan_sweep")
             or c["is_beacon"] or c.get("app_anom_badge") or c.get("ti_hit")
             or c.get("id_spoof") is not None
-            or (c["is_long"] and not is_std_app)
         )
-        if telemetry_mode == "workstation" and a_group and not should_breakout:
-            collapsed.setdefault(a_group, []).append(c)
+        if telemetry_mode == "workstation" and a_key and not hard_breakout and not (c["is_long"] and not is_std_app):
+            collapsed.setdefault(a_key, []).append(c)
+            c["_folded"] = True
+        elif (
+            telemetry_mode == "workstation"
+            and g_key
+            and general_clean_counts.get(g_key, 0) >= 2
+            and not hard_breakout
+            and not (c["is_long"] and c["is_public"])
+        ):
+            collapsed.setdefault(g_key, []).append(c)
+            c["_folded"] = True
         else:
             individual.append(c)
+            c["_folded"] = False
 
     # Two display budgets from one pass (2026-09-26): the Plasma widget's
     # JSON rows get MAX_SHOW_JSON (full-screen-height widget); the i3
@@ -1102,7 +1169,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         else:
             marker, row_color = " ", ""    # inherit default (green) from caller
 
-        proc_disp = c["proc"]
+        proc_disp = f"[eBPF]{c['proc']}" if c.get("_from_ebpf") else c["proc"]
         if c.get("is_lan_sweep"):
             proc_disp = f"[SWEEP!]{proc_disp}"
         elif c.get("is_pivot_bad") or ab == "[PIVOT!]":
@@ -1190,16 +1257,16 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
     collapsed_lines: list[str] = []
     shown_collapsed_conns = 0
 
-    def _group_sort_key(item: tuple[str, list[dict]]) -> tuple[float, int, str]:
-        g_name, g_list = item
+    def _group_sort_key(item: tuple[tuple[str, str], list[dict]]) -> tuple[float, int, str, str]:
+        (g_name, g_exe), g_list = item
         bw = 0.0
         for gc in g_list:
             old_g = prev.get(gc["key"])
             if old_g:
                 bw += (max(0, gc["sent"] - old_g[0]) + max(0, gc["recv"] - old_g[1])) / dt
-        return (-bw, -len(g_list), g_name)
+        return (-bw, -len(g_list), g_name, g_exe)
 
-    for proc_base, clist in sorted(collapsed.items(), key=_group_sort_key):
+    for (proc_base, group_exe), clist in sorted(collapsed.items(), key=_group_sort_key):
         json_full  = budget_used >= MAX_SHOW_JSON
         conky_full = conky_budget_used >= MAX_SHOW
         if json_full and conky_full:
@@ -1208,11 +1275,18 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         n_pub = sum(1 for c in clist if c["is_public"])
         n_loc = n - n_pub
         n_new = sum(1 for c in clist if c["is_new"])
+        n_byp = sum(1 for c in clist if c.get("is_bypass"))
         n_hosts = len({c["rip"] for c in clist})
         ai0 = clist[0].get("app_info") or {}
         cat = str(ai0.get("category") or "app")
-        profile_lbl = str(ai0.get("profile_label") or "TLS:443")
-        exe_p = str(ai0.get("exe") or "?")
+        profile_lbl = str(ai0.get("profile_label") or "correlated")
+        exe_p = str(group_exe or ai0.get("exe") or "?")
+        prov = str(ai0.get("provenance") or "system")
+
+        pid_set = sorted({int(c["pid"]) for c in clist if c.get("pid") and str(c["pid"]).isdigit()})
+        root_pids = sorted({int(c["corr_root_pid"]) for c in clist if c.get("corr_root_pid")})
+        root_pid = root_pids[0] if root_pids else (pid_set[0] if pid_set else None)
+        n_pids = len(pid_set) if pid_set else (1 if root_pid else 0)
 
         up_tot = dn_tot = 0.0
         scored_members: list[tuple[float, float, dict, float, float]] = []
@@ -1229,8 +1303,16 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             f"{n_pub} public + {n_loc} local" if (n_pub and n_loc)
             else (f"{n_loc} local" if n_loc else f"{n_pub} public")
         )
+        verdict_str = "verified · ⚡bypass" if n_byp else ("user-bundle" if prov == "user-bundle" else "verified")
+        group_sev = "warn" if n_byp else "ok"
+        pid_summary = (
+            f"root={root_pid} · active={','.join(str(p) for p in pid_set[:8])}"
+            + (f" (+{len(pid_set) - 8})" if len(pid_set) > 8 else "")
+            if root_pid else "n/a"
+        )
         detail_lines = [
-            f"verdict: ✓ VERIFIED {proc_base} ({cat}) — real binary, clean runtime, expected {profile_lbl}",
+            f"verdict: ✓ {verdict_str.upper()} {proc_base} ({cat}) — real binary, clean runtime, {profile_lbl}",
+            f"pids:    {pid_summary}",
             f"exe:     {exe_p}",
             f"traffic: {n} socket(s) ({scope_str}) across {n_hosts} host(s)  (↑{fmt_rate(up_tot)} ↓{fmt_rate(dn_tot)})",
         ]
@@ -1240,19 +1322,22 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             if not mc["is_public"]:
                 lk = (mc.get("local_eval") or {}).get("kind") or "local"
                 loc_tag = f" [{lk}]"
+            pid_tag = f" [pid={mc['pid']}]" if mc.get("pid") else ""
+            d_arrow = "←" if mc["dir"].startswith("←") else "→"
             detail_lines.append(
-                f"  • {mc['proto'].lower():<3} :{str(mc['lport']):<5} → {frem:<24} "
-                f"↑{fmt_rate(u_r):<8} ↓{fmt_rate(d_r):<8} {fmt_age(mc['age'])}{loc_tag}"
+                f"  • {mc['proto'].lower():<3} {d_arrow} :{str(mc['lport']):<5} {frem:<24} "
+                f"↑{fmt_rate(u_r):<8} ↓{fmt_rate(d_r):<8} {fmt_age(mc['age'])}{loc_tag}{pid_tag}"
             )
         if n > 24:
-            detail_lines.append(f"  … +{n - 24} more verified {profile_lbl} socket(s)")
+            detail_lines.append(f"  … +{n - 24} more correlated {profile_lbl} socket(s)")
         detail_str = "\n".join(detail_lines)
         cmd_str = f"ss -tunap | grep -F {_shlex2.quote(str(clist[0]['proc']))}"
 
         _c_esc2 = _pf.conky_escape if (_pf and hasattr(_pf, "conky_escape")) else (lambda v: str(v).replace("\r", " ").replace("\n", " ").replace("$", "$$").replace("#", "\\#"))
         loc_part = f"  {n_loc}loc" if n_loc else ""
+        pid_part = f"  {n_pids}pids" if n_pids > 1 else (f"  pid:{root_pid}" if root_pid else "")
         line = (
-            f"  ✓ [{_c_esc2(proc_base)} ×{n}  {n_hosts}h{loc_part}  {_c_esc2(profile_lbl)}  verified"
+            f"  ✓ [{_c_esc2(proc_base)} ×{n}{pid_part}  {n_hosts}h{loc_part}  {_c_esc2(profile_lbl)}  {_c_esc2(verdict_str)}"
             f"  ↑{fmt_rate(up_tot)} ↓{fmt_rate(dn_tot)}]"
         )
         if not conky_full:
@@ -1261,6 +1346,9 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         if not json_full:
             collapsed_rows.append({
                 "proc": proc_base,
+                "root_pid": root_pid,
+                "pids": n_pids,
+                "pid_list": pid_set[:16],
                 "count": n,
                 "public": n_pub,
                 "local": n_loc,
@@ -1268,7 +1356,8 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
                 "hosts": n_hosts,
                 "category": cat,
                 "profile": profile_lbl,
-                "verdict": "verified",
+                "verdict": verdict_str,
+                "sev": group_sev,
                 "exe": exe_p,
                 "up_human": fmt_rate(up_tot),
                 "down_human": fmt_rate(dn_tot),

@@ -453,12 +453,18 @@ Column {
             spacing: 0
 
             property var _m: modelData
-            property string _key: "app:" + String(_m.proc)
+            property string _key: "app:" + String(_m.proc) + ":" + String(_m.exe ? _m.exe : "")
             property bool _hasDetail: _m.detail !== null && _m.detail !== undefined && String(_m.detail).length > 0
             property bool _open: root.expandAllApps || root.expandedKeys[_key] === true
-            property color _base: PlasmaCore.Theme.positiveTextColor
+            property color _base: _m.sev === "warn" ? PlasmaCore.Theme.neutralTextColor : PlasmaCore.Theme.positiveTextColor
+            property string _pidStr: (
+                (_m.pids !== undefined && _m.pids !== null && _m.pids > 1)
+                ? " · " + String(_m.pids) + "pids"
+                : (_m.root_pid !== undefined && _m.root_pid !== null ? " · pid " + String(_m.root_pid) : "")
+            )
             property string _metaStr: (
-                (_m.hosts !== undefined && _m.hosts !== null ? " · " + _m.hosts + "h" : "")
+                _pidStr
+                + (_m.hosts !== undefined && _m.hosts !== null ? " · " + _m.hosts + "h" : "")
                 + (_m.local !== undefined && _m.local !== null && _m.local > 0 ? " · " + _m.local + " local" : "")
                 + (_m.profile ? " · " + String(_m.profile) : "")
                 + (_m.verdict ? " · " + String(_m.verdict) : "")

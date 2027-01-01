@@ -14,6 +14,7 @@ import ipaddress
 import json
 import lzma
 import os
+import pwd
 import re
 import stat
 import subprocess
@@ -1389,14 +1390,18 @@ def classify_appimage_squashfuse_memfd(
             return None
         a0_child_raw, _ = _read_argv0_and_argv(pid_i)
         _a0c_tok, a0c_base = _normalize_argv0_prog(a0_child_raw)
+        if a0c_base and (_is_interpreter_exe(a0c_base) or a0c_base in _STANDALONE_NET_CLIS):
+            return None
         cur = pid_i
         seen_p: set[int] = {pid_i}
-        for _ in range(3):
+        for _ in range(8):
             st_cp = _read_stat_comm_ppid(cur)
             if not st_cp or st_cp[1] <= 1 or st_cp[1] in seen_p:
                 break
             cur = st_cp[1]
             seen_p.add(cur)
+            if st_cp[0].lower() in _SESSION_BOUNDARY_COMMS:
+                break
             try:
                 if os.stat(f"/proc/{cur}").st_uid != my_uid:
                     break
@@ -1404,17 +1409,7 @@ def classify_appimage_squashfuse_memfd(
                 break
             p_res = classify_desktop_app_pid(cur, "", mounts)
             if p_res and p_res.get("status") == "verified":
-                p_exe_base = str(p_res.get("actual_exe") or "").lower().removesuffix(".appimage")
-                p_app = str(p_res.get("app") or "").lower()
-                a0c_stem = a0c_base.removesuffix(".appimage") if a0c_base else ""
-                a0c_prof = DESKTOP_APP_PROFILES.get(a0c_base) or DESKTOP_APP_PROFILES.get(a0c_stem)
-                if (
-                    not a0c_base
-                    or _names_compatible(a0c_stem, p_exe_base)
-                    or (a0c_prof is not None and a0c_prof[0] == p_app)
-                ):
-                    return p_res
-                return None
+                return p_res
         return None
     except OSError:
         return None
@@ -1725,6 +1720,213 @@ def _is_verified_flatpak_exe(pid: int | str | None, exe: str) -> bool:
     return is_root_owned_immutable_bin(host_cand)
 
 
+_DISCORD_USER_BUNDLE_RE = re.compile(
+    r"^\.config/(?:discord|discordcanary|discordptb)/app-\d+(?:\.\d+){1,3}/(?:Discord|DiscordCanary|DiscordPTB)$"
+)
+_SPOTIFY_LAUNCHER_BUNDLE_RE = re.compile(
+    r"^\.local/share/spotify-launcher/install/usr/share/spotify/spotify$"
+)
+_SESSION_BOUNDARY_COMMS = frozenset({
+    "systemd", "init", "plasmashell", "kwin_wayland", "kwin_wayland_wr",
+    "kwin_x11", "kded6", "kded5", "ksmserver", "startplasma-way", "startplasma-x11",
+    "i3", "sway", "sddm", "sddm-helper", "lightdm", "dbus-daemon", "dbus-broker",
+    "dbus-broker-lau", "zsh", "bash", "sh", "dash", "fish", "tmux", "tmux: server",
+    "alacritty", "konsole", "kitty", "wezterm-gui", "herdr", "sshd", "sshd-session",
+    "su", "sudo", "login", "xwayland", "xorg",
+})
+_STANDALONE_NET_CLIS = frozenset({
+    "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat",
+    "socat", "telnet", "ftp", "lftp", "openssl", "dig", "nslookup", "host",
+    "ping", "ping6", "traceroute", "mtr", "nmap", "masscan", "aria2c",
+    "http", "xh", "websocat", "grpcurl",
+})
+
+
+def _resolve_user_flatpak_ro_host_path(
+    pid_i: int,
+    container_path: str,
+    real_home: str,
+) -> str | None:
+    """Resolve a read-only (`ro`) `/app/...` mount backed by `<home>/.local/share/flatpak/app/...`."""
+    if pid_i <= 1 or not container_path.startswith("/app/") or ".." in container_path.split("/"):
+        return None
+    flatpak_root = os.path.join(real_home, ".local", "share", "flatpak", "app")
+    if not os.path.isdir(flatpak_root):
+        return None
+    best_mp = ""
+    best_root = ""
+    best_ro = False
+    try:
+        with open(f"/proc/{pid_i}/mountinfo", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                if " - " not in ln:
+                    continue
+                left = ln.split(" - ", 1)[0].split()
+                if len(left) < 6:
+                    continue
+                mroot = _unescape_mountinfo(left[3])
+                mp = _unescape_mountinfo(left[4]).rstrip("/") or "/"
+                if mp != "/app" and not mp.startswith("/app/"):
+                    continue
+                if container_path == mp or container_path.startswith(mp + "/"):
+                    if len(mp) > len(best_mp):
+                        best_mp = mp
+                        best_root = mroot
+                        best_ro = "ro" in left[5].split(",")
+    except OSError:
+        return None
+    if not best_mp or not best_ro or not best_root:
+        return None
+    subvol = _get_host_root_subvol()
+    norm_root = best_root
+    if subvol and norm_root.startswith(subvol + "/"):
+        norm_root = norm_root[len(subvol):]
+    rel = container_path[len(best_mp):].lstrip("/")
+    cands: list[str] = []
+    if norm_root.startswith(flatpak_root + "/"):
+        cands.append(os.path.join(norm_root, rel) if rel else norm_root)
+    elif "/.local/share/flatpak/app/" in norm_root:
+        suffix = norm_root.split("/.local/share/flatpak/app/", 1)[1]
+        base_c = os.path.join(flatpak_root, suffix)
+        cands.append(os.path.join(base_c, rel) if rel else base_c)
+    for cand in cands:
+        try:
+            rc = os.path.realpath(cand)
+        except OSError:
+            continue
+        if rc.startswith(flatpak_root + "/") and os.path.isfile(rc):
+            return rc
+    return None
+
+
+def _is_user_dir_chain_safe(path_s: str, real_home: str, proc_uid: int) -> bool:
+    """Verify every directory from `path_s` up to `real_home` is owned by `proc_uid` or root
+    and is NOT world-writable."""
+    try:
+        cur = os.path.realpath(path_s)
+        rhome = os.path.realpath(real_home)
+    except OSError:
+        return False
+    if cur != rhome and not cur.startswith(rhome + "/"):
+        return False
+    seen: set[str] = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        try:
+            st = os.stat(cur)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if st.st_uid not in (proc_uid, 0) or (st.st_mode & 0o002) != 0:
+            return False
+        if cur == rhome:
+            return True
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return False
+
+
+def is_verified_user_vendor_bundle_exe(
+    exe: str,
+    pid: int | str | None = None,
+    *,
+    home_dir: str | None = None,
+) -> bool:
+    """Verify canonical user-space vendor desktop application bundles that
+    legitimately live under `$HOME` on Debian/Linux (never `/tmp`, `/var/tmp`,
+    `/dev/shm`, `~/Downloads`, scripts, or world-writable locations):
+      1. Discord official self-updater (`~/.config/discord*/app-<ver>/Discord*`)
+         with sibling Electron bundle files (`icudtl.dat` + `resources`/`libffmpeg.so`).
+      2. Debian `spotify-launcher` (`~/.local/share/spotify-launcher/install/usr/share/spotify/spotify`)
+         with sibling CEF bundle files (`icudtl.dat` or `libcef.so`).
+      3. Kernel-inode-verified read-only `--user` Flatpak mounts (`/app/...` →
+         `~/.local/share/flatpak/app/...`)."""
+    if not exe or exe == "?" or exe.endswith("(deleted)"):
+        return False
+    if home_dir is None and exe.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/")):
+        return False
+
+    proc_uid: int | None = None
+    pid_i = 0
+    if pid is not None:
+        try:
+            pid_i = int(pid)
+            if pid_i > 1:
+                proc_uid = os.stat(f"/proc/{pid_i}").st_uid
+        except (TypeError, ValueError, OSError):
+            proc_uid = None
+    if proc_uid is None:
+        proc_uid = os.getuid()
+    if proc_uid <= 0:
+        return False
+
+    if home_dir is not None:
+        real_home = os.path.realpath(home_dir)
+    else:
+        try:
+            real_home = os.path.realpath(pwd.getpwuid(proc_uid).pw_dir)
+        except (KeyError, OSError):
+            real_home = os.path.realpath(os.path.expanduser("~"))
+    if not real_home or real_home == "/":
+        return False
+
+    # Case 3: Read-only --user Flatpak mount (/app/... -> ~/.local/share/flatpak/app/...)
+    if exe.startswith("/app/"):
+        if pid_i <= 1:
+            return False
+        try:
+            est = os.stat(f"/proc/{pid_i}/exe")
+        except OSError:
+            return False
+        if not stat.S_ISREG(est.st_mode) or est.st_uid != proc_uid or (est.st_mode & 0o002) != 0:
+            return False
+        host_cand = _resolve_user_flatpak_ro_host_path(pid_i, exe, real_home)
+        if not host_cand:
+            return False
+        try:
+            hst = os.stat(host_cand)
+        except OSError:
+            return False
+        if (hst.st_dev, hst.st_ino) != (est.st_dev, est.st_ino):
+            return False
+        if hst.st_uid != proc_uid or (hst.st_mode & 0o002) != 0 or not _is_elf_file(host_cand):
+            return False
+        return _is_user_dir_chain_safe(os.path.dirname(host_cand), real_home, proc_uid)
+
+    try:
+        rp = os.path.realpath(exe)
+    except OSError:
+        return False
+    if not rp.startswith(real_home + "/"):
+        return False
+    try:
+        st = os.stat(rp)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != proc_uid or (st.st_mode & 0o002) != 0:
+        return False
+    if not _is_elf_file(rp):
+        return False
+
+    rel = os.path.relpath(rp, real_home).replace(os.sep, "/")
+    bdir = os.path.dirname(rp)
+    if not _is_user_dir_chain_safe(bdir, real_home, proc_uid):
+        return False
+
+    if _DISCORD_USER_BUNDLE_RE.match(rel):
+        has_icu = os.path.isfile(os.path.join(bdir, "icudtl.dat"))
+        has_res = os.path.isdir(os.path.join(bdir, "resources")) or os.path.isfile(os.path.join(bdir, "libffmpeg.so"))
+        return has_icu and has_res
+
+    if _SPOTIFY_LAUNCHER_BUNDLE_RE.match(rel):
+        return os.path.isfile(os.path.join(bdir, "icudtl.dat")) or os.path.isfile(os.path.join(bdir, "libcef.so"))
+
+    return False
+
+
 def is_verified_system_or_appimage_exe(
     exe: str,
     mounts: dict[str, str] | None = None,
@@ -1918,6 +2120,16 @@ def get_local_network_policy(force: bool = False) -> dict:
         except OSError:
             pass
 
+    # 3b. Mullvad WireGuard in-tunnel DNS (10.64.0.1) when wg/mullvad iface is active
+    try:
+        if os.path.isdir("/sys/class/net"):
+            for iface_n in os.listdir("/sys/class/net"):
+                if iface_n.startswith(("wg", "mullvad")):
+                    dns_ips.add(ipaddress.ip_address("10.64.0.1"))
+                    break
+    except OSError:
+        pass
+
     # 4. Root-owned non-writable /etc/dotfiles/trusted-lan.conf (`lan-allow`),
     # falling back to root net-defense-probe cache when hardened to 0600 root:root.
     tconf = Path("/etc/dotfiles/trusted-lan.conf")
@@ -1985,7 +2197,9 @@ def evaluate_local_peer(
             "rule_violation": False, "kind": "invalid",
         }
 
-    is_local = bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+    is_cgnat = bool(ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"))
+    is_mcast_bcast = bool(ip.is_multicast or (ip.version == 4 and str(ip) == "255.255.255.255"))
+    is_local = bool(ip.is_private or ip.is_loopback or ip.is_link_local or is_cgnat or is_mcast_bcast)
     if not is_local:
         return {
             "is_local": False, "known": False, "trusted_rule": False,
@@ -2006,17 +2220,20 @@ def evaluate_local_peer(
         rp = 0
     pr = str(proto or "").upper()
     is_out = str(direction or "").startswith("→") or str(direction or "") == ">"
+    is_mcast_disc = bool(is_mcast_bcast and pr == "UDP" and rp in (1900, 5353, 57621))
     is_pivot_port = (
         (pr == "TCP" and rp in EGRESS_PIVOT_TCP_PORTS)
         or (pr == "UDP" and rp in EGRESS_PIVOT_UDP_PORTS)
     )
     is_gw_service = is_gw_dns and rp in _GATEWAY_SERVICE_PORTS
     rule_violation = bool(
-        is_out and is_pivot_port and (not is_lo_ll) and (not is_trusted) and (not is_vm) and (not is_gw_service)
+        is_out and is_pivot_port and (not is_lo_ll) and (not is_trusted) and (not is_vm) and (not is_gw_service) and (not is_mcast_disc)
     )
-    known = bool((is_lo_ll or is_gw_dns or is_trusted or is_vm or is_onlink) and not rule_violation)
+    known = bool((is_lo_ll or is_gw_dns or is_trusted or is_vm or is_onlink or is_mcast_disc) and not rule_violation)
     if rule_violation:
         kind = "rule-violation"
+    elif is_mcast_disc:
+        kind = "multicast"
     elif is_trusted:
         kind = "trusted-lan"
     elif is_vm:
@@ -2047,35 +2264,42 @@ DESKTOP_APP_PROFILES: dict[str, tuple[str, str, frozenset[int], frozenset[int], 
         bname: (
             canon,
             "browser",
-            frozenset({53, 80, 443, 853, 2052, 2053, 2082, 2083, 2086, 2087, 2095, 2096, 3478, 5349, 8000, 8080, 8443, 8880}),
-            frozenset({53, 443, 853, 3478, 5349, 19302}),
-            ((32768, 65535),),
+            frozenset({
+                53, 80, 443, 853, 1935, 2052, 2053, 2082, 2083, 2086, 2087, 2095, 2096,
+                3000, 3478, 4244, 5000, 5173, 5222, 5228, 5349, 7443,
+                8000, 8008, 8080, 8081, 8088, 8443, 8448, 8880, 8888, 9000, 9443,
+            }),
+            frozenset({53, 123, 443, 853, 1900, 3478, 5349, 5353, 19302}),
+            ((1024, 65535),),
             "HTTPS/QUIC:443",
         )
         for bname, canon in BROWSER_BIN_MAP.items()
     },
     # Chat / voice clients
-    "discord": ("discord", "chat", frozenset({443}), frozenset({443, 3478, 5349, 19302}), ((50000, 65535),), "TLS/QUIC:443+VOICE"),
-    "discordcanary": ("discord", "chat", frozenset({443}), frozenset({443, 3478, 5349, 19302}), ((50000, 65535),), "TLS/QUIC:443+VOICE"),
-    "discordptb": ("discord", "chat", frozenset({443}), frozenset({443, 3478, 5349, 19302}), ((50000, 65535),), "TLS/QUIC:443+VOICE"),
-    "vesktop": ("discord", "chat", frozenset({443}), frozenset({443, 3478, 5349, 19302}), ((50000, 65535),), "TLS/QUIC:443+VOICE"),
-    "webcord": ("discord", "chat", frozenset({443}), frozenset({443, 3478, 5349, 19302}), ((50000, 65535),), "TLS/QUIC:443+VOICE"),
-    "signal-desktop": ("signal-desktop", "chat", frozenset({443, 3478, 5349}), frozenset({443, 3478, 5349, 10000, 19302}), ((50000, 65535),), "TLS/TURN:443"),
-    "signal-desktop-beta": ("signal-desktop", "chat", frozenset({443, 3478, 5349}), frozenset({443, 3478, 5349, 10000, 19302}), ((50000, 65535),), "TLS/TURN:443"),
-    "telegram-desktop": ("telegram-desktop", "chat", frozenset({443, 5222, 3478, 5349}), frozenset({443, 3478, 5349}), (), "MTProto/TLS:443"),
-    "element-desktop": ("element-desktop", "chat", frozenset({443, 3478, 5349, 8443}), frozenset({443, 3478, 5349}), (), "Matrix/TLS:443"),
-    "slack": ("slack", "chat", frozenset({443, 3478, 5349}), frozenset({443, 3478, 5349}), (), "TLS/QUIC:443"),
+    "discord": ("discord", "chat", frozenset({443, 2053, 2083, 2087, 2096, 8443}), frozenset({443, 1900, 3478, 5349, 5353, 19302}), ((1024, 65535),), "TLS/QUIC:443+VOICE"),
+    "discordcanary": ("discord", "chat", frozenset({443, 2053, 2083, 2087, 2096, 8443}), frozenset({443, 1900, 3478, 5349, 5353, 19302}), ((1024, 65535),), "TLS/QUIC:443+VOICE"),
+    "discordptb": ("discord", "chat", frozenset({443, 2053, 2083, 2087, 2096, 8443}), frozenset({443, 1900, 3478, 5349, 5353, 19302}), ((1024, 65535),), "TLS/QUIC:443+VOICE"),
+    "vesktop": ("discord", "chat", frozenset({443, 2053, 2083, 2087, 2096, 8443}), frozenset({443, 1900, 3478, 5349, 5353, 19302}), ((1024, 65535),), "TLS/QUIC:443+VOICE"),
+    "webcord": ("discord", "chat", frozenset({443, 2053, 2083, 2087, 2096, 8443}), frozenset({443, 1900, 3478, 5349, 5353, 19302}), ((1024, 65535),), "TLS/QUIC:443+VOICE"),
+    "signal": ("signal-desktop", "chat", frozenset({443, 3478, 5349, 8443}), frozenset({443, 1900, 3478, 5349, 5353, 10000, 19302}), ((1024, 65535),), "TLS/TURN:443"),
+    "signal-desktop": ("signal-desktop", "chat", frozenset({443, 3478, 5349, 8443}), frozenset({443, 1900, 3478, 5349, 5353, 10000, 19302}), ((1024, 65535),), "TLS/TURN:443"),
+    "signal-desktop-beta": ("signal-desktop", "chat", frozenset({443, 3478, 5349, 8443}), frozenset({443, 1900, 3478, 5349, 5353, 10000, 19302}), ((1024, 65535),), "TLS/TURN:443"),
+    "telegram-desktop": ("telegram-desktop", "chat", frozenset({443, 5222, 3478, 5349}), frozenset({443, 3478, 5349}), ((1024, 65535),), "MTProto/TLS:443"),
+    "element-desktop": ("element-desktop", "chat", frozenset({443, 3478, 5349, 8443}), frozenset({443, 3478, 5349}), ((1024, 65535),), "Matrix/TLS:443"),
+    "slack": ("slack", "chat", frozenset({443, 3478, 5349}), frozenset({443, 3478, 5349}), ((1024, 65535),), "TLS/QUIC:443"),
     # Mail clients
     "thunderbird": ("thunderbird", "mail", frozenset({443, 465, 587, 993, 995}), frozenset({443}), (), "IMAPS/SMTPS/TLS"),
     "thunderbird-bin": ("thunderbird", "mail", frozenset({443, 465, 587, 993, 995}), frozenset({443}), (), "IMAPS/SMTPS/TLS"),
     "aerc": ("aerc", "mail", frozenset({443, 465, 587, 993, 995}), frozenset({443}), (), "IMAPS/SMTPS/TLS"),
     "geary": ("geary", "mail", frozenset({443, 465, 587, 993, 995}), frozenset({443}), (), "IMAPS/SMTPS/TLS"),
     "evolution": ("evolution", "mail", frozenset({443, 465, 587, 993, 995}), frozenset({443}), (), "IMAPS/SMTPS/TLS"),
-    # Desktop apps / editors / media
+    # Desktop apps / editors / media / gaming
     "obsidian": ("obsidian", "app", frozenset({443}), frozenset({443}), (), "TLS:443"),
     "codium": ("codium", "app", frozenset({443}), frozenset({443}), (), "TLS:443"),
     "code": ("code", "app", frozenset({443}), frozenset({443}), (), "TLS:443"),
-    "spotify": ("spotify", "app", frozenset({443, 4070}), frozenset({443}), (), "TLS:443/AP:4070"),
+    "spotify": ("spotify", "app", frozenset({80, 443, 4070, 8009, 8080, 57621}), frozenset({443, 1900, 5353, 57621}), ((32768, 65535),), "TLS/CDN/CONNECT"),
+    "steam": ("steam", "app", frozenset({80, 443, 27015, 27016, 27017, 27018, 27019, 27020, 27021, 27022, 27023, 27024, 27025, 27030, 27031, 27036, 27037}), frozenset({443, 3478, 4380, 5353, 27015, 27031, 27036}), ((1024, 65535),), "STEAM/TLS:443"),
+    "steamwebhelper": ("steam", "app", frozenset({80, 443, 27015, 27016, 27017, 27018, 27019, 27020, 27021, 27022, 27023, 27024, 27025, 27030, 27031, 27036, 27037}), frozenset({443, 3478, 4380, 5353, 27015, 27031, 27036}), ((1024, 65535),), "STEAM/TLS:443"),
 }
 
 
@@ -2118,10 +2342,33 @@ def _is_trusted_lib_dir(
         rp = os.path.realpath(seg)
     except OSError:
         return False
+    # Allow lib dirs inside a verified user vendor bundle matching exe_clean
+    if exe_clean and is_verified_user_vendor_bundle_exe(exe_clean, pid=pid):
+        try:
+            bdir = os.path.dirname(os.path.realpath(exe_clean))
+            if rp == bdir or rp.startswith(bdir + "/"):
+                cur_b = rp
+                while cur_b and not os.path.exists(cur_b) and cur_b != bdir:
+                    cur_b = os.path.dirname(cur_b)
+                if cur_b == bdir or cur_b.startswith(bdir + "/"):
+                    st_b = os.stat(cur_b)
+                    if stat.S_ISDIR(st_b.st_mode) and (st_b.st_mode & 0o002) == 0:
+                        return True
+        except OSError:
+            pass
     if not any(rp == p or rp.startswith(p + "/") for p in _TRUSTED_LIB_DIR_PREFIXES):
         return False
+    # If an optional wrapper-script LD_LIBRARY_PATH dir does not exist (ENOENT),
+    # validate its nearest existing ancestor under _TRUSTED_LIB_DIR_PREFIXES.
+    cur = rp
+    while cur and not os.path.exists(cur):
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            return False
+        cur = nxt
+    if not any(cur == p or cur.startswith(p + "/") for p in _TRUSTED_LIB_DIR_PREFIXES):
+        return False
     try:
-        cur = rp
         seen: set[str] = set()
         while cur and cur not in seen:
             seen.add(cur)
@@ -2230,6 +2477,8 @@ def is_pid_runtime_hijacked(
             else:
                 return True
 
+    exe_b = os.path.basename(exe_clean).lower() if exe_clean else ""
+    _SHELL_EXES = {"sh", "bash", "dash", "zsh", "ksh", "ash", "csh", "tcsh"}
     for prefix in _LINKER_HIJACK_VARS:
         key = prefix[:-1]
         if key in (b"LD_PRELOAD", b"LD_LIBRARY_PATH"):
@@ -2239,6 +2488,21 @@ def is_pid_runtime_hijacked(
             continue
         if key == b"ELECTRON_RUN_AS_NODE" and val.lower() in (b"0", b"false", b"no"):
             continue
+        if key in (b"PYTHONPATH", b"PYTHONSTARTUP") and not exe_b.startswith("python"):
+            continue
+        if key == b"PERL5OPT" and not exe_b.startswith("perl"):
+            continue
+        if key == b"RUBYOPT" and not exe_b.startswith("ruby"):
+            continue
+        if key in (b"BASH_ENV", b"ENV") and exe_b not in _SHELL_EXES:
+            continue
+        if key == b"LOCPATH":
+            loc_segs = [s for s in val.decode("utf-8", "replace").split(":") if s]
+            if loc_segs and all(
+                os.path.realpath(s).startswith(("/nix/store/", "/usr/lib", "/usr/lib64", "/lib/", "/lib64/"))
+                for s in loc_segs
+            ):
+                continue
         return True
 
     # 3. Cmdline check for Electron/Chromium abuse flags on chat/mail/app
@@ -2266,7 +2530,10 @@ def is_verified_ephemeral_udp_client(
     traffic (QUIC/HTTP3, WebRTC STUN, DNS/mDNS) rather than a rogue listener."""
     if pid is None or not exe or exe == "?" or exe.endswith("(deleted)"):
         return False
-    if not is_verified_system_or_appimage_exe(exe, mounts, pid=pid):
+    if not (
+        is_verified_system_or_appimage_exe(exe, mounts, pid=pid)
+        or is_verified_user_vendor_bundle_exe(exe, pid=pid)
+    ):
         return False
     bname = os.path.basename(exe).lower()
     cat = "browser" if bname in BROWSER_BIN_MAP else "client"
@@ -2526,7 +2793,10 @@ def verify_process_identity(
     if override_verified is not None:
         exe_verified = bool(override_verified)
     else:
-        exe_verified = is_verified_system_or_appimage_exe(exe, m_map, pid=pid_i)
+        exe_verified = (
+            is_verified_system_or_appimage_exe(exe, m_map, pid=pid_i)
+            or is_verified_user_vendor_bundle_exe(exe_clean, pid=pid_i)
+        )
         if not exe_verified and was_del:
             exe_verified = (
                 any(exe_clean.startswith(p) for p in TRUSTED_SYSTEM_PREFIXES)
@@ -2721,14 +2991,18 @@ def classify_desktop_app_pid(
             return None
         a0_child_raw, _ = _read_argv0_and_argv(pid_i)
         _a0c_tok, a0c_base = _normalize_argv0_prog(a0_child_raw)
+        if a0c_base and (_is_interpreter_exe(a0c_base) or a0c_base in _STANDALONE_NET_CLIS):
+            return None
         cur = pid_i
         seen_p: set[int] = {pid_i}
-        for _ in range(3):
+        for _ in range(8):
             st_cp = _read_stat_comm_ppid(cur)
             if not st_cp or st_cp[1] <= 1 or st_cp[1] in seen_p:
                 break
             cur = st_cp[1]
             seen_p.add(cur)
+            if st_cp[0].lower() in _SESSION_BOUNDARY_COMMS:
+                break
             try:
                 if os.stat(f"/proc/{cur}").st_uid != my_uid:
                     break
@@ -2736,17 +3010,7 @@ def classify_desktop_app_pid(
                 break
             p_res = classify_desktop_app_pid(cur, "", mounts)
             if p_res and p_res.get("status") == "verified":
-                p_exe_base = str(p_res.get("actual_exe") or "").lower().removesuffix(".appimage")
-                p_app = str(p_res.get("app") or "").lower()
-                a0c_stem = a0c_base.removesuffix(".appimage") if a0c_base else ""
-                a0c_prof = DESKTOP_APP_PROFILES.get(a0c_base) or DESKTOP_APP_PROFILES.get(a0c_stem)
-                if (
-                    not a0c_base
-                    or _names_compatible(a0c_stem, p_exe_base)
-                    or (a0c_prof is not None and a0c_prof[0] == p_app)
-                ):
-                    return p_res
-                return None
+                return p_res
         return None
     except OSError:
         return None
@@ -2790,11 +3054,48 @@ def classify_desktop_app_pid(
 
     prof = exe_prof or claimed_prof
     if prof is None:
+        # Correlate helper binaries (plugin-container, chrome_crashpad_handler,
+        # utility/renderer workers) back to a verified parent desktop app when
+        # the helper itself is verified and not an interpreter or net CLI.
+        if (
+            not _is_interpreter_exe(bname)
+            and bname not in _STANDALONE_NET_CLIS
+            and (
+                is_verified_system_or_appimage_exe(exe, mounts, pid=pid_i)
+                or is_verified_user_vendor_bundle_exe(exe_clean, pid=pid_i)
+            )
+            and not is_pid_runtime_hijacked(pid_i, exe_clean, mounts, category="client")
+        ):
+            try:
+                p_uid = os.stat(f"/proc/{pid_i}").st_uid
+            except OSError:
+                p_uid = -1
+            if p_uid >= 0:
+                cur_h = pid_i
+                seen_h: set[int] = {pid_i}
+                for _ in range(6):
+                    st_h = _read_stat_comm_ppid(cur_h)
+                    if not st_h or st_h[1] <= 1 or st_h[1] in seen_h:
+                        break
+                    cur_h = st_h[1]
+                    seen_h.add(cur_h)
+                    if st_h[0].lower() in _SESSION_BOUNDARY_COMMS:
+                        break
+                    try:
+                        if os.stat(f"/proc/{cur_h}").st_uid != p_uid:
+                            break
+                    except OSError:
+                        break
+                    p_res = classify_desktop_app_pid(cur_h, "", mounts)
+                    if p_res and p_res.get("status") == "verified":
+                        return p_res
         return None
 
     canon, cat, tcp_p, udp_p, udp_r, label = prof
 
-    if not is_verified_system_or_appimage_exe(exe, mounts, pid=pid_i):
+    is_sys = is_verified_system_or_appimage_exe(exe, mounts, pid=pid_i)
+    is_ub = False if is_sys else is_verified_user_vendor_bundle_exe(exe_clean, pid=pid_i)
+    if not (is_sys or is_ub):
         return {
             "status": "unverified",
             "app": canon,
@@ -2824,6 +3125,7 @@ def classify_desktop_app_pid(
 
     return {
         "status": "verified",
+        "provenance": "system" if is_sys else "user-bundle",
         "app": canon,
         "category": cat,
         "exe": exe,
@@ -2833,6 +3135,156 @@ def classify_desktop_app_pid(
         "udp_ports": udp_p,
         "udp_ranges": udp_r,
         "reason": None,
+    }
+
+
+def correlate_process_app(
+    pid: str | int | None,
+    comm: str = "",
+    mounts: dict[str, str] | None = None,
+) -> dict | None:
+    """Correlate a socket-owning PID back to its root application identity
+    (canonical app name, root PID, stable binary/AppImage path, and verification
+    status) by walking same-UID parent processes up to session/shell boundaries."""
+    if pid is None:
+        return None
+    try:
+        pid_i = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid_i <= 1:
+        return None
+
+    m_map = mounts if mounts is not None else get_verified_appimage_mounts()
+
+    def _backing_exe(path_s: str) -> str:
+        clean, _ = strip_deleted(path_s)
+        for mp, ap in m_map.items():
+            if clean.startswith(mp + "/"):
+                return ap
+        return clean
+
+    app_info = classify_desktop_app_pid(pid_i, comm, m_map)
+    try:
+        my_uid = os.stat(f"/proc/{pid_i}").st_uid
+    except OSError:
+        my_uid = -1
+
+    if app_info is not None:
+        exe_s = str(app_info.get("exe") or "")
+        b_exe = _backing_exe(exe_s)
+        if app_info.get("status") != "verified":
+            return {
+                "app": str(app_info["app"]),
+                "root_pid": pid_i,
+                "exe": exe_s,
+                "backing_exe": b_exe,
+                "verified": False,
+                "app_info": app_info,
+            }
+        target_app = str(app_info["app"])
+        root_pid = pid_i
+        cur = pid_i
+        seen: set[int] = {pid_i}
+        for _ in range(8):
+            st_cp = _read_stat_comm_ppid(cur)
+            if not st_cp or st_cp[1] <= 1 or st_cp[1] in seen:
+                break
+            ppid = st_cp[1]
+            seen.add(ppid)
+            p_st = _read_stat_comm_ppid(ppid)
+            if not p_st or p_st[0].lower() in _SESSION_BOUNDARY_COMMS:
+                break
+            if my_uid >= 0:
+                try:
+                    if os.stat(f"/proc/{ppid}").st_uid != my_uid:
+                        break
+                except OSError:
+                    break
+            p_info = classify_desktop_app_pid(ppid, "", m_map)
+            if p_info and p_info.get("status") == "verified" and p_info.get("app") == target_app:
+                root_pid = ppid
+                cur = ppid
+            else:
+                try:
+                    p_exe, _ = strip_deleted(os.readlink(f"/proc/{ppid}/exe"))
+                    if b_exe and _backing_exe(p_exe) == b_exe:
+                        root_pid = ppid
+                        cur = ppid
+                        continue
+                except OSError:
+                    pass
+                break
+        return {
+            "app": target_app,
+            "root_pid": root_pid,
+            "exe": exe_s,
+            "backing_exe": b_exe,
+            "verified": True,
+            "app_info": app_info,
+        }
+
+    # Non-profiled process: resolve real binary and walk same-binary/same-dir ancestors
+    exe_clean = ""
+    try:
+        exe_clean, was_del = strip_deleted(os.readlink(f"/proc/{pid_i}/exe"))
+    except (OSError, PermissionError):
+        return None
+    if not exe_clean or was_del:
+        return None
+
+    b_exe = _backing_exe(exe_clean)
+    exe_dir = os.path.dirname(exe_clean)
+    exe_base = os.path.basename(b_exe or exe_clean).lower().removesuffix(".appimage")
+    root_pid = pid_i
+    cur = pid_i
+    seen_np: set[int] = {pid_i}
+    for _ in range(8):
+        st_cp = _read_stat_comm_ppid(cur)
+        if not st_cp or st_cp[1] <= 1 or st_cp[1] in seen_np:
+            break
+        ppid = st_cp[1]
+        seen_np.add(ppid)
+        p_st = _read_stat_comm_ppid(ppid)
+        if not p_st or p_st[0].lower() in _SESSION_BOUNDARY_COMMS:
+            break
+        if my_uid >= 0:
+            try:
+                if os.stat(f"/proc/{ppid}").st_uid != my_uid:
+                    break
+            except OSError:
+                break
+        try:
+            p_exe, p_del = strip_deleted(os.readlink(f"/proc/{ppid}/exe"))
+        except OSError:
+            break
+        if not p_exe or p_del:
+            break
+        p_bexe = _backing_exe(p_exe)
+        if p_bexe == b_exe or (
+            exe_dir not in ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin")
+            and os.path.dirname(p_exe) == exe_dir
+        ):
+            root_pid = ppid
+            cur = ppid
+        else:
+            break
+
+    is_ver = (
+        (
+            is_verified_system_or_appimage_exe(exe_clean, m_map, pid=root_pid)
+            or is_verified_user_vendor_bundle_exe(exe_clean, pid=root_pid)
+        )
+        and not is_pid_runtime_hijacked(root_pid, exe_clean, m_map, category="client")
+    )
+    app_name = exe_base or (comm or "").strip() or "?"
+    return {
+        "app": app_name,
+        "root_pid": root_pid,
+        "exe": exe_clean,
+        "backing_exe": b_exe,
+        "verified": is_ver,
+        "app_info": None,
     }
 
 
@@ -2893,7 +3345,11 @@ def evaluate_app_conn(
             return False, f"[PORT!:{rp}]", f"unexpected local {pr} :{rp} from {app} to {rip}"
         # Non-browser verified desktop apps (chat/mail/app): allow profile ports,
         # local DNS/mDNS/WebRTC ICE, and trusted-lan web ports.
-        if pr == "TCP" and (rp in tcp_ports or (lp["trusted_rule"] and rp in _BROWSER_LOCAL_TCP_PORTS)):
+        if pr == "TCP" and (
+            rp in tcp_ports
+            or (lp["gateway_or_dns"] and rp in _GATEWAY_SERVICE_PORTS)
+            or (lp["trusted_rule"] and rp in _BROWSER_LOCAL_TCP_PORTS)
+        ):
             return True, None, None
         if pr == "UDP" and (
             rp in udp_ports

@@ -158,16 +158,27 @@ def _resolve_exe(pid: str) -> str:
         return "?"
 
 
-def _is_system_path(exe: str, mounts: dict[str, str] | None = None, pid: str | None = None) -> bool:
+def _is_system_path(
+    exe: str,
+    mounts: dict[str, str] | None = None,
+    pid: str | None = None,
+    *,
+    allow_user_bundle: bool = False,
+) -> bool:
     """True if the exe is a live verified system binary, verified read-only
-    root-owned AppImage FUSE mount binary, or kernel-verified system Flatpak.
+    root-owned AppImage FUSE mount binary, kernel-verified system Flatpak,
+    or (in workstation mode) a verified user-space vendor bundle.
     A `(deleted)` suffix never counts."""
     if not exe or exe == "?":
         return False
     if exe.endswith("(deleted)"):
         return False
     if _pf is not None:
-        return _pf.is_verified_system_or_appimage_exe(exe, mounts, pid=pid)
+        if _pf.is_verified_system_or_appimage_exe(exe, mounts, pid=pid):
+            return True
+        if allow_user_bundle and _pf.is_verified_user_vendor_bundle_exe(exe, pid=pid):
+            return True
+        return False
     low = exe.lower()
     return any(low.startswith(s) for s in _SYSTEM_PATH_SUBSTRS)
 
@@ -232,12 +243,18 @@ def _shorten_exe(p: str) -> str:
     return "…" + p[-(_EXE_MAX - 1):]
 
 
-def _classify_listener_exe(exe: str, pid: str | None, mounts: dict[str, str]) -> str:
+def _classify_listener_exe(
+    exe: str,
+    pid: str | None,
+    mounts: dict[str, str],
+    *,
+    allow_user_bundle: bool = False,
+) -> str:
     """Classify a listener's executable provenance & runtime integrity.
 
     Returns:
-      - `"ok"`       — verified system/root-AppImage binary with clean runtime
-                       (or `"?"` when unprivileged without sudo).
+      - `"ok"`       — verified system/root-AppImage/user-vendor-bundle binary
+                       with clean runtime (or `"?"` when unprivileged without sudo).
       - `"upgraded"` — `(deleted)` binary under TRUSTED_SYSTEM_PREFIXES whose
                        root-owned immutable replacement still exists on disk
                        (benign post-apt/unattended-upgrades restart needed).
@@ -255,7 +272,7 @@ def _classify_listener_exe(exe: str, pid: str | None, mounts: dict[str, str]) ->
             ):
                 return "upgraded"
         return "bad"
-    if not _is_system_path(exe, mounts, pid=pid):
+    if not _is_system_path(exe, mounts, pid=pid, allow_user_bundle=allow_user_bundle):
         return "bad"
     if _pf is not None and pid is not None:
         bname = os.path.basename(exe).lower()
@@ -290,8 +307,10 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> list[dict]
         if _pf else (mode or "workstation")
     )
 
+    allow_ub = telemetry_mode == "workstation"
+
     def _is_suspect(exe: str, pid: str | None = None) -> bool:
-        return _classify_listener_exe(exe, pid, mounts) == "bad"
+        return _classify_listener_exe(exe, pid, mounts, allow_user_bundle=allow_ub) == "bad"
 
     # In workstation mode, drop ephemeral UDP client UNCONN sockets
     # (32768..60999: HTTP/3 QUIC, WebRTC STUN/ICE, DNS/mDNS, notification
@@ -312,7 +331,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> list[dict]
                     continue
                 if pid is not None and _pf.is_verified_ephemeral_udp_client(pid, exe, mounts):
                     continue
-                if _classify_listener_exe(exe, pid, mounts) == "upgraded":
+                if _classify_listener_exe(exe, pid, mounts, allow_user_bundle=allow_ub) == "upgraded":
                     continue
             filtered_udp[port] = entry
         udp = filtered_udp
@@ -402,7 +421,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> list[dict]
                  and (seen.get(key, baseline_set_at) > baseline_set_at)
 
         exe_deleted = exe.endswith("(deleted)")
-        exe_cls = _classify_listener_exe(exe, pid, mounts)
+        exe_cls = _classify_listener_exe(exe, pid, mounts, allow_user_bundle=allow_ub)
         id_chk = _pf.verify_process_identity(pid, proc, mounts) if (_pf and pid) else {"ok": True}
         id_spoofed = not id_chk.get("ok", True)
         exe_suspect = (exe_cls == "bad") or id_spoofed

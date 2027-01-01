@@ -861,14 +861,19 @@ def _build_sections(doc: dict, col_w: int, show_all_health: bool) -> tuple[list[
             cmd=r.get("cmd"),
         ))
     for idx, col_r in enumerate((conn.get("collapsed") or [])[:12]):
+        pids_s = (
+            f" · {col_r['pids']}pids" if (col_r.get("pids") or 0) > 1
+            else (f" · pid {col_r['root_pid']}" if col_r.get("root_pid") else "")
+        )
         hosts_s = f" · {col_r['hosts']}h" if col_r.get("hosts") is not None else ""
         prof_s = f" · {col_r['profile']}" if col_r.get("profile") else ""
         verd_s = f" · {col_r['verdict']}" if col_r.get("verdict") else ""
+        col_sev = "yellow" if col_r.get("sev") == "warn" else "green"
         c_rows.append(_Row(
-            f"✓ [{col_r.get('proc')} ×{col_r.get('count')}{hosts_s}{prof_s}{verd_s}  "
+            f"✓ [{col_r.get('proc')} ×{col_r.get('count')}{pids_s}{hosts_s}{prof_s}{verd_s}  "
             f"↑{col_r.get('up_human')} ↓{col_r.get('down_human')}]",
-            "green",
-            key=f"app:{idx}:{col_r.get('proc')}",
+            col_sev,
+            key=f"app:{idx}:{col_r.get('proc')}:{col_r.get('exe', '')}",
             section="CONNECTIONS",
             detail=col_r.get("detail"),
             cmd=col_r.get("cmd"),

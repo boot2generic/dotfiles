@@ -196,9 +196,14 @@ def _strip_port(raddr: str) -> str:
 
 
 def _update_events_and_notify(panel_dir: str, doc: dict, now: float) -> list[dict]:
-    """Maintain 90-second transient alert latch + rate-limited KDE notifications."""
+    """Maintain 90-second in-widget transient alert latch with per-process dedup.
+
+    Desktop popup notifications (`notify-send`) are disabled by default so the
+    Security Panel only updates inside the widget itself without popping up
+    over real desktop notifications (messages, downloads, music, etc.).
+    Set DOTFILES_ENABLE_OSD_NOTIFY=1 explicitly to re-enable OSD toasts."""
     af = os.path.join(panel_dir, "alert_state.json")
-    st: dict = {"active": {}, "recent": [], "notify_ts": {}, "last_osd_ts": 0.0}
+    st: dict = {"active": {}, "recent": [], "notify_ts": {}, "recent_ts": {}, "last_osd_ts": 0.0}
     try:
         with open(af, encoding="utf-8") as f:
             loaded = json.load(f)
@@ -210,6 +215,7 @@ def _update_events_and_notify(panel_dir: str, doc: dict, now: float) -> list[dic
     prev_active: dict = st.get("active") if isinstance(st.get("active"), dict) else {}
     recent: list[dict] = st.get("recent") if isinstance(st.get("recent"), list) else []
     notify_ts: dict = st.get("notify_ts") if isinstance(st.get("notify_ts"), dict) else {}
+    recent_ts: dict = st.get("recent_ts") if isinstance(st.get("recent_ts"), dict) else {}
     last_osd_ts: float = float(st.get("last_osd_ts", 0.0) or 0.0)
 
     is_hardened = (
@@ -272,21 +278,40 @@ def _update_events_and_notify(panel_dir: str, doc: dict, now: float) -> list[dic
                     True,
                 )
 
+    conn_groups: dict[str, dict] = {}
     for c in (doc.get("connections") or {}).get("rows") or []:
         proc = str(c.get("proc", ""))
-        is_ti = "[TI:" in proc
+        is_ti = "[TI:" in proc or "[BLOCKED:eBPF!]" in proc
         is_high_conn = (
             "[PIVOT!]" in proc or "[SWEEP!]" in proc
             or "[HIJACK!]" in proc or "[UNVERIFIED!]" in proc
+            or "[FAKE!]" in proc or "[SPOOF" in proc or "[MEMFD!]" in proc
         )
         if is_high_conn or is_ti or c.get("marker") == "⏱":
-            rhost = _strip_port(str(c.get("raddr", "")))
-            tier1_ti = is_ti and c.get("sev") == "bad"
-            cur_active[f"conn:{rhost}:{proc}"] = (
-                c.get("sev", "bad"),
-                f"CONN {proc} → {c.get('raddr')}",
-                tier1_ti or (is_high_conn and is_hardened),
-            )
+            sev_c = str(c.get("sev", "bad"))
+            tier1_ti = is_ti and sev_c == "bad"
+            grp = conn_groups.get(proc)
+            if grp is None:
+                conn_groups[proc] = {
+                    "sev": sev_c,
+                    "first_raddr": str(c.get("raddr", "?")),
+                    "count": 1,
+                    "osd": tier1_ti or (is_high_conn and is_hardened),
+                }
+            else:
+                grp["count"] += 1
+                if sev_c == "bad":
+                    grp["sev"] = "bad"
+                if tier1_ti or (is_high_conn and is_hardened):
+                    grp["osd"] = True
+
+    for proc, grp in conn_groups.items():
+        extra_n = f" (+{grp['count'] - 1} more)" if grp["count"] > 1 else ""
+        cur_active[f"conn:{proc}"] = (
+            grp["sev"],
+            f"CONN {proc} → {grp['first_raddr']}{extra_n}",
+            grp["osd"],
+        )
 
     for lr in (doc.get("listening") or {}).get("rows") or []:
         if lr.get("sev") == "bad":
@@ -306,14 +331,18 @@ def _update_events_and_notify(panel_dir: str, doc: dict, now: float) -> list[dic
             )
 
     allow_notify = (
-        os.environ.get("DOTFILES_NO_NOTIFY") != "1"
+        os.environ.get("DOTFILES_ENABLE_OSD_NOTIFY") == "1"
+        and os.environ.get("DOTFILES_NO_NOTIFY") != "1"
         and os.environ.get("SECURITYPANEL_ONCE") != "1"
     )
     t_str = time.strftime("%H:%M:%S", time.localtime(now))
     osd_msgs: list[tuple[str, str]] = []
     for k, (sev, msg, should_osd) in cur_active.items():
         if k not in prev_active:
-            recent.insert(0, {"ts": now, "time": t_str, "sev": sev, "text": msg[:200]})
+            if (now - float(recent_ts.get(k, 0))) >= 120.0:
+                recent = [e for e in recent if not (isinstance(e, dict) and e.get("key") == k)]
+                recent.insert(0, {"key": k, "ts": now, "time": t_str, "sev": sev, "text": msg[:200]})
+                recent_ts[k] = now
             if allow_notify and should_osd and (now - float(notify_ts.get(k, 0))) >= 300.0:
                 osd_msgs.append((k, msg))
 
@@ -328,12 +357,14 @@ def _update_events_and_notify(panel_dir: str, doc: dict, now: float) -> list[dic
 
     recent = [e for e in recent if isinstance(e, dict) and (now - float(e.get("ts", 0))) <= 90.0][:5]
     notify_ts = {k: ts for k, ts in notify_ts.items() if (now - float(ts)) < 3600.0}
+    recent_ts = {k: ts for k, ts in recent_ts.items() if (now - float(ts)) < 3600.0}
 
     try:
         _atomic_write(af, json.dumps({
             "active": {k: v[0] for k, v in cur_active.items()},
             "recent": recent,
             "notify_ts": notify_ts,
+            "recent_ts": recent_ts,
             "last_osd_ts": last_osd_ts,
         }))
     except OSError:
