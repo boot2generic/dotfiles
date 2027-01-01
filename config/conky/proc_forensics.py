@@ -3518,6 +3518,137 @@ def classify_browser_pid(
     return None
 
 
+_PROVIDER_CIDRS_V4: tuple[tuple[ipaddress.IPv4Network, str], ...] = (
+    # Local / RFC1918 / CGNAT-Tailscale
+    (ipaddress.IPv4Network("100.64.0.0/10"), "CGNAT/Tailscale"),
+    (ipaddress.IPv4Network("127.0.0.0/8"), "Loopback"),
+    (ipaddress.IPv4Network("10.0.0.0/8"), "LAN/RFC1918"),
+    (ipaddress.IPv4Network("172.16.0.0/12"), "LAN/RFC1918"),
+    (ipaddress.IPv4Network("192.168.0.0/16"), "LAN/RFC1918"),
+    (ipaddress.IPv4Network("169.254.0.0/16"), "Link-Local"),
+    # DNS / Privacy VPN
+    (ipaddress.IPv4Network("9.9.9.0/24"), "Quad9-DNS"),
+    (ipaddress.IPv4Network("149.112.112.0/24"), "Quad9-DNS"),
+    (ipaddress.IPv4Network("1.1.1.0/24"), "Cloudflare-DNS"),
+    (ipaddress.IPv4Network("1.0.0.0/24"), "Cloudflare-DNS"),
+    (ipaddress.IPv4Network("193.138.218.0/24"), "Mullvad"),
+    (ipaddress.IPv4Network("185.213.154.0/24"), "Mullvad"),
+    (ipaddress.IPv4Network("198.54.128.0/20"), "Mullvad"),
+    # Discord Voice / Edge (Cloudflare Spectrum / Discord Media)
+    (ipaddress.IPv4Network("162.159.128.0/20"), "Discord-Edge"),
+    # GitHub
+    (ipaddress.IPv4Network("140.82.112.0/20"), "GitHub"),
+    (ipaddress.IPv4Network("185.199.108.0/22"), "GitHub-Pages"),
+    (ipaddress.IPv4Network("192.30.252.0/22"), "GitHub"),
+    (ipaddress.IPv4Network("20.205.243.0/24"), "GitHub"),
+    # Cloudflare
+    (ipaddress.IPv4Network("104.16.0.0/12"), "Cloudflare"),
+    (ipaddress.IPv4Network("172.64.0.0/13"), "Cloudflare"),
+    (ipaddress.IPv4Network("162.158.0.0/15"), "Cloudflare"),
+    (ipaddress.IPv4Network("188.114.96.0/20"), "Cloudflare"),
+    (ipaddress.IPv4Network("198.41.128.0/17"), "Cloudflare"),
+    # Fastly
+    (ipaddress.IPv4Network("151.101.0.0/16"), "Fastly"),
+    (ipaddress.IPv4Network("199.232.0.0/16"), "Fastly"),
+    # Akamai
+    (ipaddress.IPv4Network("23.0.0.0/12"), "Akamai"),
+    (ipaddress.IPv4Network("23.32.0.0/11"), "Akamai"),
+    (ipaddress.IPv4Network("23.192.0.0/11"), "Akamai"),
+    (ipaddress.IPv4Network("104.64.0.0/10"), "Akamai"),
+    (ipaddress.IPv4Network("184.24.0.0/13"), "Akamai"),
+    # Google / GCP
+    (ipaddress.IPv4Network("8.8.8.0/24"), "Google-DNS"),
+    (ipaddress.IPv4Network("8.8.4.0/24"), "Google-DNS"),
+    (ipaddress.IPv4Network("34.0.0.0/9"), "Google-Cloud"),
+    (ipaddress.IPv4Network("35.184.0.0/13"), "Google-Cloud"),
+    (ipaddress.IPv4Network("142.250.0.0/15"), "Google"),
+    (ipaddress.IPv4Network("172.217.0.0/16"), "Google"),
+    (ipaddress.IPv4Network("216.58.192.0/19"), "Google"),
+    # AWS
+    (ipaddress.IPv4Network("3.0.0.0/9"), "AWS"),
+    (ipaddress.IPv4Network("13.32.0.0/15"), "AWS-CloudFront"),
+    (ipaddress.IPv4Network("18.128.0.0/9"), "AWS"),
+    (ipaddress.IPv4Network("52.0.0.0/10"), "AWS"),
+    (ipaddress.IPv4Network("54.64.0.0/10"), "AWS"),
+    (ipaddress.IPv4Network("54.144.0.0/12"), "AWS"),
+    (ipaddress.IPv4Network("54.160.0.0/11"), "AWS"),
+    (ipaddress.IPv4Network("54.192.0.0/12"), "AWS-CloudFront"),
+)
+
+_PROVIDER_CIDRS_V6: tuple[tuple[ipaddress.IPv6Network, str], ...] = (
+    (ipaddress.IPv6Network("::1/128"), "Loopback"),
+    (ipaddress.IPv6Network("fe80::/10"), "Link-Local"),
+    (ipaddress.IPv6Network("fc00::/7"), "LAN/ULA"),
+    (ipaddress.IPv6Network("2606:4700::/32"), "Cloudflare"),
+    (ipaddress.IPv6Network("2620:fe::/48"), "Quad9-DNS"),
+    (ipaddress.IPv6Network("2a04:4e40::/32"), "Fastly"),
+    (ipaddress.IPv6Network("2a00:1450::/32"), "Google"),
+    (ipaddress.IPv6Network("2607:f8b0::/32"), "Google"),
+    (ipaddress.IPv6Network("2600:1f00::/24"), "AWS"),
+    (ipaddress.IPv6Network("2600:9000::/28"), "AWS-CloudFront"),
+)
+
+_HOSTS_CACHE: tuple[float, dict[str, str]] | None = None
+
+
+def _load_etc_hosts() -> dict[str, str]:
+    """Read local `/etc/hosts` without issuing any network or DNS packets."""
+    global _HOSTS_CACHE
+    now = time.monotonic()
+    if _HOSTS_CACHE is not None and (now - _HOSTS_CACHE[0]) < 60.0:
+        return _HOSTS_CACHE[1]
+    mapping: dict[str, str] = {}
+    try:
+        with open("/etc/hosts", encoding="utf-8", errors="ignore") as hf:
+            for ln in hf:
+                ln = ln.split("#", 1)[0].strip()
+                if not ln:
+                    continue
+                parts = ln.split()
+                if len(parts) < 2:
+                    continue
+                try:
+                    ip_norm = str(ipaddress.ip_address(parts[0]))
+                except ValueError:
+                    continue
+                if ip_norm not in mapping:
+                    mapping[ip_norm] = parts[1][:40]
+    except OSError:
+        pass
+    _HOSTS_CACHE = (now, mapping)
+    return mapping
+
+
+def classify_remote_endpoint(ip_str: str) -> str | None:
+    """Zero-packet passive ASN/provider & `/etc/hosts` tagger for remote IPs.
+    Never performs DNS lookups or sends any packets."""
+    bare = re.sub(r"^::ffff:", "", str(ip_str or "")).strip("[]").split("%", 1)[0]
+    if not bare:
+        return None
+    try:
+        ip = ipaddress.ip_address(bare)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    hosts = _load_etc_hosts()
+    host_alias = hosts.get(str(ip))
+    provider: str | None = None
+    if ip.version == 4:
+        for net, label in _PROVIDER_CIDRS_V4:
+            if ip in net:
+                provider = label
+                break
+    else:
+        for net, label in _PROVIDER_CIDRS_V6:
+            if ip in net:
+                provider = label
+                break
+    if host_alias and provider:
+        return f"{host_alias} ({provider})"
+    return host_alias or provider
+
+
 def conky_escape(val: object) -> str:
     """Sanitize arbitrary untrusted telemetry strings before printing them into
     Conky `${execpi}` stdout so `${exec ...}`, `${pre_exec ...}`, `${lua ...}`,

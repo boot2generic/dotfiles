@@ -1,0 +1,3 @@
+// Managed by dotfiles — refresh dpkg-verified SUID and /boot security baselines
+// automatically after apt installs or upgrades (never baselines unowned binaries).
+DPkg::Post-Invoke { "if [ -x /usr/local/lib/dotfiles/apt-post-invoke-sync ]; then /usr/local/lib/dotfiles/apt-post-invoke-sync --quiet || true; fi"; };

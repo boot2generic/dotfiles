@@ -21,7 +21,7 @@
 #   - Optional `--no-net` (`--unshare-net`) for 100% offline document parsing.
 #
 # Usage:
-#   sbx [--no-net|--allow-net] [--ro-home|--rw-home] [--profile=cli|doc|browser] [--allow-x11] [--allow-audio] [--allow-git-hooks] [--allow-write PATH] [--] <cmd> [args...]
+#   sbx [--ai] [--no-net|--allow-net] [--ro-home|--rw-home] [--profile=cli|doc|browser|ai] [--allow-x11] [--allow-audio] [--allow-git-hooks] [--allow-write PATH] [--] <cmd> [args...]
 #   sbx --selftest
 set -euo pipefail
 
@@ -32,12 +32,14 @@ ALLOW_X11=0
 ALLOW_AUDIO=0
 ALLOW_GIT_HOOKS=0
 HARDENED_MALLOC=0
+AI_MODE=0
 PROFILE="cli"
 ALLOW_WRITES=()
 RO_FILES=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --ai)              AI_MODE=1; PROFILE="ai"; shift ;;
     --no-net)          NO_NET=1; shift ;;
     --allow-net)       NO_NET=0; ALLOW_NET_EXPLICIT=1; shift ;;
     --ro-home)         RW_HOME=0; shift ;;
@@ -46,7 +48,7 @@ while [[ $# -gt 0 ]]; do
     --allow-audio)     ALLOW_AUDIO=1; shift ;;
     --allow-git-hooks) ALLOW_GIT_HOOKS=1; shift ;;
     --hardened-malloc) HARDENED_MALLOC=1; shift ;;
-    --profile=*)       PROFILE="${1#--profile=}"; shift ;;
+    --profile=*)       PROFILE="${1#--profile=}"; [[ "$PROFILE" == "ai" ]] && AI_MODE=1; shift ;;
     --allow-write)     ALLOW_WRITES+=("${2:-}"); shift 2 ;;
     --ro-file)         RO_FILES+=("${2:-}"); shift 2 ;;
     --selftest)
@@ -500,7 +502,6 @@ RO_PERSIST_DIRS=(
   "$HOME/.config/plasma-workspace"
   "$HOME/.config/plasma-workspace/env"
   "$HOME/.config/plasma-workspace/shutdown"
-  "$HOME/.config/conky"
   "$HOME/.local/bin"
   "$HOME/.local/share/applications"
   "$HOME/.local/share/dotfiles"
@@ -517,7 +518,9 @@ MASK_DIRS=(
   "$HOME/.config/gopass"
   "$HOME/.config/keepassxc"
   "$HOME/.config/gh"
+  "$HOME/.config/gcloud"
   "$HOME/.config/Signal"
+  "$HOME/.config/conky"
   "$HOME/.config/claude"
   "$HOME/.config/antigravity-cli"
   "$HOME/.config/dotfiles"
@@ -696,7 +699,6 @@ _validate_allow_write() {
   fi
 }
 
-PWD_BOUND_RW=0
 declare -A _RW_ROOT_SET=()
 if [[ "$PROFILE" != "doc" ]] && ! _is_protected_write_path "$CUR_PWD"; then
   # Check $HOME and $HOME_REAL BEFORE /mnt/*|/srv/*|/media/* so a $HOME (or
@@ -708,19 +710,16 @@ if [[ "$PROFILE" != "doc" ]] && ! _is_protected_write_path "$CUR_PWD"; then
     rel="${CUR_PWD#"$_HOME_CLEAN"/}"
     if [[ -n "$rel" && "$rel" != .* ]]; then
       _RW_ROOT_SET["${CUR_PWD%/}"]=1
-      PWD_BOUND_RW=1
     fi
   elif [[ "$CUR_PWD" == "$_HOME_REAL_CLEAN"/* ]]; then
     rel="${CUR_PWD#"$_HOME_REAL_CLEAN"/}"
     if [[ -n "$rel" && "$rel" != .* ]]; then
       _RW_ROOT_SET["${CUR_PWD%/}"]=1
-      PWD_BOUND_RW=1
     fi
   else
     case "$CUR_PWD" in
       /mnt/*|/srv/*|/media/*)
         _RW_ROOT_SET["${CUR_PWD%/}"]=1
-        PWD_BOUND_RW=1
         ;;
     esac
   fi
@@ -876,6 +875,22 @@ fi
 
 # Desktop sockets: NEVER expose ${XDG_RUNTIME_DIR}/bus (systemd-run --user escape!),
 # NEVER expose X11 unless --allow-x11, and NEVER expose PipeWire/Pulse audio unless --allow-audio.
+# Under --ai (AI agent containment), forcibly keep X11, Wayland, audio, and video
+# devices hidden and mask /run/user/$UID/dotfiles even if XDG_RUNTIME_DIR was unset.
+if (( AI_MODE )); then
+  ALLOW_X11=0
+  ALLOW_AUDIO=0
+  ARGS+=(
+    --unsetenv DISPLAY
+    --unsetenv WAYLAND_DISPLAY
+    --unsetenv XAUTHORITY
+    --unsetenv PULSE_SERVER
+    --unsetenv PIPEWIRE_REMOTE
+    --unsetenv SSH_AUTH_SOCK
+    --unsetenv GPG_AGENT_INFO
+  )
+fi
+_UID_RT="/run/user/$(id -u)"
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then
   ARGS+=(--tmpfs "$XDG_RUNTIME_DIR")
   if [[ "$PROFILE" == "doc" || "$PROFILE" == "browser" ]]; then
@@ -890,6 +905,8 @@ if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then
         && ARGS+=(--bind "${XDG_RUNTIME_DIR}/${sock}" "${XDG_RUNTIME_DIR}/${sock}")
     done
   fi
+elif [[ -d "$_UID_RT" ]]; then
+  ARGS+=(--tmpfs "$_UID_RT")
 fi
 if (( ALLOW_X11 )) && [[ -d /tmp/.X11-unix && -n "${DISPLAY:-}" ]]; then
   ARGS+=(--ro-bind /tmp/.X11-unix /tmp/.X11-unix)
@@ -1154,6 +1171,13 @@ fi
 
 if (( NO_NET )); then
   ARGS+=(--unshare-net)
+fi
+
+if (( AI_MODE )) && [[ "${DOTFILES_SBX_NO_LIMIT:-0}" != "1" ]]; then
+  _safe_run="${HOME}/.local/share/generic-standards/shared/safe-run.sh"
+  if [[ -x "$_safe_run" && -z "${SAFE_RUN_ACTIVE:-}" ]]; then
+    exec "$_safe_run" --mem "${DOTFILES_SBX_AI_MEM:-4G}" --timeout "${DOTFILES_SBX_AI_TIMEOUT:-3600}" -- bwrap "${ARGS[@]}" -- "$@"
+  fi
 fi
 
 exec bwrap "${ARGS[@]}" -- "$@"

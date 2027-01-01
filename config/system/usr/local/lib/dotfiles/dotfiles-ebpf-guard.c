@@ -90,6 +90,8 @@
 #define EV_KIND_CONNECT4  1
 #define EV_KIND_CONNECT6  2
 #define EV_KIND_EXEC      3
+#define EV_KIND_SENDMSG4  4
+#define EV_KIND_SENDMSG6  5
 
 #define MAX_RECENT_CONNS  128
 #define MAX_RECENT_BLOCKS  64
@@ -161,6 +163,8 @@ struct guard_state {
     bool     enforce;
     bool     hooks_connect4;
     bool     hooks_connect6;
+    bool     hooks_udp4;
+    bool     hooks_udp6;
     bool     hooks_exec;
     uid_t    owner_uid;
     gid_t    owner_gid;
@@ -177,6 +181,8 @@ struct guard_state {
     int      cfg_fd;
     int      prog_c4_fd;
     int      prog_c6_fd;
+    int      prog_u4_fd;
+    int      prog_u6_fd;
     int      prog_exec_fd;
     int      tp_exec_fd;
     int      cgroup_fd;
@@ -188,6 +194,7 @@ struct guard_state {
 
     uint32_t ioc_v4_count;
     uint32_t ioc_v6_count;
+    uint32_t ioc_v4_mapped_count;
     uint64_t connects_total;
     uint64_t execs_total;
     uint64_t blocked_total;
@@ -375,7 +382,7 @@ static int sys_bpf(enum bpf_cmd cmd, union bpf_attr *attr, unsigned int size) {
     INSN_RAW(0, 0, 0, 0, 0)
 
 /*
- * Build BPF_PROG_TYPE_CGROUP_SOCK_ADDR program for IPv4 connect():
+ * Build BPF_PROG_TYPE_CGROUP_SOCK_ADDR program for IPv4 connect() or udp4_sendmsg():
  *   r6 = ctx (struct bpf_sock_addr *)
  *   r7 = blocked flag (0 or 1)
  *   Stack layout:
@@ -383,196 +390,262 @@ static int sys_bpf(enum bpf_cmd cmd, union bpf_attr *attr, unsigned int size) {
  *     fp - 72 .. fp - 65: struct lpm_v4_key (8 bytes: prefixlen=32, ip4)
  *     fp - 76 .. fp - 73: uint32_t cfg_key = 0
  */
-static size_t build_connect4_prog(struct bpf_insn *out, size_t cap,
-                                  int rb_fd, int lpm_v4_fd, int cfg_fd) {
-    struct bpf_insn prog[] = {
-        /* Save ctx in r6, init blocked=0 in r7 */
-        INSN_MOV64_REG(BPF_REG_6, BPF_REG_1),
-        INSN_MOV64_IMM(BPF_REG_7, 0),
+static size_t build_sock_addr4_prog(struct bpf_insn *out, size_t cap,
+                                    int rb_fd, int lpm_v4_fd, int cfg_fd,
+                                    uint8_t ev_kind, bool skip_loopback_unblocked) {
+    size_t n = 0;
+#define EMIT(INS) do { if (n >= cap) return 0; out[n++] = (INS); } while (0)
+#define EMIT_MAP(REG, FD) do { \
+    if (n + 2 > cap) return 0; \
+    out[n++] = INSN_RAW(BPF_LD | BPF_DW | BPF_IMM, (REG), BPF_PSEUDO_MAP_FD, 0, (int32_t)(FD)); \
+    out[n++] = INSN_RAW(0, 0, 0, 0, 0); \
+} while (0)
 
-        /* Zero 64-byte event struct on stack [fp-64 .. fp-1] */
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -64, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -56, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -48, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -40, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -32, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -24, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -16, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -8,  0),
+    EMIT(INSN_MOV64_REG(BPF_REG_6, BPF_REG_1));
+    EMIT(INSN_MOV64_IMM(BPF_REG_7, 0));
 
-        /* Fill timestamp */
-        INSN_CALL(BPF_FUNC_ktime_get_ns),
-        INSN_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, ts_ns)),
+    for (int off = -64; off < 0; off += 8) {
+        EMIT(INSN_ST_MEM(BPF_DW, BPF_REG_10, (int16_t)off, 0));
+    }
 
-        /* Fill pid (upper 32 bits = tgid) */
-        INSN_CALL(BPF_FUNC_get_current_pid_tgid),
-        INSN_ALU64_IMM(BPF_RSH, BPF_REG_0, 32),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, pid)),
+    EMIT(INSN_CALL(BPF_FUNC_ktime_get_ns));
+    EMIT(INSN_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, ts_ns)));
 
-        /* Fill uid (lower 32 bits) */
-        INSN_CALL(BPF_FUNC_get_current_uid_gid),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, uid)),
+    EMIT(INSN_CALL(BPF_FUNC_get_current_pid_tgid));
+    EMIT(INSN_ALU64_IMM(BPF_RSH, BPF_REG_0, 32));
+    EMIT(INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, pid)));
 
-        /* Fill comm */
-        INSN_MOV64_REG(BPF_REG_1, BPF_REG_10),
-        INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -64 + (int32_t)offsetof(struct ebpf_event, comm)),
-        INSN_MOV64_IMM(BPF_REG_2, 16),
-        INSN_CALL(BPF_FUNC_get_current_comm),
+    EMIT(INSN_CALL(BPF_FUNC_get_current_uid_gid));
+    EMIT(INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, uid)));
 
-        /* Load user_ip4, user_port, protocol from ctx (r6) */
-        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip4)),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst)),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -68),
-        INSN_ST_MEM(BPF_W, BPF_REG_10, -72, 32),
+    EMIT(INSN_MOV64_REG(BPF_REG_1, BPF_REG_10));
+    EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -64 + (int32_t)offsetof(struct ebpf_event, comm)));
+    EMIT(INSN_MOV64_IMM(BPF_REG_2, 16));
+    EMIT(INSN_CALL(BPF_FUNC_get_current_comm));
 
-        INSN_LDX_MEM(BPF_W, BPF_REG_2, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_port)),
-        INSN_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_2, -64 + (int16_t)offsetof(struct ebpf_event, dport)),
+    EMIT(INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip4)));
+    EMIT(INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst)));
+    EMIT(INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -68));
+    EMIT(INSN_ST_MEM(BPF_W, BPF_REG_10, -72, 32));
 
-        INSN_LDX_MEM(BPF_W, BPF_REG_3, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, protocol)),
-        INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_3, -64 + (int16_t)offsetof(struct ebpf_event, proto)),
+    EMIT(INSN_LDX_MEM(BPF_W, BPF_REG_2, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_port)));
+    EMIT(INSN_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_2, -64 + (int16_t)offsetof(struct ebpf_event, dport)));
 
-        /* kind = EV_KIND_CONNECT4 */
-        INSN_ST_MEM(BPF_B, BPF_REG_10, -64 + (int16_t)offsetof(struct ebpf_event, kind), EV_KIND_CONNECT4),
+    if (ev_kind == EV_KIND_SENDMSG4) {
+        EMIT(INSN_ST_MEM(BPF_B, BPF_REG_10, -64 + (int16_t)offsetof(struct ebpf_event, proto), IPPROTO_UDP));
+    } else {
+        EMIT(INSN_LDX_MEM(BPF_W, BPF_REG_3, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, protocol)));
+        EMIT(INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_3, -64 + (int16_t)offsetof(struct ebpf_event, proto)));
+    }
+    EMIT(INSN_ST_MEM(BPF_B, BPF_REG_10, -64 + (int16_t)offsetof(struct ebpf_event, kind), ev_kind));
 
-        /* LPM trie lookup on deny_v4 */
-        INSN_LD_MAP_FD(BPF_REG_1, lpm_v4_fd),
-        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
-        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -72),
-        INSN_CALL(BPF_FUNC_map_lookup_elem),
-        /* If NULL, skip to emit (10 insns ahead) */
-        INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 10),
+    EMIT_MAP(BPF_REG_1, lpm_v4_fd);
+    EMIT(INSN_MOV64_REG(BPF_REG_2, BPF_REG_10));
+    EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -72));
+    EMIT(INSN_CALL(BPF_FUNC_map_lookup_elem));
+    size_t jmp_miss = n;
+    EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 0));
 
-        /* LPM hit: check cfg[0] enforce flag */
-        INSN_ST_MEM(BPF_W, BPF_REG_10, -76, 0),
-        INSN_LD_MAP_FD(BPF_REG_1, cfg_fd),
-        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
-        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -76),
-        INSN_CALL(BPF_FUNC_map_lookup_elem),
-        INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 3),
-        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_0, 0),
-        INSN_JMP_IMM(BPF_JEQ, BPF_REG_1, 0, 1),
-        INSN_MOV64_IMM(BPF_REG_7, 1),
+    EMIT(INSN_ST_MEM(BPF_W, BPF_REG_10, -76, 0));
+    EMIT_MAP(BPF_REG_1, cfg_fd);
+    EMIT(INSN_MOV64_REG(BPF_REG_2, BPF_REG_10));
+    EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -76));
+    EMIT(INSN_CALL(BPF_FUNC_map_lookup_elem));
+    size_t jmp_nocfg = n;
+    EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 0));
+    EMIT(INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_0, 0));
+    size_t jmp_noenf = n;
+    EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_1, 0, 0));
+    EMIT(INSN_MOV64_IMM(BPF_REG_7, 1));
 
-        /* Store blocked flag into event */
-        INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_7, -64 + (int16_t)offsetof(struct ebpf_event, blocked)),
+    out[jmp_miss].off = (int16_t)(n - jmp_miss - 1);
+    out[jmp_nocfg].off = (int16_t)(n - jmp_nocfg - 1);
+    out[jmp_noenf].off = (int16_t)(n - jmp_noenf - 1);
 
-        /* Push event into ringbuf (64-byte connect header) */
-        INSN_LD_MAP_FD(BPF_REG_1, rb_fd),
-        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
-        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -64),
-        INSN_MOV64_IMM(BPF_REG_3, (int32_t)offsetof(struct ebpf_event, filename)),
-        INSN_MOV64_IMM(BPF_REG_4, 0),
-        INSN_CALL(BPF_FUNC_ringbuf_output),
+    size_t jmp_lo_skip = 0;
+    bool has_lo_skip = false;
+    if (skip_loopback_unblocked) {
+        size_t jmp_is_blocked = n;
+        EMIT(INSN_JMP_IMM(BPF_JNE, BPF_REG_7, 0, 0));
+        EMIT(INSN_LDX_MEM(BPF_B, BPF_REG_1, BPF_REG_10, -68));
+        jmp_lo_skip = n;
+        has_lo_skip = true;
+        EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_1, 127, 0));
+        out[jmp_is_blocked].off = (int16_t)(n - jmp_is_blocked - 1);
+    }
 
-        /* Return 0 (EPERM) if r7 == 1 else 1 (allow) */
-        INSN_JMP_IMM(BPF_JEQ, BPF_REG_7, 0, 2),
-        INSN_MOV64_IMM(BPF_REG_0, 0),
-        INSN_EXIT(),
-        INSN_MOV64_IMM(BPF_REG_0, 1),
-        INSN_EXIT(),
-    };
-    size_t n = sizeof(prog) / sizeof(prog[0]);
-    if (n > cap) return 0;
-    memcpy(out, prog, sizeof(prog));
+    EMIT(INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_7, -64 + (int16_t)offsetof(struct ebpf_event, blocked)));
+
+    EMIT_MAP(BPF_REG_1, rb_fd);
+    EMIT(INSN_MOV64_REG(BPF_REG_2, BPF_REG_10));
+    EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -64));
+    EMIT(INSN_MOV64_IMM(BPF_REG_3, (int32_t)offsetof(struct ebpf_event, filename)));
+    EMIT(INSN_MOV64_IMM(BPF_REG_4, 0));
+    EMIT(INSN_CALL(BPF_FUNC_ringbuf_output));
+
+    size_t jmp_allow = n;
+    EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_7, 0, 0));
+    EMIT(INSN_MOV64_IMM(BPF_REG_0, 0));
+    EMIT(INSN_EXIT());
+
+    out[jmp_allow].off = (int16_t)(n - jmp_allow - 1);
+    if (has_lo_skip) {
+        out[jmp_lo_skip].off = (int16_t)(n - jmp_lo_skip - 1);
+    }
+    EMIT(INSN_MOV64_IMM(BPF_REG_0, 1));
+    EMIT(INSN_EXIT());
+#undef EMIT_MAP
+#undef EMIT
     return n;
 }
 
+static size_t build_connect4_prog(struct bpf_insn *out, size_t cap,
+                                  int rb_fd, int lpm_v4_fd, int cfg_fd) {
+    return build_sock_addr4_prog(out, cap, rb_fd, lpm_v4_fd, cfg_fd, EV_KIND_CONNECT4, false);
+}
+
+static size_t build_udp4_sendmsg_prog(struct bpf_insn *out, size_t cap,
+                                      int rb_fd, int lpm_v4_fd, int cfg_fd) {
+    return build_sock_addr4_prog(out, cap, rb_fd, lpm_v4_fd, cfg_fd, EV_KIND_SENDMSG4, true);
+}
+
 /*
- * Build BPF_PROG_TYPE_CGROUP_SOCK_ADDR program for IPv6 connect():
+ * Build BPF_PROG_TYPE_CGROUP_SOCK_ADDR program for IPv6 connect() or udp6_sendmsg():
  *   Stack layout:
  *     fp - 64 .. fp - 1 : struct ebpf_event (64 bytes)
  *     fp - 84 .. fp - 65: struct lpm_v6_key (20 bytes: prefixlen=128, ip6[16])
  *     fp - 88 .. fp - 85: uint32_t cfg_key = 0
  */
+static size_t build_sock_addr6_prog(struct bpf_insn *out, size_t cap,
+                                    int rb_fd, int lpm_v6_fd, int cfg_fd,
+                                    uint8_t ev_kind, bool skip_loopback_unblocked) {
+    size_t n = 0;
+#define EMIT(INS) do { if (n >= cap) return 0; out[n++] = (INS); } while (0)
+#define EMIT_MAP(REG, FD) do { \
+    if (n + 2 > cap) return 0; \
+    out[n++] = INSN_RAW(BPF_LD | BPF_DW | BPF_IMM, (REG), BPF_PSEUDO_MAP_FD, 0, (int32_t)(FD)); \
+    out[n++] = INSN_RAW(0, 0, 0, 0, 0); \
+} while (0)
+
+    EMIT(INSN_MOV64_REG(BPF_REG_6, BPF_REG_1));
+    EMIT(INSN_MOV64_IMM(BPF_REG_7, 0));
+
+    for (int off = -64; off < 0; off += 8) {
+        EMIT(INSN_ST_MEM(BPF_DW, BPF_REG_10, (int16_t)off, 0));
+    }
+
+    EMIT(INSN_CALL(BPF_FUNC_ktime_get_ns));
+    EMIT(INSN_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, ts_ns)));
+
+    EMIT(INSN_CALL(BPF_FUNC_get_current_pid_tgid));
+    EMIT(INSN_ALU64_IMM(BPF_RSH, BPF_REG_0, 32));
+    EMIT(INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, pid)));
+
+    EMIT(INSN_CALL(BPF_FUNC_get_current_uid_gid));
+    EMIT(INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, uid)));
+
+    EMIT(INSN_MOV64_REG(BPF_REG_1, BPF_REG_10));
+    EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -64 + (int32_t)offsetof(struct ebpf_event, comm)));
+    EMIT(INSN_MOV64_IMM(BPF_REG_2, 16));
+    EMIT(INSN_CALL(BPF_FUNC_get_current_comm));
+
+    EMIT(INSN_ST_MEM(BPF_W, BPF_REG_10, -84, 128));
+    for (int w = 0; w < 4; ++w) {
+        EMIT(INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6,
+                          (int16_t)(offsetof(struct bpf_sock_addr, user_ip6[0]) + (size_t)w * 4)));
+        EMIT(INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1,
+                          -64 + (int16_t)offsetof(struct ebpf_event, dst) + (int16_t)(w * 4)));
+        EMIT(INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, (int16_t)(-80 + w * 4)));
+    }
+
+    EMIT(INSN_LDX_MEM(BPF_W, BPF_REG_2, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_port)));
+    EMIT(INSN_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_2, -64 + (int16_t)offsetof(struct ebpf_event, dport)));
+
+    if (ev_kind == EV_KIND_SENDMSG6) {
+        EMIT(INSN_ST_MEM(BPF_B, BPF_REG_10, -64 + (int16_t)offsetof(struct ebpf_event, proto), IPPROTO_UDP));
+    } else {
+        EMIT(INSN_LDX_MEM(BPF_W, BPF_REG_3, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, protocol)));
+        EMIT(INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_3, -64 + (int16_t)offsetof(struct ebpf_event, proto)));
+    }
+    EMIT(INSN_ST_MEM(BPF_B, BPF_REG_10, -64 + (int16_t)offsetof(struct ebpf_event, kind), ev_kind));
+
+    EMIT_MAP(BPF_REG_1, lpm_v6_fd);
+    EMIT(INSN_MOV64_REG(BPF_REG_2, BPF_REG_10));
+    EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -84));
+    EMIT(INSN_CALL(BPF_FUNC_map_lookup_elem));
+    size_t jmp_miss = n;
+    EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 0));
+
+    EMIT(INSN_ST_MEM(BPF_W, BPF_REG_10, -88, 0));
+    EMIT_MAP(BPF_REG_1, cfg_fd);
+    EMIT(INSN_MOV64_REG(BPF_REG_2, BPF_REG_10));
+    EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -88));
+    EMIT(INSN_CALL(BPF_FUNC_map_lookup_elem));
+    size_t jmp_nocfg = n;
+    EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 0));
+    EMIT(INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_0, 0));
+    size_t jmp_noenf = n;
+    EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_1, 0, 0));
+    EMIT(INSN_MOV64_IMM(BPF_REG_7, 1));
+
+    out[jmp_miss].off = (int16_t)(n - jmp_miss - 1);
+    out[jmp_nocfg].off = (int16_t)(n - jmp_nocfg - 1);
+    out[jmp_noenf].off = (int16_t)(n - jmp_noenf - 1);
+
+    size_t jmp_lo_skip = 0;
+    bool has_lo_skip = false;
+    if (skip_loopback_unblocked) {
+        /* Skip ringbuf emission for unblocked ::1 (first 12 bytes zero & last 4 bytes == htonl(1)) */
+        size_t jmp_is_blocked = n;
+        EMIT(INSN_JMP_IMM(BPF_JNE, BPF_REG_7, 0, 0));
+        EMIT(INSN_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_10, -80));
+        size_t jmp_not_lo1 = n;
+        EMIT(INSN_JMP_IMM(BPF_JNE, BPF_REG_1, 0, 0));
+        EMIT(INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_10, -72));
+        size_t jmp_not_lo2 = n;
+        EMIT(INSN_JMP_IMM(BPF_JNE, BPF_REG_1, 0, 0));
+        EMIT(INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_10, -68));
+        jmp_lo_skip = n;
+        has_lo_skip = true;
+        EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_1, (int32_t)htonl(1U), 0));
+        out[jmp_is_blocked].off = (int16_t)(n - jmp_is_blocked - 1);
+        out[jmp_not_lo1].off = (int16_t)(n - jmp_not_lo1 - 1);
+        out[jmp_not_lo2].off = (int16_t)(n - jmp_not_lo2 - 1);
+    }
+
+    EMIT(INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_7, -64 + (int16_t)offsetof(struct ebpf_event, blocked)));
+
+    EMIT_MAP(BPF_REG_1, rb_fd);
+    EMIT(INSN_MOV64_REG(BPF_REG_2, BPF_REG_10));
+    EMIT(INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -64));
+    EMIT(INSN_MOV64_IMM(BPF_REG_3, (int32_t)offsetof(struct ebpf_event, filename)));
+    EMIT(INSN_MOV64_IMM(BPF_REG_4, 0));
+    EMIT(INSN_CALL(BPF_FUNC_ringbuf_output));
+
+    size_t jmp_allow = n;
+    EMIT(INSN_JMP_IMM(BPF_JEQ, BPF_REG_7, 0, 0));
+    EMIT(INSN_MOV64_IMM(BPF_REG_0, 0));
+    EMIT(INSN_EXIT());
+
+    out[jmp_allow].off = (int16_t)(n - jmp_allow - 1);
+    if (has_lo_skip) {
+        out[jmp_lo_skip].off = (int16_t)(n - jmp_lo_skip - 1);
+    }
+    EMIT(INSN_MOV64_IMM(BPF_REG_0, 1));
+    EMIT(INSN_EXIT());
+#undef EMIT_MAP
+#undef EMIT
+    return n;
+}
+
 static size_t build_connect6_prog(struct bpf_insn *out, size_t cap,
                                   int rb_fd, int lpm_v6_fd, int cfg_fd) {
-    struct bpf_insn prog[] = {
-        INSN_MOV64_REG(BPF_REG_6, BPF_REG_1),
-        INSN_MOV64_IMM(BPF_REG_7, 0),
+    return build_sock_addr6_prog(out, cap, rb_fd, lpm_v6_fd, cfg_fd, EV_KIND_CONNECT6, false);
+}
 
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -64, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -56, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -48, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -40, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -32, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -24, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -16, 0),
-        INSN_ST_MEM(BPF_DW, BPF_REG_10, -8,  0),
-
-        INSN_CALL(BPF_FUNC_ktime_get_ns),
-        INSN_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, ts_ns)),
-
-        INSN_CALL(BPF_FUNC_get_current_pid_tgid),
-        INSN_ALU64_IMM(BPF_RSH, BPF_REG_0, 32),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, pid)),
-
-        INSN_CALL(BPF_FUNC_get_current_uid_gid),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_0, -64 + (int16_t)offsetof(struct ebpf_event, uid)),
-
-        INSN_MOV64_REG(BPF_REG_1, BPF_REG_10),
-        INSN_ALU64_IMM(BPF_ADD, BPF_REG_1, -64 + (int32_t)offsetof(struct ebpf_event, comm)),
-        INSN_MOV64_IMM(BPF_REG_2, 16),
-        INSN_CALL(BPF_FUNC_get_current_comm),
-
-        /* Copy 4x32-bit words of user_ip6 into event.dst and lpm_v6_key.data */
-        INSN_ST_MEM(BPF_W, BPF_REG_10, -84, 128),
-        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip6[0])),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst) + 0),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -80),
-        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip6[1])),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst) + 4),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -76),
-        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip6[2])),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst) + 8),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -72),
-        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_ip6[3])),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -64 + (int16_t)offsetof(struct ebpf_event, dst) + 12),
-        INSN_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -68),
-
-        INSN_LDX_MEM(BPF_W, BPF_REG_2, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, user_port)),
-        INSN_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_2, -64 + (int16_t)offsetof(struct ebpf_event, dport)),
-
-        INSN_LDX_MEM(BPF_W, BPF_REG_3, BPF_REG_6, (int16_t)offsetof(struct bpf_sock_addr, protocol)),
-        INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_3, -64 + (int16_t)offsetof(struct ebpf_event, proto)),
-
-        INSN_ST_MEM(BPF_B, BPF_REG_10, -64 + (int16_t)offsetof(struct ebpf_event, kind), EV_KIND_CONNECT6),
-
-        /* LPM trie lookup on deny_v6 */
-        INSN_LD_MAP_FD(BPF_REG_1, lpm_v6_fd),
-        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
-        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -84),
-        INSN_CALL(BPF_FUNC_map_lookup_elem),
-        INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 10),
-
-        INSN_ST_MEM(BPF_W, BPF_REG_10, -88, 0),
-        INSN_LD_MAP_FD(BPF_REG_1, cfg_fd),
-        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
-        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -88),
-        INSN_CALL(BPF_FUNC_map_lookup_elem),
-        INSN_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 3),
-        INSN_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_0, 0),
-        INSN_JMP_IMM(BPF_JEQ, BPF_REG_1, 0, 1),
-        INSN_MOV64_IMM(BPF_REG_7, 1),
-
-        INSN_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_7, -64 + (int16_t)offsetof(struct ebpf_event, blocked)),
-
-        INSN_LD_MAP_FD(BPF_REG_1, rb_fd),
-        INSN_MOV64_REG(BPF_REG_2, BPF_REG_10),
-        INSN_ALU64_IMM(BPF_ADD, BPF_REG_2, -64),
-        INSN_MOV64_IMM(BPF_REG_3, (int32_t)offsetof(struct ebpf_event, filename)),
-        INSN_MOV64_IMM(BPF_REG_4, 0),
-        INSN_CALL(BPF_FUNC_ringbuf_output),
-
-        INSN_JMP_IMM(BPF_JEQ, BPF_REG_7, 0, 2),
-        INSN_MOV64_IMM(BPF_REG_0, 0),
-        INSN_EXIT(),
-        INSN_MOV64_IMM(BPF_REG_0, 1),
-        INSN_EXIT(),
-    };
-    size_t n = sizeof(prog) / sizeof(prog[0]);
-    if (n > cap) return 0;
-    memcpy(out, prog, sizeof(prog));
-    return n;
+static size_t build_udp6_sendmsg_prog(struct bpf_insn *out, size_t cap,
+                                      int rb_fd, int lpm_v6_fd, int cfg_fd) {
+    return build_sock_addr6_prog(out, cap, rb_fd, lpm_v6_fd, cfg_fd, EV_KIND_SENDMSG6, true);
 }
 
 /* ── Minimal /sys/kernel/btf/vmlinux parser for struct linux_binprm.filename ── */
@@ -804,10 +877,16 @@ static bool is_protected_v4(const uint8_t ip[4], uint32_t plen) {
 
 static bool is_protected_v6(const uint8_t ip[16], uint32_t plen) {
     if (plen < 16 || plen > 128) return true;
+    /* Delegate IPv4-mapped IPv6 (::ffff:a.b.c.d) to is_protected_v4 so public C2
+     * addresses mapped into dual-stack IPv6 are allowed into lpm_v6_fd while
+     * ::ffff:127.0.0.1, ::ffff:10.0.0.0/104, and ::ffff:0:0/96 remain protected. */
+    static const uint8_t v4map_pfx[12] = { 0,0,0,0, 0,0,0,0, 0,0, 0xff,0xff };
+    if (plen >= 96 && memcmp(ip, v4map_pfx, 12) == 0) {
+        return is_protected_v4(ip + 12, plen - 96);
+    }
     static const struct { const char *cidr; uint32_t plen; } prot[] = {
         {"::", 128},
         {"::1", 128},
-        {"::ffff:0:0", 96},        /* IPv4-mapped IPv6 */
         {"fc00::", 7},             /* ULA */
         {"fe80::", 10},            /* link-local */
         {"ff00::", 8},             /* multicast */
@@ -896,13 +975,75 @@ static void load_allow_file(const char *path, struct allow_list *al) {
     fclose(fp);
 }
 
-static void lpm_v4_insert(struct guard_state *st, uint32_t net_u32, uint32_t plen) {
+struct ioc_batch {
+    struct lpm_v4_key *v4;
+    size_t             n4;
+    size_t             cap4;
+    struct lpm_v6_key *v6;
+    size_t             n6;
+    size_t             cap6;
+    uint32_t           native_v6;
+    uint32_t           mapped_v4;
+};
+
+static int cmp_lpm_v4(const void *a, const void *b) {
+    return memcmp(a, b, sizeof(struct lpm_v4_key));
+}
+
+static int cmp_lpm_v6(const void *a, const void *b) {
+    return memcmp(a, b, sizeof(struct lpm_v6_key));
+}
+
+static void batch_push_v4(struct ioc_batch *b, const struct lpm_v4_key *k) {
+    if (!b || b->n4 >= MAX_IOC_ENTRIES) return;
+    if (b->n4 == b->cap4) {
+        size_t nc = b->cap4 ? b->cap4 * 2U : 256U;
+        if (nc > MAX_IOC_ENTRIES) nc = MAX_IOC_ENTRIES;
+        struct lpm_v4_key *nv = realloc(b->v4, nc * sizeof(*nv));
+        if (!nv) return;
+        b->v4 = nv;
+        b->cap4 = nc;
+    }
+    b->v4[b->n4++] = *k;
+}
+
+static void batch_push_v6(struct ioc_batch *b, const struct lpm_v6_key *k, bool is_mapped) {
+    if (!b || b->n6 >= MAX_IOC_ENTRIES) return;
+    if (b->n6 == b->cap6) {
+        size_t nc = b->cap6 ? b->cap6 * 2U : 256U;
+        if (nc > MAX_IOC_ENTRIES) nc = MAX_IOC_ENTRIES;
+        struct lpm_v6_key *nv = realloc(b->v6, nc * sizeof(*nv));
+        if (!nv) return;
+        b->v6 = nv;
+        b->cap6 = nc;
+    }
+    b->v6[b->n6++] = *k;
+    if (is_mapped) b->mapped_v4++;
+    else b->native_v6++;
+}
+
+static void lpm_v4_insert(struct guard_state *st, struct ioc_batch *batch, uint32_t net_u32, uint32_t plen) {
     uint8_t addr[4];
     u32_to_v4(net_u32, addr);
     if (is_protected_v4(addr, plen)) return;
     struct lpm_v4_key k;
     k.prefixlen = plen;
     memcpy(k.data, addr, 4);
+
+    /* Synthesize ::ffff:a.b.c.d/(96+plen) so dual-stack AF_INET6 sockets cannot
+     * bypass IPv4 Tier-1 C2 blocking via IPv4-mapped IPv6 addresses. */
+    struct lpm_v6_key km;
+    memset(&km, 0, sizeof(km));
+    km.prefixlen = 96U + plen;
+    km.data[10] = 0xffU;
+    km.data[11] = 0xffU;
+    memcpy(km.data + 12, addr, 4);
+
+    if (batch) {
+        batch_push_v4(batch, &k);
+        batch_push_v6(batch, &km, true);
+        return;
+    }
     uint32_t val = 1;
     if (st->lpm_v4_fd >= 0) {
         union bpf_attr attr;
@@ -917,33 +1058,47 @@ static void lpm_v4_insert(struct guard_state *st, uint32_t net_u32, uint32_t ple
     } else {
         st->ioc_v4_count++;
     }
+    if (st->lpm_v6_fd >= 0) {
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.map_fd = (uint32_t)st->lpm_v6_fd;
+        attr.key = (uint64_t)(uintptr_t)&km;
+        attr.value = (uint64_t)(uintptr_t)&val;
+        attr.flags = BPF_ANY;
+        if (sys_bpf(BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr)) == 0) {
+            st->ioc_v4_mapped_count++;
+        }
+    } else {
+        st->ioc_v4_mapped_count++;
+    }
 }
 
-static void add_ioc_v4_carving(struct guard_state *st, const struct allow_list *al,
+static void add_ioc_v4_carving(struct guard_state *st, struct ioc_batch *batch,
+                               const struct allow_list *al,
                                uint32_t net_u32, uint32_t plen, int depth) {
     uint32_t mask = (plen == 32) ? 0xffffffffU : (~0U << (32U - plen));
     net_u32 &= mask;
-    /* Check if fully covered by or overlapping any allow entry */
     bool partial_overlap = false;
     for (size_t i = 0; i < al->n4; ++i) {
         uint32_t a_ip = v4_to_u32(al->v4[i].data);
         uint32_t a_pl = al->v4[i].prefixlen;
         if (!v4_cidrs_overlap(net_u32, plen, a_ip, a_pl)) continue;
-        if (a_pl <= plen) return; /* entirely allowed */
+        if (a_pl <= plen) return;
         partial_overlap = true;
     }
     if (!partial_overlap) {
-        lpm_v4_insert(st, net_u32, plen);
+        lpm_v4_insert(st, batch, net_u32, plen);
         return;
     }
     if (plen >= 32 || depth >= 24) return;
     uint32_t next_pl = plen + 1;
     uint32_t half = 1U << (32U - next_pl);
-    add_ioc_v4_carving(st, al, net_u32, next_pl, depth + 1);
-    add_ioc_v4_carving(st, al, net_u32 | half, next_pl, depth + 1);
+    add_ioc_v4_carving(st, batch, al, net_u32, next_pl, depth + 1);
+    add_ioc_v4_carving(st, batch, al, net_u32 | half, next_pl, depth + 1);
 }
 
-static void add_ioc_token(struct guard_state *st, const struct allow_list *al, const char *tok) {
+static void add_ioc_token_ex(struct guard_state *st, struct ioc_batch *batch,
+                             const struct allow_list *al, const char *tok) {
     int fam = 0;
     uint32_t plen = 0;
     uint8_t addr[16];
@@ -951,7 +1106,7 @@ static void add_ioc_token(struct guard_state *st, const struct allow_list *al, c
     uint32_t val = 1;
     if (fam == AF_INET) {
         if (is_protected_v4(addr, plen)) return;
-        add_ioc_v4_carving(st, al, v4_to_u32(addr), plen, 0);
+        add_ioc_v4_carving(st, batch, al, v4_to_u32(addr), plen, 0);
     } else if (fam == AF_INET6) {
         if (is_protected_v6(addr, plen)) return;
         for (size_t i = 0; i < al->n6; ++i) {
@@ -960,6 +1115,10 @@ static void add_ioc_token(struct guard_state *st, const struct allow_list *al, c
         struct lpm_v6_key k;
         k.prefixlen = plen;
         memcpy(k.data, addr, 16);
+        if (batch) {
+            batch_push_v6(batch, &k, false);
+            return;
+        }
         if (st->lpm_v6_fd >= 0) {
             union bpf_attr attr;
             memset(&attr, 0, sizeof(attr));
@@ -976,8 +1135,26 @@ static void add_ioc_token(struct guard_state *st, const struct allow_list *al, c
     }
 }
 
-static void clear_lpm_map(int map_fd, size_t key_sz) {
+static void add_ioc_token(struct guard_state *st, const struct allow_list *al, const char *tok) {
+    add_ioc_token_ex(st, NULL, al, tok);
+}
+
+static void sync_lpm_map_hitless(int map_fd, size_t key_sz, const void *sorted_keys, size_t n_keys,
+                                 int (*cmp_fn)(const void *, const void *)) {
     if (map_fd < 0 || key_sz > 32) return;
+    /* Phase 1: insert/update all desired keys BEFORE deleting anything (0ms fail-open window) */
+    uint32_t val = 1;
+    const uint8_t *base = (const uint8_t *)sorted_keys;
+    for (size_t i = 0; i < n_keys; ++i) {
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.map_fd = (uint32_t)map_fd;
+        attr.key = (uint64_t)(uintptr_t)(base + i * key_sz);
+        attr.value = (uint64_t)(uintptr_t)&val;
+        attr.flags = BPF_ANY;
+        sys_bpf(BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr));
+    }
+    /* Phase 2: sweep only stale keys that are NOT in the newly loaded batch */
     uint8_t cur[32], nxt[32];
     bool has_cur = false;
     for (size_t iter = 0; iter < MAX_IOC_ENTRIES * 2U; ++iter) {
@@ -988,11 +1165,13 @@ static void clear_lpm_map(int map_fd, size_t key_sz) {
         attr.next_key = (uint64_t)(uintptr_t)nxt;
         int rc = sys_bpf(BPF_MAP_GET_NEXT_KEY, &attr, sizeof(attr));
         if (has_cur) {
-            union bpf_attr del;
-            memset(&del, 0, sizeof(del));
-            del.map_fd = (uint32_t)map_fd;
-            del.key = (uint64_t)(uintptr_t)cur;
-            sys_bpf(BPF_MAP_DELETE_ELEM, &del, sizeof(del));
+            if (!sorted_keys || n_keys == 0 || bsearch(cur, sorted_keys, n_keys, key_sz, cmp_fn) == NULL) {
+                union bpf_attr del;
+                memset(&del, 0, sizeof(del));
+                del.map_fd = (uint32_t)map_fd;
+                del.key = (uint64_t)(uintptr_t)cur;
+                sys_bpf(BPF_MAP_DELETE_ELEM, &del, sizeof(del));
+            }
         }
         if (rc != 0) break;
         memcpy(cur, nxt, key_sz);
@@ -1000,7 +1179,23 @@ static void clear_lpm_map(int map_fd, size_t key_sz) {
     }
 }
 
-static bool load_cidr_file_nofollow(struct guard_state *st, const struct allow_list *al, const char *path) {
+static size_t dedup_sorted_keys(void *keys, size_t n, size_t key_sz,
+                                int (*cmp_fn)(const void *, const void *)) {
+    if (!keys || n <= 1) return n;
+    qsort(keys, n, key_sz, cmp_fn);
+    uint8_t *base = (uint8_t *)keys;
+    size_t out = 1;
+    for (size_t i = 1; i < n; ++i) {
+        if (memcmp(base + (out - 1) * key_sz, base + i * key_sz, key_sz) != 0) {
+            if (out != i) memcpy(base + out * key_sz, base + i * key_sz, key_sz);
+            out++;
+        }
+    }
+    return out;
+}
+
+static bool load_cidr_file_nofollow(struct guard_state *st, struct ioc_batch *batch,
+                                    const struct allow_list *al, const char *path) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
     FILE *fp = fdopen(fd, "r");
@@ -1013,15 +1208,15 @@ static bool load_cidr_file_nofollow(struct guard_state *st, const struct allow_l
         while (*p && isspace((unsigned char)*p)) p++;
         char *e = p + strlen(p);
         while (e > p && isspace((unsigned char)e[-1])) *--e = '\0';
-        if (*p) add_ioc_token(st, al, p);
+        if (*p) add_ioc_token_ex(st, batch, al, p);
     }
     fclose(fp);
     return true;
 }
 
-static void parse_index_json_tier1(struct guard_state *st, const struct allow_list *al, const char *buf) {
-    /* 1. Determine which integer tag IDs have tier == 1 from "tags":[[key,tier,...],...] */
-    uint32_t tier1_mask = 0x0fU; /* default ids 0..3: local, feodo, drop, et_block */
+static void parse_index_json_tier1_ex(struct guard_state *st, struct ioc_batch *batch,
+                                      const struct allow_list *al, const char *buf) {
+    uint32_t tier1_mask = 0x0fU;
     const char *tags_k = strstr(buf, "\"tags\":");
     if (tags_k) {
         const char *p = strchr(tags_k + 7, '[');
@@ -1044,7 +1239,6 @@ static void parse_index_json_tier1(struct guard_state *st, const struct allow_li
         }
     }
 
-    /* 2. Parse "exact":{"<ip>":<tid>,...} */
     const char *ex_k = strstr(buf, "\"exact\":");
     if (ex_k) {
         const char *p = strchr(ex_k + 8, '{');
@@ -1064,14 +1258,13 @@ static void parse_index_json_tier1(struct guard_state *st, const struct allow_li
                     char tok[64];
                     memcpy(tok, p + 1, tlen);
                     tok[tlen] = '\0';
-                    add_ioc_token(st, al, tok);
+                    add_ioc_token_ex(st, batch, al, tok);
                 }
                 p = endp ? endp : (colon + 1);
             }
         }
     }
 
-    /* 3. Parse parallel "v4_tags":[...] / "v4_cidrs":[...] and "v6_tags":[...] / "v6_cidrs":[...] */
     static const char *const tag_keys[2] = { "\"v4_tags\":", "\"v6_tags\":" };
     static const char *const cidr_keys[2] = { "\"v4_cidrs\":", "\"v6_cidrs\":" };
     for (int f = 0; f < 2; ++f) {
@@ -1096,7 +1289,7 @@ static void parse_index_json_tier1(struct guard_state *st, const struct allow_li
                 char tok[64];
                 memcpy(tok, cp + 1, clen);
                 tok[clen] = '\0';
-                add_ioc_token(st, al, tok);
+                add_ioc_token_ex(st, batch, al, tok);
             }
             tp = tend;
             cp = cq2 + 1;
@@ -1104,39 +1297,51 @@ static void parse_index_json_tier1(struct guard_state *st, const struct allow_li
     }
 }
 
+static void parse_index_json_tier1(struct guard_state *st, const struct allow_list *al, const char *buf) {
+    parse_index_json_tier1_ex(st, NULL, al, buf);
+}
+
 /*
- * Reload Tier-1 IOCs into kernel LPM tries, evicting removed/allowlisted keys.
- * Prefers pre-subtracted tier1-ebpf.conf emitted atomically by threat_intel.py,
- * and falls back to parsing threat_intel.py's integer-tag index.json schema.
+ * Hitless IOC reload (zero fail-open window): build new v4 + v6 (including
+ * ::ffff: mapped v4) key batches in memory, insert/update all live entries
+ * FIRST, and then sweep only stale entries removed from the new policy.
  */
 static void reload_iocs(struct guard_state *st) {
     struct allow_list al;
     load_allow_file(st->local_allow_path, &al);
-    clear_lpm_map(st->lpm_v4_fd, sizeof(struct lpm_v4_key));
-    clear_lpm_map(st->lpm_v6_fd, sizeof(struct lpm_v6_key));
-    st->ioc_v4_count = 0;
-    st->ioc_v6_count = 0;
+    struct ioc_batch batch;
+    memset(&batch, 0, sizeof(batch));
 
     /* 1. local-deny.conf (always Tier-1) */
-    load_cidr_file_nofollow(st, &al, st->local_deny_path);
+    load_cidr_file_nofollow(st, &batch, &al, st->local_deny_path);
 
-    /* 2. Prefer pre-subtracted tier1-ebpf.conf when present */
-    if (st->tier1_conf_path[0] && load_cidr_file_nofollow(st, &al, st->tier1_conf_path)) {
-        return;
+    /* 2. Prefer pre-subtracted tier1-ebpf.conf when present, else index.json */
+    bool loaded_tier1 = st->tier1_conf_path[0] && load_cidr_file_nofollow(st, &batch, &al, st->tier1_conf_path);
+    if (!loaded_tier1) {
+        int fd = open(st->threat_json_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            size_t nr = 0;
+            char *buf = read_all_fd(fd, 16U * 1024U * 1024U, &nr);
+            close(fd);
+            if (buf && nr > 0) {
+                parse_index_json_tier1_ex(st, &batch, &al, buf);
+            }
+            free(buf);
+        }
     }
 
-    /* 3. Fallback: parse threat_intel.py index.json directly (integer tag IDs) */
-    int fd = open(st->threat_json_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return;
-    size_t nr = 0;
-    char *buf = read_all_fd(fd, 16U * 1024U * 1024U, &nr);
-    close(fd);
-    if (!buf || nr == 0) {
-        free(buf);
-        return;
-    }
-    parse_index_json_tier1(st, &al, buf);
-    free(buf);
+    batch.n4 = dedup_sorted_keys(batch.v4, batch.n4, sizeof(struct lpm_v4_key), cmp_lpm_v4);
+    batch.n6 = dedup_sorted_keys(batch.v6, batch.n6, sizeof(struct lpm_v6_key), cmp_lpm_v6);
+
+    sync_lpm_map_hitless(st->lpm_v4_fd, sizeof(struct lpm_v4_key), batch.v4, batch.n4, cmp_lpm_v4);
+    sync_lpm_map_hitless(st->lpm_v6_fd, sizeof(struct lpm_v6_key), batch.v6, batch.n6, cmp_lpm_v6);
+
+    st->ioc_v4_count = (uint32_t)batch.n4;
+    st->ioc_v6_count = batch.native_v6;
+    st->ioc_v4_mapped_count = batch.mapped_v4;
+
+    free(batch.v4);
+    free(batch.v6);
 }
 
 /* ── /proc peer inspection & anti-sniffing verifier ────────────────────── */
@@ -1385,7 +1590,15 @@ static bool verify_peer_client(const struct guard_state *st, const struct ucred 
         return false;
     }
 
-    /* Owner UID peer: must be /usr/bin/python3* running a SHA-256-verified collector script */
+    /* Production anti-sniffing boundary: reject ALL non-root peers via unforgeable
+     * kernel SO_PEERCRED cred->uid != 0 so uid=1000 processes can NEVER spoof
+     * /proc/<pid>/cmdline in user RAM to sniff raw eBPF telemetry. */
+    if (!st->selftest_allow_nonroot_exe) {
+        snprintf(reason_out, reason_cap, "non-root direct socket access blocked (use root net-defense-probe)");
+        return false;
+    }
+
+    /* Selftest-only non-root SHA-256 collector verification path */
     if (cred->uid == st->owner_uid) {
         if (strncmp(exe_out, "/usr/bin/python3", 16) != 0) {
             snprintf(reason_out, reason_cap, "non-python owner peer blocked");
@@ -1397,8 +1610,7 @@ static bool verify_peer_client(const struct guard_state *st, const struct ucred 
             snprintf(reason_out, reason_cap, "inline python -c or missing script");
             return false;
         }
-        if (!script_matches_collector_hashes(st->collector_hash_path, script,
-                                             !st->selftest_allow_nonroot_exe)) {
+        if (!script_matches_collector_hashes(st->collector_hash_path, script, false)) {
             snprintf(reason_out, reason_cap, "script SHA-256 not in collector-hashes.sha256");
             return false;
         }
@@ -1431,11 +1643,15 @@ static void record_sniff_attempt(struct guard_state *st, const struct ucred *cre
 
 /* ── Ringbuf event handling ────────────────────────────────────────────── */
 static bool is_suspicious_exec_path(const char *exe) {
-    if (!exe || exe[0] != '/') return false;
+    if (!exe || !exe[0]) return false;
     return strncmp(exe, "/tmp/", 5) == 0 ||
            strncmp(exe, "/dev/shm/", 9) == 0 ||
            strncmp(exe, "/var/tmp/", 9) == 0 ||
            strncmp(exe, "/run/user/", 10) == 0 ||
+           strncmp(exe, "/memfd:", 7) == 0 ||
+           strncmp(exe, "memfd:", 6) == 0 ||
+           strncmp(exe, "/dev/fd/", 8) == 0 ||
+           strncmp(exe, "/proc/self/fd/", 14) == 0 ||
            strstr(exe, " (deleted)") != NULL;
 }
 
@@ -1482,9 +1698,10 @@ static void handle_ebpf_event(struct guard_state *st, const struct ebpf_event *e
         return;
     }
 
-    if (ev->kind == EV_KIND_CONNECT4 || ev->kind == EV_KIND_CONNECT6) {
+    if (ev->kind == EV_KIND_CONNECT4 || ev->kind == EV_KIND_CONNECT6 ||
+        ev->kind == EV_KIND_SENDMSG4 || ev->kind == EV_KIND_SENDMSG6) {
         st->connects_total++;
-        int fam = (ev->kind == EV_KIND_CONNECT4) ? AF_INET : AF_INET6;
+        int fam = (ev->kind == EV_KIND_CONNECT4 || ev->kind == EV_KIND_SENDMSG4) ? AF_INET : AF_INET6;
         char dst[INET6_ADDRSTRLEN];
         if (!inet_ntop(fam, ev->dst, dst, sizeof(dst))) {
             snprintf(dst, sizeof(dst), "?");
@@ -1496,6 +1713,22 @@ static void handle_ebpf_event(struct guard_state *st, const struct ebpf_event *e
                 bool lo = true;
                 for (int i = 0; i < 15; ++i) if (ev->dst[i] != 0) lo = false;
                 if (lo && ev->dst[15] == 1) return;
+            }
+            /* Deduplicate chatty per-datagram UDP sendmsg flows within 5s */
+            if ((ev->kind == EV_KIND_SENDMSG4 || ev->kind == EV_KIND_SENDMSG6) &&
+                st->recent_conns_count > 0) {
+                size_t scan = st->recent_conns_count < 16 ? st->recent_conns_count : 16;
+                uint16_t dp = ntohs(ev->dport);
+                for (size_t i = 0; i < scan; ++i) {
+                    size_t idx = (st->recent_conns_head + MAX_RECENT_CONNS - 1 - i) % MAX_RECENT_CONNS;
+                    struct conn_rec *prev = &st->recent_conns[idx];
+                    if ((now - prev->ts) <= 5 && prev->pid == ev->pid &&
+                        prev->dport == dp && prev->proto == IPPROTO_UDP &&
+                        strcmp(prev->dst, dst) == 0) {
+                        prev->ts = now;
+                        return;
+                    }
+                }
             }
         }
         struct conn_rec rec;
@@ -1580,18 +1813,26 @@ static void send_json_status(const struct guard_state *st, int cfd) {
     char out[32768];
     size_t pos = 0;
     out[0] = '\0';
-    int hooks = (st->hooks_connect4 ? 1 : 0) + (st->hooks_connect6 ? 1 : 0) + (st->hooks_exec ? 1 : 0);
+    int hooks = (st->hooks_connect4 ? 1 : 0) + (st->hooks_connect6 ? 1 : 0) +
+                (st->hooks_udp4 ? 1 : 0) + (st->hooks_udp6 ? 1 : 0) +
+                (st->hooks_exec ? 1 : 0);
 
     buf_appendf(
         out, sizeof(out), &pos,
         "{\"active\":%s,\"enforce\":%s,\"hooks_attached\":%d,"
-        "\"ioc_v4\":%u,\"ioc_v6\":%u,"
+        "\"hooks\":{\"connect4\":%s,\"connect6\":%s,\"udp4_sendmsg\":%s,\"udp6_sendmsg\":%s,\"exec\":%s},"
+        "\"ioc_v4\":%u,\"ioc_v6\":%u,\"ioc_v4_mapped\":%u,"
         "\"connects_total\":%" PRIu64 ",\"execs_total\":%" PRIu64 ","
         "\"blocked_total\":%" PRIu64 ",\"sniff_total\":%" PRIu64 ",",
         st->active ? "true" : "false",
         st->enforce ? "true" : "false",
         hooks,
-        st->ioc_v4_count, st->ioc_v6_count,
+        st->hooks_connect4 ? "true" : "false",
+        st->hooks_connect6 ? "true" : "false",
+        st->hooks_udp4 ? "true" : "false",
+        st->hooks_udp6 ? "true" : "false",
+        st->hooks_exec ? "true" : "false",
+        st->ioc_v4_count, st->ioc_v6_count, st->ioc_v4_mapped_count,
         st->connects_total, st->execs_total,
         st->blocked_total, st->sniff_total
     );
@@ -1671,6 +1912,55 @@ static void send_json_status(const struct guard_state *st, int cfd) {
 }
 
 /* ── Setup BPF maps & programs ─────────────────────────────────────────── */
+static int load_bpf_prog(
+    enum bpf_prog_type prog_type,
+    enum bpf_attach_type expected_attach_type,
+    const struct bpf_insn *insns,
+    size_t insn_cnt,
+    const char *label
+) {
+    static const char lic[] = "GPL";
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.prog_type = (uint32_t)prog_type;
+    attr.expected_attach_type = (uint32_t)expected_attach_type;
+    attr.insn_cnt = (uint32_t)insn_cnt;
+    attr.insns = (uint64_t)(uintptr_t)insns;
+    attr.license = (uint64_t)(uintptr_t)lic;
+    /* Load silently first (log_level=0) so verbose verifier logs can NEVER
+     * fail a valid program with ENOSPC on Linux 6.12+. */
+    int fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+    if (fd >= 0) return fd;
+
+    int saved_err = errno;
+    const size_t log_sz = 65536;
+    char *logbuf = calloc(1, log_sz);
+    if (logbuf) {
+        memset(&attr, 0, sizeof(attr));
+        attr.prog_type = (uint32_t)prog_type;
+        attr.expected_attach_type = (uint32_t)expected_attach_type;
+        attr.insn_cnt = (uint32_t)insn_cnt;
+        attr.insns = (uint64_t)(uintptr_t)insns;
+        attr.license = (uint64_t)(uintptr_t)lic;
+        attr.log_level = 1;
+        attr.log_size = (uint32_t)log_sz;
+        attr.log_buf = (uint64_t)(uintptr_t)logbuf;
+        fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+        if (fd >= 0) {
+            free(logbuf);
+            return fd;
+        }
+        if (label) {
+            fprintf(stderr, "ebpf %s load failed: %s\n%s\n", label, strerror(saved_err), logbuf);
+        }
+        free(logbuf);
+    } else if (label) {
+        fprintf(stderr, "ebpf %s load failed: %s\n", label, strerror(saved_err));
+    }
+    errno = saved_err;
+    return -1;
+}
+
 static int setup_ebpf(struct guard_state *st) {
     st->page_sz = (size_t)sysconf(_SC_PAGESIZE);
     st->ring_sz = st->page_sz * 64; /* 256 KiB on 4K pages */
@@ -1732,22 +2022,12 @@ static int setup_ebpf(struct guard_state *st) {
     st->cgroup_fd = open(DEFAULT_CGROUP_PATH, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 
     struct bpf_insn insns[256];
-    char logbuf[4096];
-    static const char lic[] = "GPL";
 
     /* Load & attach connect4 */
     size_t n4 = build_connect4_prog(insns, 256, st->rb_fd, st->lpm_v4_fd, st->cfg_fd);
     if (n4 > 0 && st->cgroup_fd >= 0) {
-        memset(&attr, 0, sizeof(attr));
-        attr.prog_type = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
-        attr.expected_attach_type = BPF_CGROUP_INET4_CONNECT;
-        attr.insn_cnt = (uint32_t)n4;
-        attr.insns = (uint64_t)(uintptr_t)insns;
-        attr.license = (uint64_t)(uintptr_t)lic;
-        attr.log_level = 1;
-        attr.log_size = sizeof(logbuf);
-        attr.log_buf = (uint64_t)(uintptr_t)logbuf;
-        st->prog_c4_fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+        st->prog_c4_fd = load_bpf_prog(
+            BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_CONNECT, insns, n4, "connect4");
         if (st->prog_c4_fd >= 0) {
             memset(&attr, 0, sizeof(attr));
             attr.target_fd = (uint32_t)st->cgroup_fd;
@@ -1757,24 +2037,14 @@ static int setup_ebpf(struct guard_state *st) {
             if (sys_bpf(BPF_PROG_ATTACH, &attr, sizeof(attr)) == 0) {
                 st->hooks_connect4 = true;
             }
-        } else {
-            fprintf(stderr, "ebpf connect4 load failed: %s\n%s\n", strerror(errno), logbuf);
         }
     }
 
     /* Load & attach connect6 */
     size_t n6 = build_connect6_prog(insns, 256, st->rb_fd, st->lpm_v6_fd, st->cfg_fd);
     if (n6 > 0 && st->cgroup_fd >= 0) {
-        memset(&attr, 0, sizeof(attr));
-        attr.prog_type = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
-        attr.expected_attach_type = BPF_CGROUP_INET6_CONNECT;
-        attr.insn_cnt = (uint32_t)n6;
-        attr.insns = (uint64_t)(uintptr_t)insns;
-        attr.license = (uint64_t)(uintptr_t)lic;
-        attr.log_level = 1;
-        attr.log_size = sizeof(logbuf);
-        attr.log_buf = (uint64_t)(uintptr_t)logbuf;
-        st->prog_c6_fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+        st->prog_c6_fd = load_bpf_prog(
+            BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET6_CONNECT, insns, n6, "connect6");
         if (st->prog_c6_fd >= 0) {
             memset(&attr, 0, sizeof(attr));
             attr.target_fd = (uint32_t)st->cgroup_fd;
@@ -1784,8 +2054,40 @@ static int setup_ebpf(struct guard_state *st) {
             if (sys_bpf(BPF_PROG_ATTACH, &attr, sizeof(attr)) == 0) {
                 st->hooks_connect6 = true;
             }
-        } else {
-            fprintf(stderr, "ebpf connect6 load failed: %s\n%s\n", strerror(errno), logbuf);
+        }
+    }
+
+    /* Load & attach udp4_sendmsg (blocks unconnected UDP sendto/sendmsg C2) */
+    size_t nu4 = build_udp4_sendmsg_prog(insns, 256, st->rb_fd, st->lpm_v4_fd, st->cfg_fd);
+    if (nu4 > 0 && st->cgroup_fd >= 0) {
+        st->prog_u4_fd = load_bpf_prog(
+            BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP4_SENDMSG, insns, nu4, "udp4_sendmsg");
+        if (st->prog_u4_fd >= 0) {
+            memset(&attr, 0, sizeof(attr));
+            attr.target_fd = (uint32_t)st->cgroup_fd;
+            attr.attach_bpf_fd = (uint32_t)st->prog_u4_fd;
+            attr.attach_type = BPF_CGROUP_UDP4_SENDMSG;
+            attr.attach_flags = BPF_F_ALLOW_MULTI;
+            if (sys_bpf(BPF_PROG_ATTACH, &attr, sizeof(attr)) == 0) {
+                st->hooks_udp4 = true;
+            }
+        }
+    }
+
+    /* Load & attach udp6_sendmsg (blocks unconnected IPv6 & ::ffff: UDP C2) */
+    size_t nu6 = build_udp6_sendmsg_prog(insns, 256, st->rb_fd, st->lpm_v6_fd, st->cfg_fd);
+    if (nu6 > 0 && st->cgroup_fd >= 0) {
+        st->prog_u6_fd = load_bpf_prog(
+            BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_UDP6_SENDMSG, insns, nu6, "udp6_sendmsg");
+        if (st->prog_u6_fd >= 0) {
+            memset(&attr, 0, sizeof(attr));
+            attr.target_fd = (uint32_t)st->cgroup_fd;
+            attr.attach_bpf_fd = (uint32_t)st->prog_u6_fd;
+            attr.attach_type = BPF_CGROUP_UDP6_SENDMSG;
+            attr.attach_flags = BPF_F_ALLOW_MULTI;
+            if (sys_bpf(BPF_PROG_ATTACH, &attr, sizeof(attr)) == 0) {
+                st->hooks_udp6 = true;
+            }
         }
     }
 
@@ -1793,25 +2095,14 @@ static int setup_ebpf(struct guard_state *st) {
     int fn_off = resolve_btf_binprm_filename_offset(DEFAULT_BTF_VMLINUX);
     size_t ne = build_exec_prog(insns, 256, st->rb_fd, fn_off);
     if (ne > 0) {
-        memset(&attr, 0, sizeof(attr));
-        attr.prog_type = BPF_PROG_TYPE_RAW_TRACEPOINT;
-        attr.insn_cnt = (uint32_t)ne;
-        attr.insns = (uint64_t)(uintptr_t)insns;
-        attr.license = (uint64_t)(uintptr_t)lic;
-        attr.log_level = 1;
-        attr.log_size = sizeof(logbuf);
-        attr.log_buf = (uint64_t)(uintptr_t)logbuf;
-        st->prog_exec_fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+        st->prog_exec_fd = load_bpf_prog(
+            BPF_PROG_TYPE_RAW_TRACEPOINT, 0, insns, ne, fn_off >= 0 ? NULL : "exec");
         if (st->prog_exec_fd < 0 && fn_off >= 0) {
             /* Graceful fallback if kernel disallows probe_read on this tracepoint */
             ne = build_exec_prog(insns, 256, st->rb_fd, -1);
             if (ne > 0) {
-                memset(&attr, 0, sizeof(attr));
-                attr.prog_type = BPF_PROG_TYPE_RAW_TRACEPOINT;
-                attr.insn_cnt = (uint32_t)ne;
-                attr.insns = (uint64_t)(uintptr_t)insns;
-                attr.license = (uint64_t)(uintptr_t)lic;
-                st->prog_exec_fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+                st->prog_exec_fd = load_bpf_prog(
+                    BPF_PROG_TYPE_RAW_TRACEPOINT, 0, insns, ne, "exec");
             }
         }
         if (st->prog_exec_fd >= 0) {
@@ -1826,7 +2117,7 @@ static int setup_ebpf(struct guard_state *st) {
         }
     }
 
-    st->active = st->hooks_connect4 || st->hooks_connect6 || st->hooks_exec;
+    st->active = st->hooks_connect4 || st->hooks_connect6 || st->hooks_udp4 || st->hooks_udp6 || st->hooks_exec;
     return st->active ? 0 : -1;
 }
 
@@ -1846,10 +2137,25 @@ static void teardown_ebpf(struct guard_state *st) {
         attr.attach_type = BPF_CGROUP_INET6_CONNECT;
         sys_bpf(BPF_PROG_DETACH, &attr, sizeof(attr));
     }
+    if (st->cgroup_fd >= 0 && st->prog_u4_fd >= 0 && st->hooks_udp4) {
+        memset(&attr, 0, sizeof(attr));
+        attr.target_fd = (uint32_t)st->cgroup_fd;
+        attr.attach_bpf_fd = (uint32_t)st->prog_u4_fd;
+        attr.attach_type = BPF_CGROUP_UDP4_SENDMSG;
+        sys_bpf(BPF_PROG_DETACH, &attr, sizeof(attr));
+    }
+    if (st->cgroup_fd >= 0 && st->prog_u6_fd >= 0 && st->hooks_udp6) {
+        memset(&attr, 0, sizeof(attr));
+        attr.target_fd = (uint32_t)st->cgroup_fd;
+        attr.attach_bpf_fd = (uint32_t)st->prog_u6_fd;
+        attr.attach_type = BPF_CGROUP_UDP6_SENDMSG;
+        sys_bpf(BPF_PROG_DETACH, &attr, sizeof(attr));
+    }
     if (st->rb_cons_map) munmap(st->rb_cons_map, st->page_sz);
     if (st->rb_prod_map) munmap(st->rb_prod_map, st->page_sz + 2 * st->ring_sz);
-    int fds[] = { st->tp_exec_fd, st->prog_exec_fd, st->prog_c6_fd, st->prog_c4_fd,
-                  st->cgroup_fd, st->cfg_fd, st->lpm_v6_fd, st->lpm_v4_fd, st->rb_fd };
+    int fds[] = { st->tp_exec_fd, st->prog_exec_fd, st->prog_u6_fd, st->prog_u4_fd,
+                  st->prog_c6_fd, st->prog_c4_fd, st->cgroup_fd, st->cfg_fd,
+                  st->lpm_v6_fd, st->lpm_v4_fd, st->rb_fd };
     for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); ++i) {
         if (fds[i] >= 0) close(fds[i]);
     }
@@ -1925,7 +2231,7 @@ static int run_selftest(void) {
     struct guard_state st;
     memset(&st, 0, sizeof(st));
     st.rb_fd = st.lpm_v4_fd = st.lpm_v6_fd = st.cfg_fd = -1;
-    st.prog_c4_fd = st.prog_c6_fd = st.prog_exec_fd = st.tp_exec_fd = st.cgroup_fd = -1;
+    st.prog_c4_fd = st.prog_c6_fd = st.prog_u4_fd = st.prog_u6_fd = st.prog_exec_fd = st.tp_exec_fd = st.cgroup_fd = -1;
     st.active = true;
     st.enforce = true;
     st.owner_uid = geteuid();
@@ -1963,11 +2269,22 @@ static int run_selftest(void) {
     al.n4 = 0;
     st.ioc_v4_count = 0;
     st.ioc_v6_count = 0;
+    st.ioc_v4_mapped_count = 0;
 
     add_ioc_token(&st, &al, "162.243.103.246/32");
     add_ioc_token(&st, &al, "2001:db8:dead::/48");
-    if (st.ioc_v4_count != 1 || st.ioc_v6_count != 1) {
-        fprintf(stderr, "FAIL: public C2 CIDR rejected (v4=%u v6=%u)\n", st.ioc_v4_count, st.ioc_v6_count);
+    if (st.ioc_v4_count != 1 || st.ioc_v6_count != 1 || st.ioc_v4_mapped_count != 1) {
+        fprintf(stderr, "FAIL: public C2 CIDR / ::ffff: mapped v6 mismatch (v4=%u v6=%u mapped=%u)\n",
+                st.ioc_v4_count, st.ioc_v6_count, st.ioc_v4_mapped_count);
+        return 1;
+    }
+
+    /* 2a-bis. Verify fileless memfd / dev/fd exec path detection */
+    if (!is_suspicious_exec_path("/memfd:stage0 (deleted)") ||
+        !is_suspicious_exec_path("memfd:payload") ||
+        !is_suspicious_exec_path("/dev/fd/3") ||
+        is_suspicious_exec_path("/usr/bin/ls")) {
+        fprintf(stderr, "FAIL: suspicious exec path classifier mismatch\n");
         return 1;
     }
 
@@ -1996,14 +2313,28 @@ static int run_selftest(void) {
         }
     }
 
-    /* 3. Verify BPF program builders emit non-empty valid instruction arrays */
+    /* 3. Verify BPF program builders emit non-empty valid instruction arrays (all 5 hooks) */
     struct bpf_insn insns[256];
     if (build_connect4_prog(insns, 256, 3, 4, 5) == 0 ||
         build_connect6_prog(insns, 256, 3, 4, 5) == 0 ||
+        build_udp4_sendmsg_prog(insns, 256, 3, 4, 5) == 0 ||
+        build_udp6_sendmsg_prog(insns, 256, 3, 4, 5) == 0 ||
         build_exec_prog(insns, 256, 3, 96) == 0 ||
         build_exec_prog(insns, 256, 3, -1) == 0) {
         fprintf(stderr, "FAIL: BPF program builder returned 0\n");
         return 1;
+    }
+
+    /* 3b. Verify production verify_peer_client rejects non-root peers even when uid == owner_uid */
+    if (geteuid() != 0) {
+        struct guard_state st_prod = st;
+        st_prod.selftest_allow_nonroot_exe = false;
+        struct ucred fake_cred = { .pid = getpid(), .uid = geteuid(), .gid = getegid() };
+        char p_exe[PATH_MAX], p_reason[96];
+        if (verify_peer_client(&st_prod, &fake_cred, p_exe, sizeof(p_exe), p_reason, sizeof(p_reason))) {
+            fprintf(stderr, "FAIL: production verify_peer_client must reject non-root peer!\n");
+            return 1;
+        }
     }
 
     /* 4. Live AF_UNIX SO_PEERCRED anti-sniffing & TAMPER_SNIFF test */
@@ -2155,7 +2486,7 @@ int main(int argc, char **argv) {
     struct guard_state st;
     memset(&st, 0, sizeof(st));
     st.rb_fd = st.lpm_v4_fd = st.lpm_v6_fd = st.cfg_fd = -1;
-    st.prog_c4_fd = st.prog_c6_fd = st.prog_exec_fd = st.tp_exec_fd = st.cgroup_fd = -1;
+    st.prog_c4_fd = st.prog_c6_fd = st.prog_u4_fd = st.prog_u6_fd = st.prog_exec_fd = st.tp_exec_fd = st.cgroup_fd = -1;
     st.enforce = true;
     st.owner_uid = 0;
     st.owner_gid = 0;

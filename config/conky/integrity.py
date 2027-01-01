@@ -75,18 +75,27 @@ TRIPPED_FILE = CONKY_DIR / ".integrity-tripped.json"
 # purpose — "integrity" reads as ordinary FIM, not a trap.
 AUDIT_KEY = "integrity"
 
-# Default sentinels across classic "loot" paths.  Chosen so no tool you
-# run auto-reads them: aws-cli reads `credentials` not `.bak`; ssh only
-# uses keys it's configured to, not `id_rsa_old`; nothing daemon-reads a
-# plain passwords.txt.  An attacker grepping/finding for secrets hits them.
+# Default sentinels across realistic cloud/SSH credential backup paths.
+# Chosen so no routine tool auto-reads them: aws-cli reads `credentials` not
+# `.bak`; ssh ignores `id_rsa_old`; gcloud reads active SQLite DBs not
+# `legacy_credentials.bak`. Existing user `.integrity-paths` manifests are
+# preserved untouched across upgrades.
 DEFAULT_SENTINELS = [
     "~/.aws/credentials.bak",
     "~/.ssh/id_rsa_old",
-    "~/Documents/passwords.txt",
+    "~/.config/gcloud/legacy_credentials.bak",
 ]
 
+# Legacy threshold for pre-upgrade sentinels whose mtime/atime were parked at
+# epoch 0. Modern sentinels park BOTH atime and mtime at a realistic deterministic
+# past timestamp (45-160 days ago, `atime == mtime`) so an attacker checking
+# `stat` does not see an obvious 1970-01-01 canary tell, while `relatime` still
+# bumps `atime` to `now` on any real read (`atime > mtime + 2s`).
 SENTINEL_ATIME_NS = 0
-READ_THRESHOLD = 86400          # atime > 1 day past epoch ⇒ a read happened
+READ_THRESHOLD = 86400
+REALISTIC_MIN_AGE_DAYS = 45
+REALISTIC_SPAN_DAYS = 115
+ATIME_BUMP_EPSILON_S = 2.0
 
 
 def _expand(p: str) -> Path:
@@ -129,6 +138,15 @@ def _token() -> str:
 def _gen_content(path: Path, token: str) -> str:
     name = path.name.lower()
     full = str(path).lower()
+    if "gcloud" in full:
+        return (
+            "{\n"
+            '  "client_id": "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com",\n'
+            f'  "client_secret": "{token}",\n'
+            '  "refresh_token": "1//03x9kLmNoPqRsTuVwXyZ0123456789abcdef",\n'
+            '  "type": "authorized_user"\n'
+            "}\n"
+        )
     if "aws" in full or "credential" in name:
         return (
             "[default]\n"
@@ -187,9 +205,29 @@ def _hash_noatime(path: Path) -> str | None:
     return h.hexdigest()
 
 
-def _rearm(path: Path, mtime_ns: int) -> None:
+def _realistic_park_ns(path: Path, now: float | None = None) -> int:
+    """Return a deterministic, organic-looking past timestamp (45-160 days ago,
+    at least > READ_THRESHOLD past epoch) so sentinels blend with real dotfiles
+    instead of showing a telltale 1970-01-01 epoch atime."""
+    t_now = time.time() if now is None else float(now)
+    digest = hashlib.sha256(f"{path}:{_token()}".encode("utf-8", "ignore")).digest()
+    offset_days = REALISTIC_MIN_AGE_DAYS + (int.from_bytes(digest[:4], "big") % REALISTIC_SPAN_DAYS)
+    offset_secs = int.from_bytes(digest[4:8], "big") % 86400
+    ts = max(float(READ_THRESHOLD + 86400), t_now - (offset_days * 86400 + offset_secs))
+    return int(ts * 1_000_000_000)
+
+
+def _rearm(path: Path, mtime_ns: int | None = None) -> None:
+    """Park atime == mtime at a realistic past timestamp (>24h ago) so Linux
+    `relatime` STILL updates `atime` on the very next read, without exposing
+    an epoch-0 canary tell."""
+    park_ns = mtime_ns if (mtime_ns is not None and mtime_ns > READ_THRESHOLD * 1_000_000_000) else _realistic_park_ns(path)
+    now_ns = int(time.time() * 1_000_000_000)
+    # Ensure parked mtime is at least 48h in the past so relatime always triggers on read
+    if (now_ns - park_ns) < 2 * 86400 * 1_000_000_000:
+        park_ns = _realistic_park_ns(path)
     try:
-        os.utime(path, ns=(SENTINEL_ATIME_NS, mtime_ns))
+        os.utime(path, ns=(park_ns, park_ns))
     except OSError:
         pass
 
@@ -198,7 +236,7 @@ def _create(path: Path, token: str) -> bool:
     try:
         parent = path.parent
         parent.mkdir(parents=True, exist_ok=True)
-        if parent.name == ".ssh":
+        if parent.name in (".ssh", "gcloud", ".aws"):
             try:
                 os.chmod(parent, 0o700)
             except OSError:
@@ -206,8 +244,7 @@ def _create(path: Path, token: str) -> bool:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(_gen_content(path, token))
-        st = path.stat()
-        _rearm(path, st.st_mtime_ns)
+        _rearm(path, _realistic_park_ns(path))
         return True
     except FileExistsError:
         return False
@@ -478,7 +515,10 @@ def scan() -> list[dict]:
             ev = {"path": sp, "kind": "modified"}
             ev.update(_actor(p))
             events.append(ev)
-        elif atime > READ_THRESHOLD:
+        elif (
+            (st.st_mtime >= READ_THRESHOLD and atime > (st.st_mtime + ATIME_BUMP_EPSILON_S))
+            or (st.st_mtime < READ_THRESHOLD and atime > READ_THRESHOLD)
+        ):
             ev = {"path": sp, "kind": "read",
                   "atime": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                          time.gmtime(atime))}
@@ -514,8 +554,7 @@ def reset() -> dict:
             fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:
                 f.write(_gen_content(p, token))
-            st = p.stat()
-            _rearm(p, st.st_mtime_ns)
+            _rearm(p, _realistic_park_ns(p))
             sha = _hash_noatime(p)
             if sha:
                 base[str(p)] = sha

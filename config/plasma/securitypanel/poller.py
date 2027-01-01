@@ -121,8 +121,11 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.pycache_prefix = "/dev/null/no-pyc"
 
-TICK_SECONDS = 2.5          # fast real-time traffic & capture cadence
+TICK_SECONDS = 2.5          # fast real-time traffic & capture cadence (AC power)
+TICK_SECONDS_AC = 2.5
+TICK_SECONDS_BATTERY = 6.0  # battery-friendly cadence when discharging
 CELL_GRID_SECONDS = 5       # fallback QML Loader cell grid stays 5s
+CELL_HEARTBEAT_SECONDS = 10.0  # force cell refresh before DataProvider 15s stale threshold
 AGGREGATOR_TIMEOUT = 60.0   # a stuck aggregator must not wedge the loop
 
 JSON_NAME = "security-panel.json"
@@ -852,6 +855,54 @@ def _cell_index(ts: float) -> int:
 _LAST_QMLCACHE_SWEEP = 0.0
 _LAST_PUBLISHED_TS = 0.0
 _LAST_PUBLISHED_CELL = -1
+_LAST_PAYLOAD_DIGEST = ""
+_LAST_CELL_WRITE_TS = 0.0
+
+
+def _on_battery_power(sysfs_root: str = "/sys/class/power_supply") -> bool:
+    """Return True iff the machine is actively discharging on battery power
+    (no Mains/AC adapter online and at least one Battery reporting Discharging)."""
+    ps_root = Path(sysfs_root)
+    if not ps_root.is_dir():
+        return False
+    has_discharging = False
+    try:
+        for dev in ps_root.iterdir():
+            if not dev.is_dir():
+                continue
+            try:
+                ptype = (dev / "type").read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except OSError:
+                continue
+            if ptype == "mains":
+                try:
+                    if (dev / "online").read_text(encoding="utf-8", errors="ignore").strip() == "1":
+                        return False
+                except OSError:
+                    pass
+            elif ptype == "battery":
+                try:
+                    bstat = (dev / "status").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                    if bstat == "discharging":
+                        has_discharging = True
+                except OSError:
+                    pass
+    except OSError:
+        return False
+    return has_discharging
+
+
+def _effective_tick_seconds(sysfs_root: str = "/sys/class/power_supply") -> float:
+    return TICK_SECONDS_BATTERY if _on_battery_power(sysfs_root) else TICK_SECONDS_AC
+
+
+def _payload_digest(doc: dict) -> str:
+    """Canonical SHA-256 of the document ignoring volatile `ts` so idle ticks
+    can skip redundant QML cell recompiles without hiding any data change."""
+    import hashlib
+    stable = {k: v for k, v in doc.items() if k != "ts"}
+    raw = json.dumps(stable, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _prune_cells(data_dir: str, keep_from: int) -> None:
@@ -958,7 +1009,7 @@ def _tick_once(agg: str, state_dir: str, data_dir: str,
                fast_boot: bool = False,
                wait_new_cell: bool = False) -> bool:
     """One publish tick. Returns True iff fresh files were written."""
-    global _LAST_PUBLISHED_TS, _LAST_PUBLISHED_CELL
+    global _LAST_PUBLISHED_TS, _LAST_PUBLISHED_CELL, _LAST_PAYLOAD_DIGEST, _LAST_CELL_WRITE_TS
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if force_fast:
@@ -1030,6 +1081,7 @@ def _tick_once(agg: str, state_dir: str, data_dir: str,
     doc["ts"] = pub_ts
 
     try:
+        digest = _payload_digest(doc)
         json_text = json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False)
     except ValueError as e:
         _log(f"aggregator produced non-JSON float ({e}) — keeping last good files")
@@ -1041,12 +1093,17 @@ def _tick_once(agg: str, state_dir: str, data_dir: str,
                 f"QtObject {{ property var data: {qml_json}\n}}\n")
     cell = _cell_index(pub_ts)
     cell_path = os.path.join(data_dir, WRAPPER_CELL_NAME.format(cell=cell))
+    payload_changed = (digest != _LAST_PAYLOAD_DIGEST) or once or fast_boot or wait_new_cell
+    heartbeat_due = (pub_ts - _LAST_CELL_WRITE_TS) >= CELL_HEARTBEAT_SECONDS
     try:
         _atomic_write(os.path.join(data_dir, JSON_NAME), json_text + "\n")
-        _atomic_write(os.path.join(data_dir, WRAPPER_STABLE_NAME), qml_text)
-        if cell != _LAST_PUBLISHED_CELL and not os.path.exists(cell_path):
-            _atomic_write(cell_path, qml_text)
-            _LAST_PUBLISHED_CELL = cell
+        if payload_changed or heartbeat_due:
+            _atomic_write(os.path.join(data_dir, WRAPPER_STABLE_NAME), qml_text)
+            if cell != _LAST_PUBLISHED_CELL and not os.path.exists(cell_path):
+                _atomic_write(cell_path, qml_text)
+                _LAST_PUBLISHED_CELL = cell
+                _LAST_CELL_WRITE_TS = pub_ts
+            _LAST_PAYLOAD_DIGEST = digest
         _LAST_PUBLISHED_TS = pub_ts
         _prune_cells(data_dir, cell - 6)   # keep c{cell}..c{cell-6} (~30s window)
     except OSError as e:
@@ -1099,13 +1156,13 @@ def main(argv: list[str]) -> int:
             _tick_once(agg, state_dir, data_dir, force_fast=False, wait_new_cell=True)
         else:
             _tick_once(agg, state_dir, data_dir, force_fast=True)
-        next_tick = time.monotonic() + TICK_SECONDS
+        next_tick = time.monotonic() + _effective_tick_seconds()
         while True:
             sleep_left = max(0.05, next_tick - time.monotonic())
             woken = watcher.wait(sleep_left)
             _tick_once(agg, state_dir, data_dir, force_fast=woken)
             now_m = time.monotonic()
-            next_tick = now_m + TICK_SECONDS
+            next_tick = now_m + _effective_tick_seconds()
     finally:
         watcher.close()
 

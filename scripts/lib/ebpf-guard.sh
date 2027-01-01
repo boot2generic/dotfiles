@@ -90,13 +90,19 @@ ebpf_guard_status() {
     _svc_st="$(systemctl is-active dotfiles-ebpf-guard.service 2>/dev/null || true)"
     echo "  service: ${_svc_st:-inactive}"
   fi
+  if [[ -x /usr/local/lib/dotfiles/net-defense-probe ]] && sudo -n /usr/local/lib/dotfiles/net-defense-probe >/dev/null 2>&1; then
+    local _ebpf_json
+    _ebpf_json="$(sudo -n /usr/local/lib/dotfiles/net-defense-probe 2>/dev/null \
+      | /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc -c 'import json,sys; d=json.load(sys.stdin).get("ebpf") or {}; print(json.dumps({k:d.get(k) for k in ("active","enforce","hooks_attached","ioc_v4","ioc_v6","ioc_v4_mapped","connects_total","execs_total","blocked_total","sniff_total")}) if d else "")' 2>/dev/null || true)"
+    if [[ -n "$_ebpf_json" ]]; then
+      echo "  stream:  ${_ebpf_json}"
+      return 0
+    fi
+  fi
   local _ec_py="${HOME}/.config/conky/ebpf_client.py"
-  local -a _ec_args=(--status)
+  local -a _ec_args=(--status --cache-only)
   if [[ ! -f "$_ec_py" ]]; then
     _ec_py="${DOTFILES_DIR}/conky/ebpf_client.py"
-    if [[ -f /etc/dotfiles/collector-hashes.sha256 ]]; then
-      _ec_args+=(--cache-only)
-    fi
   fi
   if [[ -f "$_ec_py" ]]; then
     /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc "$_ec_py" "${_ec_args[@]}"

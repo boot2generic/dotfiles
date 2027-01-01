@@ -1,0 +1,353 @@
+#!/usr/bin/python3 -I
+"""
+apt-post-invoke-sync — dpkg-verified post-upgrade baseline synchronizer.
+
+Runs as root from /etc/apt/apt.conf.d/99dotfiles-baseline-sync after `apt`
+completes an install or upgrade. Refreshes per-user security baselines
+(~/.config/conky/baseline-suid.txt and baseline-boot.txt) ONLY for paths
+that cryptographically match an installed Debian package in /var/lib/dpkg/info
+(or boot artifacts belonging to an installed `linux-image-*` package).
+
+Security invariants:
+  1. Never accepts unowned or hash-mismatched SUID/SGID binaries (e.g. an
+     attacker-planted /usr/local/bin/evil-suid stays unbaselined and fires
+     the red SUID drift alert).
+  2. Never accepts unowned /boot/vmlinuz-* or /boot/initrd.img-* artifacts
+     whose kernel release is not owned by a dpkg-installed `linux-image-*`.
+  3. Uses O_DIRECTORY | O_NOFOLLOW fd-anchored traversal when writing into
+     user homes so a compromised non-root user cannot use symlinks to redirect
+     root writes outside ~/.config/conky/.
+  4. Records a structured `apt_upgrade_sync` audit entry via seclog-append.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+# Pin clean root PATH so dpkg/post-invoke hooks never resolve binaries from untrusted dirs.
+os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+SUID_SCAN_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib", "/usr/libexec")
+BOOT_PREFIXES = ("vmlinuz-", "initrd.img-", "System.map-", "config-")
+_MD5_LINE_RE = re.compile(r"^([0-9a-fA-F]{32})\s+(.+)$")
+
+
+def _file_hash(path: str, algo: str) -> str | None:
+    h = hashlib.new(algo)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return h.hexdigest()
+
+
+def load_dpkg_md5sums(dpkg_info_dir: str = "/var/lib/dpkg/info") -> dict[str, str]:
+    """Build `/abs/path -> expected_md5` from all dpkg `.md5sums` files."""
+    mapping: dict[str, str] = {}
+    info_p = Path(dpkg_info_dir)
+    if not info_p.is_dir():
+        return mapping
+    for entry in info_p.iterdir():
+        if not entry.name.endswith(".md5sums") or not entry.is_file():
+            continue
+        try:
+            for ln in entry.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = _MD5_LINE_RE.match(ln.strip())
+                if not m:
+                    continue
+                md5_hex, rel = m.group(1).lower(), m.group(2).lstrip("/")
+                abs_p = "/" + rel
+                mapping[abs_p] = md5_hex
+                # Usr-merge parity: Debian 13 merges /bin->/usr/bin, /sbin->/usr/sbin, /lib->/usr/lib
+                if abs_p.startswith(("/bin/", "/sbin/", "/lib/")):
+                    mapping["/usr" + abs_p] = md5_hex
+                elif abs_p.startswith(("/usr/bin/", "/usr/sbin/", "/usr/lib/")):
+                    mapping[abs_p[4:]] = md5_hex
+        except OSError:
+            continue
+    return mapping
+
+
+def load_installed_kernel_releases(dpkg_info_dir: str = "/var/lib/dpkg/info") -> set[str]:
+    """Return kernel release strings (e.g. `6.12.73+deb13-amd64`) owned by
+    dpkg-installed `linux-image-*.list` packages."""
+    releases: set[str] = set()
+    info_p = Path(dpkg_info_dir)
+    if not info_p.is_dir():
+        return releases
+    for entry in info_p.iterdir():
+        if not (entry.name.startswith("linux-image-") and entry.name.endswith(".list")):
+            continue
+        try:
+            for ln in entry.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = ln.strip()
+                if ln.startswith("/boot/vmlinuz-"):
+                    releases.add(ln[len("/boot/vmlinuz-"):])
+                elif ln.startswith("/lib/modules/") or ln.startswith("/usr/lib/modules/"):
+                    parts = ln.split("/")
+                    if len(parts) >= 4 and parts[-1] and "modules" in parts:
+                        idx = parts.index("modules")
+                        if idx + 1 < len(parts):
+                            releases.add(parts[idx + 1])
+        except OSError:
+            continue
+    return releases
+
+
+def discover_suid_paths(scan_dirs: tuple[str, ...] = SUID_SCAN_DIRS) -> list[str]:
+    """Find SUID/SGID regular files under standard system directories."""
+    found: set[str] = set()
+    seen_dirs: set[tuple[int, int]] = set()
+    for root_dir in scan_dirs:
+        if not os.path.isdir(root_dir):
+            continue
+        try:
+            rst = os.stat(root_dir)
+            dkey = (rst.st_dev, rst.st_ino)
+            if dkey in seen_dirs:
+                continue
+            seen_dirs.add(dkey)
+        except OSError:
+            continue
+        for cur, _dirs, files in os.walk(root_dir, followlinks=False):
+            for fn in files:
+                full = os.path.join(cur, fn)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and (st.st_mode & (stat.S_ISUID | stat.S_ISGID)):
+                    found.add(os.path.realpath(full))
+    return sorted(found)
+
+
+def filter_dpkg_verified_suid(
+    suid_paths: list[str],
+    dpkg_md5s: dict[str, str],
+) -> tuple[list[str], list[str]]:
+    """Return `(verified_paths, rejected_unowned_paths)` where every verified
+    path is root-owned, non-writable by group/other, and matches its dpkg md5sum."""
+    verified: list[str] = []
+    rejected: list[str] = []
+    for p in sorted(set(suid_paths)):
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        expected = dpkg_md5s.get(p)
+        if not expected:
+            rejected.append(p)
+            continue
+        if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            rejected.append(p)
+            continue
+        actual = _file_hash(p, "md5")
+        if actual and actual == expected:
+            verified.append(p)
+        else:
+            rejected.append(p)
+    return verified, rejected
+
+
+def filter_dpkg_verified_boot(
+    boot_dir: str = "/boot",
+    dpkg_info_dir: str = "/var/lib/dpkg/info",
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Return `(verified_entries[(path, sha256)], rejected_paths)` for `/boot`
+    artifacts matching installed `linux-image-*` releases."""
+    releases = load_installed_kernel_releases(dpkg_info_dir)
+    verified: list[tuple[str, str]] = []
+    rejected: list[str] = []
+    bp = Path(boot_dir)
+    if not bp.is_dir():
+        return verified, rejected
+    for entry in sorted(bp.iterdir(), key=lambda x: x.name):
+        name = entry.name
+        matched_pfx = next((pfx for pfx in BOOT_PREFIXES if name.startswith(pfx)), None)
+        if not matched_pfx:
+            continue
+        full = str(entry)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        rel = name[len(matched_pfx):]
+        if rel in releases and st.st_uid == 0 and (st.st_mode & 0o022) == 0:
+            sha = _file_hash(full, "sha256")
+            if sha:
+                verified.append((full, sha))
+        else:
+            rejected.append(full)
+    return verified, rejected
+
+
+def _write_user_file_safely(
+    home_dir: str,
+    target_uid: int,
+    target_gid: int,
+    rel_filename: str,
+    content: str,
+) -> bool:
+    """Safely write `~/.config/conky/<rel_filename>` using O_DIRECTORY | O_NOFOLLOW
+    step-by-step traversal so symlinks inside a user home can never redirect root."""
+    fds: list[int] = []
+    try:
+        dir_fd = os.open(home_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fds.append(dir_fd)
+        st = os.fstat(dir_fd)
+        if st.st_uid != target_uid:
+            return False
+        for seg in (".config", "conky"):
+            nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            fds.append(nxt)
+            sst = os.fstat(nxt)
+            if sst.st_uid != target_uid:
+                return False
+            dir_fd = nxt
+
+        tmp_name = f".{rel_filename}.aptsync.{os.getpid()}"
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        wfd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            os.write(wfd, content.encode("utf-8"))
+            if os.geteuid() == 0:
+                os.fchown(wfd, target_uid, target_gid)
+            os.fchmod(wfd, 0o600)
+        finally:
+            os.close(wfd)
+        os.replace(tmp_name, rel_filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def sync_user_baselines(
+    users: list[tuple[str, int, int]] | None = None,
+    dpkg_info_dir: str = "/var/lib/dpkg/info",
+    boot_dir: str = "/boot",
+    suid_paths: list[str] | None = None,
+) -> dict:
+    """Refresh dpkg-verified SUID and boot baselines for all opted-in users."""
+    dpkg_md5s = load_dpkg_md5sums(dpkg_info_dir)
+    raw_suid = discover_suid_paths() if suid_paths is None else suid_paths
+    verified_suid, rejected_suid = filter_dpkg_verified_suid(raw_suid, dpkg_md5s)
+    verified_boot, rejected_boot = filter_dpkg_verified_boot(boot_dir, dpkg_info_dir)
+
+    if users is None:
+        users = []
+        for pw in pwd.getpwall():
+            if pw.pw_uid < 1000 or pw.pw_uid >= 65534:
+                continue
+            conky_dir = os.path.join(pw.pw_dir, ".config", "conky")
+            if os.path.isdir(conky_dir) and not os.path.islink(conky_dir):
+                users.append((pw.pw_dir, pw.pw_uid, pw.pw_gid))
+
+    updated_users = 0
+    for home_dir, uid, gid in users:
+        suid_path = os.path.join(home_dir, ".config", "conky", "baseline-suid.txt")
+        boot_path = os.path.join(home_dir, ".config", "conky", "baseline-boot.txt")
+        wrote_any = False
+        if verified_suid and os.path.isfile(suid_path) and not os.path.islink(suid_path):
+            suid_txt = "\n".join(verified_suid) + "\n"
+            if _write_user_file_safely(home_dir, uid, gid, "baseline-suid.txt", suid_txt):
+                wrote_any = True
+        if verified_boot and os.path.isfile(boot_path) and not os.path.islink(boot_path):
+            boot_txt = "\n".join(f"{sha}  {p}" for p, sha in verified_boot) + "\n"
+            if _write_user_file_safely(home_dir, uid, gid, "baseline-boot.txt", boot_txt):
+                wrote_any = True
+        if wrote_any:
+            updated_users += 1
+
+    return {
+        "updated_users": updated_users,
+        "verified_suid": len(verified_suid),
+        "rejected_suid": rejected_suid[:20],
+        "verified_boot": len(verified_boot),
+        "rejected_boot": rejected_boot[:20],
+    }
+
+
+def _record_audit(res: dict) -> None:
+    helper = "/usr/local/lib/dotfiles/seclog-append"
+    if not (os.path.isfile(helper) and os.access(helper, os.X_OK)):
+        return
+    sev = "warn" if (res.get("rejected_suid") or res.get("rejected_boot")) else "ok"
+    summary = (
+        f"apt post-invoke synced {res['verified_suid']} dpkg-verified SUID + "
+        f"{res['verified_boot']} boot files across {res['updated_users']} user(s)"
+    )
+    payload = json.dumps({
+        "check": "apt_upgrade_sync",
+        "sev": sev,
+        "summary": summary,
+        "detail": {
+            "verified_suid": res["verified_suid"],
+            "verified_boot": res["verified_boot"],
+            "rejected_suid_count": len(res.get("rejected_suid") or []),
+            "rejected_boot_count": len(res.get("rejected_boot") or []),
+        },
+    })
+    try:
+        subprocess.run(
+            [helper],
+            input=payload + "\n",
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def main(argv: list[str]) -> int:
+    quiet = "--quiet" in argv[1:]
+    res = sync_user_baselines()
+    if res["updated_users"] > 0 or res["rejected_suid"] or res["rejected_boot"]:
+        _record_audit(res)
+    if not quiet:
+        print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

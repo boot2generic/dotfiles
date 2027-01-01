@@ -93,6 +93,13 @@ def get_status(
     if not allow_socket:
         return {}
 
+    # Production socket /run/dotfiles-ebpf/events.sock is root-only (SO_PEERCRED
+    # cred->uid == 0) so uid=1000 processes cannot spoof /proc/<pid>/cmdline to
+    # sniff raw eBPF telemetry; unprivileged callers consume root net-defense-probe's
+    # cached JSON instead of connecting directly and tripping TAMPER_SNIFF.
+    if sock_path == DEFAULT_SOCK_PATH and os.geteuid() != 0:
+        return {}
+
     res = query_socket(sock_path=sock_path)
     if isinstance(res, dict):
         if sock_path == DEFAULT_SOCK_PATH:

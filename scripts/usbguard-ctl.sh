@@ -15,9 +15,11 @@
 #
 # Usage:
 #   usbguard-ctl.sh generate-policy [--sysfs-root PATH] [--allowlist-file PATH]
+#   usbguard-ctl.sh validate-policy [--rules-file PATH] [--sysfs-root PATH]
 #   usbguard-ctl.sh enable
 #   usbguard-ctl.sh regenerate
 #   usbguard-ctl.sh disable
+#   usbguard-ctl.sh panic-unlock
 #   usbguard-ctl.sh status [--json]
 #   usbguard-ctl.sh allow [<device-id> | <vid:pid>]
 #   usbguard-ctl.sh --selftest
@@ -243,6 +245,56 @@ cmd_generate_policy() {
   _gen_policy_python "$sysfs_root" "$allow_file" "$strict_root"
 }
 
+cmd_validate_policy() {
+  local rules_file="$RULES_DST" sysfs_root="/sys/bus/usb/devices"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --rules-file) rules_file="${2:-}"; shift 2 ;;
+      --sysfs-root) sysfs_root="${2:-}"; shift 2 ;;
+      *) echo "Unknown flag: $1" >&2; return 2 ;;
+    esac
+  done
+  if [[ ! -r "$rules_file" ]]; then
+    if sudo test -r "$rules_file" 2>/dev/null; then
+      local tmp
+      tmp="$(mktemp)"
+      trap 'rm -f "${tmp:-}"; trap - RETURN' RETURN
+      sudo cat "$rules_file" | tee "$tmp" >/dev/null
+      _verify_no_hid_lockout "$tmp" "$sysfs_root"
+      return $?
+    fi
+    echo "REFUSED (zero-lockout guard): rules file not readable: $rules_file" >&2
+    return 2
+  fi
+  _verify_no_hid_lockout "$rules_file" "$sysfs_root"
+}
+
+cmd_panic_unlock() {
+  local unlocked=0
+  [[ "${1:-}" == "--internal-unlocked" ]] && unlocked=1
+  if (( ! unlocked )) && [[ -x "$POLICY_AUTH" ]]; then
+    exec "$POLICY_AUTH" gate "usbguard-panic-unlock" -- "$0" panic-unlock --internal-unlocked
+  fi
+  if [[ -x "$POLICY_AUTH" ]]; then
+    "$POLICY_AUTH" verify-gate-token "usbguard-panic-unlock" "${DOTFILES_GATE_TOKEN:-}" || return 1
+  fi
+  sudo systemctl stop usbguard.service >/dev/null 2>&1 || true
+  local f count=0
+  for f in /sys/bus/usb/devices/*/authorized; do
+    [[ -f "$f" ]] || continue
+    if [[ "$(cat "$f" 2>/dev/null || echo 1)" == "0" ]]; then
+      echo 1 | sudo tee "$f" >/dev/null 2>&1 || true
+      count=$((count + 1))
+    fi
+  done
+  if [[ -x /usr/local/lib/dotfiles/seclog-append ]]; then
+    printf '{"check":"usb_panic_unlock","sev":"warn","summary":"Operator triggered usb-panic-unlock (authorized %d blocked USB device(s); usbguard.service stopped until re-enabled)","detail":{"authorized":%d}}\n' "$count" "$count" \
+      | sudo /usr/local/lib/dotfiles/seclog-append >/dev/null 2>&1 || true
+  fi
+  echo "[ok] USB panic-unlock complete: usbguard.service stopped and ${count} blocked USB device(s) authorized."
+  echo "     Your saved ruleset at $RULES_DST was preserved; run './local_setup.sh harden' or 'usbguard-ctl.sh regenerate' once recovered."
+}
+
 cmd_enable() {
   local regenerate=0 unlocked=0
   while [[ $# -gt 0 ]]; do
@@ -272,7 +324,7 @@ cmd_enable() {
   trap 'rm -f "${tmp:-}"; trap - RETURN' RETURN
 
   if (( ! regenerate )) && sudo test -s "$RULES_DST" 2>/dev/null; then
-    sudo cat "$RULES_DST" > "$tmp"
+    sudo cat "$RULES_DST" | tee "$tmp" >/dev/null
     if _verify_no_hid_lockout "$tmp" "/sys/bus/usb/devices"; then
       _enforce_daemon_conf "$CONF_DST"
       sudo chattr +i "$RULES_DST" 2>/dev/null || true
@@ -570,12 +622,14 @@ cmd_selftest() {
 
 case "${1:-status}" in
   generate-policy) shift; cmd_generate_policy "$@" ;;
+  validate-policy) shift; cmd_validate_policy "$@" ;;
   enable)          shift; cmd_enable "$@" ;;
   regenerate)      shift; cmd_enable --regenerate "$@" ;;
   disable)         shift; cmd_disable "$@" ;;
+  panic-unlock)    shift; cmd_panic_unlock "$@" ;;
   status)          shift || true; cmd_status "$@" ;;
   allow)           shift; cmd_allow "$@" ;;
   --selftest)      cmd_selftest ;;
-  -h|--help)       sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help)       sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)               echo "Unknown subcommand: $1" >&2; exit 2 ;;
 esac

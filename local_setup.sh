@@ -109,6 +109,7 @@
 #   ./local_setup.sh lan-allow <ip>   # allow trusted LAN IP/CIDR for outbound SSH/SMB
 #                                     #   (gated by policy-auth.sh PAM/YubiKey + seal)
 #   ./local_setup.sh usb-allow <arg>  # allow USBGuard device-id or vid:pid (e.g. 1050:0407)
+#   ./local_setup.sh usb-panic-unlock # emergency PAM-gated USBGuard unlock (authorizes blocked keyboards)
 #                                     #   (gated by policy-auth.sh PAM/YubiKey + seal)
 #   ./local_setup.sh yubikey-enroll   # enroll hardware FIDO2/U2F key → /etc/dotfiles/u2f_keys
 #   ./local_setup.sh yubikey-enable   # require physical YubiKey touch for `sudo`
@@ -2726,7 +2727,7 @@ _conky_relaunch() {
 deploy_templated_file() {
   local src="$1" dest="$2" mode="${3:-0644}"
   [[ -f "$src" ]] || return 0
-  if [[ "$dest" == /etc/* ]]; then
+  if [[ "$dest" == /etc/* && "$dest" != "${HOME%/}/"* ]]; then
     # Stream directly into root `install /dev/stdin` with isolated Python (-I)
     # so root-owned /etc/* configs are never staged through user-owned /tmp.
     /usr/bin/python3 -I -c '
@@ -3621,11 +3622,56 @@ install -m 0440 -o root -g root "$d/sudoers" /etc/sudoers.d/dotfiles-net
     fi
   fi
 
-  # If this box is already hardened with sealed collector hashes, warn cleanly
-  # when deploy updated any ~/.config/conky or securitypanel collector script.
+  # If this box is already hardened with sealed collector hashes, automatically
+  # sync root forensics libs + re-seal /etc/dotfiles/collector-hashes.sha256
+  # when deploy updated any collector script (eliminating stale TAMPERED warnings).
   if [[ "$HOME" != "/etc/skel" && -r /etc/dotfiles/collector-hashes.sha256 ]]; then
     if ! sha256sum -c --status /etc/dotfiles/collector-hashes.sha256 >/dev/null 2>&1; then
-      warn "Hardened collector scripts were updated — run './local_setup.sh baseline' to re-seal /etc/dotfiles/collector-hashes.sha256."
+      if (( ! NO_SUDO )) && { sudo -n true 2>/dev/null || [[ -t 0 && -t 1 ]]; }; then
+        log "Hardened collector scripts changed — syncing root forensics libs and re-sealing collector hashes …"
+        local _fl_dst="/usr/local/lib/dotfiles/forensics" _fl_f
+        sudo install -d -m 0755 -o root -g root "$_fl_dst" 2>/dev/null || true
+        for _fl_f in proc_forensics.py health.py threat_intel.py ebpf_client.py; do
+          if [[ -f "${DOTFILES_DIR}/conky/${_fl_f}" ]]; then
+            sudo install -m 0644 -o root -g root "${DOTFILES_DIR}/conky/${_fl_f}" "${_fl_dst}/${_fl_f}" 2>/dev/null || true
+          fi
+        done
+        rm -rf "${HOME}/.config/conky/__pycache__" "${HOME}/.local/share/dotfiles/securitypanel/__pycache__" 2>/dev/null || true
+        local _sync_ch="" _scf _sh_ln
+        for _scf in "${HOME}/.config/conky/"*.py \
+                    "${HOME}/.config/conky/clipboard-status.sh" \
+                    "${HOME}/.local/share/dotfiles/securitypanel/"*.py \
+                    "${HOME}/.config/systemd/user/dotfiles-security-panel.service" \
+                    "${HOME}/.config/systemd/user/dotfiles-auto-baseline.service"; do
+          if [[ -f "$_scf" && ! -L "$_scf" ]]; then
+            _sh_ln="$(sha256sum "$_scf" 2>/dev/null || true)"
+            [[ -n "$_sh_ln" ]] && _sync_ch+="${_sh_ln}"$'\n'
+          fi
+        done
+        if [[ -n "$_sync_ch" ]] && printf '%s' "$_sync_ch" | sudo bash -c '
+set -euo pipefail
+install -d -m 0755 /etc/dotfiles
+chattr -i /etc/dotfiles/collector-hashes.sha256 2>/dev/null || true
+install -m 0644 -o root -g root /dev/stdin /etc/dotfiles/collector-hashes.sha256
+chattr +i /etc/dotfiles/collector-hashes.sha256 2>/dev/null || true
+' 2>/dev/null; then
+          ok "re-sealed /etc/dotfiles/collector-hashes.sha256 and synced root forensics libs"
+          if sudo test -f /etc/dotfiles/policy.key.enc 2>/dev/null && [[ -x "${SCRIPTS_DIR}/policy-auth.sh" ]]; then
+            if ! "${SCRIPTS_DIR}/policy-auth.sh" verify-seal >/dev/null 2>&1; then
+              if [[ -t 0 && -t 1 ]]; then
+                log "Re-sealing GPG policy manifest after deploy …"
+                "${SCRIPTS_DIR}/policy-auth.sh" reseal || warn "Policy seal refresh skipped — run './local_setup.sh baseline' when ready."
+              else
+                warn "Policy seal needs passphrase re-seal — run: ${SCRIPTS_DIR}/policy-auth.sh reseal"
+              fi
+            fi
+          fi
+        else
+          warn "Hardened collector scripts were updated — run './local_setup.sh baseline' to re-seal /etc/dotfiles/collector-hashes.sha256."
+        fi
+      else
+        warn "Hardened collector scripts were updated — run './local_setup.sh baseline' to re-seal /etc/dotfiles/collector-hashes.sha256."
+      fi
     fi
   fi
 }
@@ -4455,6 +4501,10 @@ SECLOG_ROTATE_SRC="${DOTFILES_DIR}/system/usr/local/lib/dotfiles/dotfiles-seclog
 SECLOG_ROTATE_DST="/usr/local/lib/dotfiles/dotfiles-seclog-rotate"
 THREAT_HELPER_SRC="${DOTFILES_DIR}/system/usr/local/lib/dotfiles/threat-intel-update"
 THREAT_HELPER_DST="/usr/local/lib/dotfiles/threat-intel-update"
+APTSYNC_HELPER_SRC="${DOTFILES_DIR}/system/usr/local/lib/dotfiles/apt-post-invoke-sync"
+APTSYNC_HELPER_DST="/usr/local/lib/dotfiles/apt-post-invoke-sync"
+APTSYNC_CONF_SRC="${DOTFILES_DIR}/system/etc/apt/apt.conf.d/99dotfiles-baseline-sync"
+APTSYNC_CONF_DST="/etc/apt/apt.conf.d/99dotfiles-baseline-sync"
 THREAT_SVC_SRC="${DOTFILES_DIR}/system/etc/systemd/system/dotfiles-threat-intel.service"
 THREAT_TMR_SRC="${DOTFILES_DIR}/system/etc/systemd/system/dotfiles-threat-intel.timer"
 SECLOG_ROOT_LOG="/var/log/dotfiles/security.log"
@@ -4486,6 +4536,12 @@ harden_seclog() {
   if [[ -f "$LEDGER_HELPER_SRC" ]]; then
     sudo install -D -m 0755 -o root -g root "$LEDGER_HELPER_SRC" "$LEDGER_HELPER_DST" \
       || warn "could not install allowlist-ledgerctl helper"
+  fi
+  if [[ -f "$APTSYNC_HELPER_SRC" && -f "$APTSYNC_CONF_SRC" ]]; then
+    sudo install -D -m 0755 -o root -g root "$APTSYNC_HELPER_SRC" "$APTSYNC_HELPER_DST" \
+      || warn "could not install apt-post-invoke-sync helper"
+    sudo install -D -m 0644 -o root -g root "$APTSYNC_CONF_SRC" "$APTSYNC_CONF_DST" \
+      || warn "could not install 99dotfiles-baseline-sync apt hook"
   fi
   # Compile dedicated zero-arg ELF rotation helper (`dotfiles-seclog-rotate`, 0700 root:root +i)
   # inside a root-only 0700 /run directory so net-defense-probe never trusts user-mutable PROCTITLE.
@@ -4617,7 +4673,7 @@ unharden_seclog() {
   sudo systemctl daemon-reload >/dev/null 2>&1 || true
   sudo chattr -i /etc/dotfiles/collector-hashes.sha256 /etc/dotfiles/seclog.hmac /etc/dotfiles/ledger.hmac "$SECLOG_ROTATE_DST" 2>/dev/null || true
   sudo rm -f /etc/dotfiles/collector-hashes.sha256 "$SECLOG_ROTATE_DST" 2>/dev/null || true
-  sudo rm -f "$SECLOG_HELPER_DST" "$CRITFILES_HELPER_DST" "$DISKBOOT_HELPER_DST" "$NETDEF_HELPER_DST" "$POLICY_HELPER_DST" "$LEDGER_HELPER_DST" "$THREAT_HELPER_DST"
+  sudo rm -f "$SECLOG_HELPER_DST" "$CRITFILES_HELPER_DST" "$DISKBOOT_HELPER_DST" "$NETDEF_HELPER_DST" "$POLICY_HELPER_DST" "$LEDGER_HELPER_DST" "$THREAT_HELPER_DST" "$APTSYNC_HELPER_DST" "$APTSYNC_CONF_DST"
   sudo rm -rf /usr/local/lib/dotfiles/forensics /var/lib/dotfiles/seclog 2>/dev/null || true
   sudo rmdir --ignore-fail-on-non-empty "$(dirname "$SECLOG_HELPER_DST")" 2>/dev/null || true
   ok "Tier-2 reverted — security log falls back to ~/.local/state/dotfiles/security.log"
@@ -6834,7 +6890,7 @@ _set_action() {
 }
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    setup|detect|install|deploy|terminal|validate|harden|unharden|baseline|status|ai-tools|yubikey-enroll|yubikey-enable|yubikey-disable|enroll-mok|policy-key|policy-verify|policy-disable|allowlist-ack|sudo-ack|forensic-scan|forensics-scan|security-audit|widget-diag|ebpf-status)
+    setup|detect|install|deploy|terminal|validate|harden|unharden|baseline|status|ai-tools|yubikey-enroll|yubikey-enable|yubikey-disable|enroll-mok|policy-key|policy-verify|policy-disable|allowlist-ack|sudo-ack|forensic-scan|forensics-scan|security-audit|widget-diag|ebpf-status|usb-panic-unlock)
       _set_action "$1" ;;
     --internal-unlocked)
       UNHARDEN_UNLOCKED=1 ;;
@@ -6970,6 +7026,7 @@ case "$ACTION" in
   enroll-mok)      exec "${SCRIPTS_DIR}/secureboot-mok.sh" enroll-mok ;;
   lan-allow)       exec "${SCRIPTS_DIR}/egress-lan-ctl.sh" --allow "$ACTION_ARG" ;;
   usb-allow)       exec "${SCRIPTS_DIR}/usbguard-ctl.sh" allow "$ACTION_ARG" ;;
+  usb-panic-unlock) exec "${SCRIPTS_DIR}/usbguard-ctl.sh" panic-unlock ;;
   policy-key)      exec "${SCRIPTS_DIR}/policy-auth.sh" enroll-key ;;
   policy-verify)   exec "${SCRIPTS_DIR}/policy-auth.sh" verify-seal ;;
   policy-disable)  exec "${SCRIPTS_DIR}/policy-auth.sh" disable-key ;;

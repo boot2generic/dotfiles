@@ -74,6 +74,19 @@ ADMIN_CLIENTS: set[str] = {
     "ssh", "scp", "sftp", "remmina", "xfreerdp", "wlfreerdp",
     "vncviewer", "psql", "mysql", "mariadb", "redis-cli",
 }
+# Standalone CLIs, shells, and interpreters MUST NEVER fold into general
+# verified app drawers even if they open >= 2 sockets to :443 — attacker
+# implants commonly stage over python3/curl/node/bash HTTPS channels.
+NEVER_COLLAPSE_CLIS: set[str] = {
+    "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
+    "node", "nodejs", "deno", "bun",
+    "curl", "wget", "http", "xh", "aria2c",
+    "nc", "ncat", "netcat", "socat", "telnet", "openssl", "s_client",
+    "bash", "sh", "zsh", "dash", "fish", "ksh", "ash",
+    "perl", "ruby", "php", "lua", "awk", "gawk", "mawk",
+    "ssh", "scp", "sftp", "rsync", "git", "gh",
+    "go", "cargo", "npm", "npx", "pip", "pip3", "uv", "apt", "apt-get",
+}
 RECENT_CLOSED_TTL = 15.0
 RECENT_CLOSED_MAX = 6
 LAN_SWEEP_THRESHOLD = 5
@@ -671,6 +684,14 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         )
         c["app_group"] = app_group
         c["app_group_key"] = (app_group, stable_exe) if app_group else None
+        _corr_app_low = str(corr_info["app"]).lower() if corr_info else ""
+        _exe_base_low = os.path.basename(stable_exe).lower() if stable_exe else ""
+        _is_cli_or_interp = (
+            _corr_app_low in NEVER_COLLAPSE_CLIS
+            or _exe_base_low in NEVER_COLLAPSE_CLIS
+            or proc_base.lower() in NEVER_COLLAPSE_CLIS
+            or _exe_base_low.startswith("python3")
+        )
         c["general_group_key"] = (
             (str(corr_info["app"]), stable_exe)
             if (
@@ -681,6 +702,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
                 and corr_info.get("verified")
                 and stable_exe
                 and id_spoof is None
+                and not _is_cli_or_interp
             )
             else None
         )
@@ -1214,9 +1236,16 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             import shlex as _shlex
             pid_val = c.get("pid")
             rip_q = _shlex.quote(str(c["rip"]))
+            ep_tag = (
+                _pf.classify_remote_endpoint(c["rip"])
+                if (_pf and hasattr(_pf, "classify_remote_endpoint"))
+                else None
+            )
             extra_l = [
                 f"sock: {c.get('local', ':' + str(c['lport']))} {c['dir'].strip()} {c.get('full_remote', c['raddr'])}  (tot ↑{fmt_bytes(c['sent'])} ↓{fmt_bytes(c['recv'])})"
             ]
+            if ep_tag:
+                extra_l.append(f"org:     {ep_tag} (passive CIDR/hosts, 0 packets)")
             if c.get("ti_hit"):
                 th = c["ti_hit"]
                 extra_l.append(f"threat:  {th['badge']} {th['desc']} (matched {th['matched']})")
@@ -1322,6 +1351,10 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             if not mc["is_public"]:
                 lk = (mc.get("local_eval") or {}).get("kind") or "local"
                 loc_tag = f" [{lk}]"
+            elif _pf and hasattr(_pf, "classify_remote_endpoint"):
+                org = _pf.classify_remote_endpoint(mc["rip"])
+                if org:
+                    loc_tag = f" [{org}]"
             pid_tag = f" [pid={mc['pid']}]" if mc.get("pid") else ""
             d_arrow = "←" if mc["dir"].startswith("←") else "→"
             detail_lines.append(
