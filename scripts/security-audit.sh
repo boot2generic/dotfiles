@@ -954,13 +954,33 @@ def gate_privilege_boundaries() -> None:
         findings.append("proc_forensics.py missing classify_exited_ebpf_proc for exited short-lived eBPF threads")
     if "dp_chk == 0" not in (repo / "config/system/usr/local/lib/dotfiles/dotfiles-ebpf-guard.c").read_text(encoding="utf-8", errors="ignore"):
         findings.append("dotfiles-ebpf-guard.c missing zero-packet dport==0 route-probe filter")
+    m_hs = re.search(r"(?ms)^harden_seclog\(\)\s*\{.*?^\}", ls_txt)
+    if not m_hs or "/etc/dotfiles/seclog.hmac" not in m_hs.group(0) or "chattr +i /etc/dotfiles/seclog.hmac" not in m_hs.group(0):
+        findings.append("local_setup.sh harden_seclog() must pre-create and seal /etc/dotfiles/seclog.hmac (0600 +i)")
+    elif "/etc/dotfiles/ledger.hmac" in m_hs.group(0):
+        findings.append("local_setup.sh harden_seclog() must not pre-create /etc/dotfiles/ledger.hmac (allowlist-ledgerctl owns it)")
+    for fn_name in ("harden_phase", "security_baseline_phase"):
+        m_fn = re.search(rf"(?ms)^{fn_name}\(\)\s*\{{.*?^\}}", ls_txt)
+        if m_fn:
+            body = m_fn.group(0)
+            m_sec = re.search(r"(?m)^[ \t]*harden_seclog\b", body)
+            m_aud = re.search(r"(?m)^[ \t]*(?:if[ \t]+)?harden_auditd\b", body)
+            if not m_sec or not m_aud or m_aud.start() < m_sec.start():
+                findings.append(f"local_setup.sh {fn_name}() must run harden_auditd after harden_seclog")
     if gen_os:
         cfg_env = gen_os / "iso/config.env"
         mkk2 = gen_os / "iso/make-kali-key.sh"
+        h5025 = gen_os / "iso/config/hooks/normal/5025-nvidia-glx.hook.chroot"
         if cfg_env.is_file() and "archive-key.asc" not in cfg_env.read_text(encoding="utf-8", errors="ignore"):
             findings.append("Generic-OS/iso/config.env must use upstream https://archive.kali.org/archive-key.asc")
         if mkk2.is_file() and "--dearmor" not in mkk2.read_text(encoding="utf-8", errors="ignore"):
             findings.append("Generic-OS/iso/make-kali-key.sh must dearmor ASCII-armored Kali key to binary .gpg")
+        if h5025.is_file():
+            h5025_txt = h5025.read_text(encoding="utf-8", errors="ignore")
+            if "[ ! -d /usr/lib/nvidia ]" in h5025_txt:
+                findings.append("Generic-OS 5025-nvidia-glx.hook.chroot must not gate GLVND on [ ! -d /usr/lib/nvidia ]")
+            if "update-alternatives --list glx" not in h5025_txt:
+                findings.append("Generic-OS 5025-nvidia-glx.hook.chroot must verify glx alternative registration via update-alternatives --list glx")
 
     record("2. Privilege-Boundary Static Invariants", len(findings) == 0,
            "all 6 boundary invariants verified" if not findings else f"{len(findings)} violation(s)",

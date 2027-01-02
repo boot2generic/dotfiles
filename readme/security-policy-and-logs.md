@@ -55,7 +55,7 @@ If an attacker adds and removes an IP or USB device to hide tracks, `allowlist-l
 | Tier | Writer | Path | Guarantee |
 |---|---|---|---|
 | Tier 1 (always on) | User monitoring scripts | `~/.local/state/dotfiles/security.log` (`0700`/`0600`) | Tamper-evident (same-UID process can rewrite log and sidecar). |
-| Tier 2 (after `harden`) | Zero-arg `/usr/local/lib/dotfiles/seclog-append` via `DOTFILES_SECLOG` | `/var/log/dotfiles/security.log` (root-owned, `chattr +a`) | Tamper-resistant against non-root processes; rotated at 256 KiB (one `.1` rollover) by zero-arg ELF `/usr/local/lib/dotfiles/dotfiles-seclog-rotate` (`0700 +i`). |
+| Tier 2 (after `harden`) | Zero-arg `/usr/local/lib/dotfiles/seclog-append` via `DOTFILES_SECLOG` | `/var/log/dotfiles/security.log` (root-owned, `chattr +a`) | Tamper-resistant against non-root processes; HMAC-chained via pre-sealed `/etc/dotfiles/seclog.hmac` (`0600 +i`) and rotated by zero-arg ELF `/usr/local/lib/dotfiles/dotfiles-seclog-rotate` (`0700 +i`). |
 
 ### Viewing, Acknowledging & Tamper States
 
@@ -76,7 +76,7 @@ seclog-clear [critfile|suid|ports|modules]   # alias for seclog.py --clear; logs
 
 ## File-Integrity Canary Sentinels (`integrity.py`)
 
-[`~/.config/conky/integrity.py`](../config/conky/integrity.py) places three decoy credential files (`~/.aws/credentials.bak`, `~/.ssh/id_rsa_old`, `~/Documents/passwords.txt`) under deliberately neutral naming (`file integrity` row, `.integrity-paths`, `baseline-integrity.txt`, `.integrity-id`).
+[`~/.config/conky/integrity.py`](../config/conky/integrity.py) places three decoy credential files (`~/.aws/credentials.bak`, `~/.ssh/id_rsa_old`, `~/.config/gcloud/legacy_credentials.bak`) under deliberately neutral naming (`file integrity` row, `.integrity-paths`, `baseline-integrity.txt`, `.integrity-id`).
 
 - **Detection:** Verifies SHA-256 and detects reads via epoch `atime` parking (`O_NOATIME` self-read). Captures live holders via `/proc/*/fd` (`open_now`), and when hardened queries `auditd` (`-k integrity` via `DOTFILES_AUD`) for exact `comm`/`pid`/`uid`.
 - **Triage:** Run `fim` (list state), `sudo ausearch -k integrity --start recent` (actor lookup), and `fim-reset` (regenerate after investigating).

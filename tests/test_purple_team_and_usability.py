@@ -9,10 +9,14 @@ Compatible with both `pytest -v tests/` and
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib.machinery
 import importlib.util
 import ipaddress
+import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -345,6 +349,189 @@ class TestPurpleTeamFindings(unittest.TestCase):
         self.assertIn("KALI_KEY_FPR=827C8569F2518CC677FECA1AED65462EC8D5E4C5", cfg_txt)
         self.assertIn("--dearmor", mkk_txt)
         self.assertIn("/^pub:/", mkk_txt)
+
+    def test_harden_seclog_precreates_hmac_and_preserves_existing_key(self) -> None:
+        ls_txt = (REPO_ROOT / "local_setup.sh").read_text(encoding="utf-8")
+        m_hs = re.search(r"(?ms)^harden_seclog\(\)\s*\{.*?^\}", ls_txt)
+        self.assertIsNotNone(m_hs)
+        hs_body = m_hs.group(0)
+        self.assertIn("/etc/dotfiles/seclog.hmac", hs_body)
+        self.assertIn("chmod 0600 /etc/dotfiles/seclog.hmac", hs_body)
+        self.assertIn("chattr +i /etc/dotfiles/seclog.hmac", hs_body)
+        self.assertNotIn("/etc/dotfiles/ledger.hmac", hs_body)
+
+        for fn_name in ("harden_phase", "security_baseline_phase"):
+            m_fn = re.search(rf"(?ms)^{fn_name}\(\)\s*\{{.*?^\}}", ls_txt)
+            self.assertIsNotNone(m_fn, f"{fn_name} missing from local_setup.sh")
+            fn_body = m_fn.group(0)
+            m_sec = re.search(r"(?m)^[ \t]*harden_seclog\b", fn_body)
+            m_aud = re.search(r"(?m)^[ \t]*(?:if[ \t]+)?harden_auditd\b", fn_body)
+            m_sudo = re.search(r"(?m)^[ \t]*(?:if[ \t]+![ \t]+)?harden_sudo\b", fn_body)
+            seal_matches = list(re.finditer(r"(?m)^[ \t]*_reconcile_policy_seal_if_needed\b", fn_body))
+            self.assertIsNotNone(m_sec, f"{fn_name} missing harden_seclog call")
+            self.assertIsNotNone(m_aud, f"{fn_name} missing harden_auditd call")
+            self.assertIsNotNone(m_sudo, f"{fn_name} missing harden_sudo call")
+            self.assertTrue(seal_matches, f"{fn_name} missing _reconcile_policy_seal_if_needed call")
+            self.assertGreater(m_aud.start(), m_sec.start(), f"{fn_name} must run harden_auditd after harden_seclog")
+            self.assertGreater(m_sudo.start(), m_aud.start(), f"{fn_name} must run harden_sudo after harden_auditd")
+            self.assertGreater(seal_matches[-1].start(), m_sudo.start(), f"{fn_name} must reconcile Policy Seal after harden_sudo")
+
+        # Behavioral check: seclog-append preserves a pre-created 32-byte HMAC key
+        # (same inode and bytes) and signs the first record with that exact key.
+        seclog_bin = SYS_LIB_DIR / "seclog-append"
+        with tempfile.TemporaryDirectory(prefix="df-seclog-hmac-") as td:
+            td_p = Path(td)
+            log_dir = td_p / "log"
+            state_dir = td_p / "state"
+            log_dir.mkdir(mode=0o750)
+            state_dir.mkdir(mode=0o700)
+            log_file = log_dir / "security.log"
+            log_file.touch(mode=0o640)
+            hmac_file = td_p / "seclog.hmac"
+            pre_key = b"K" * 32
+            hmac_file.write_bytes(pre_key)
+            hmac_file.chmod(0o600)
+            st_before = hmac_file.stat()
+
+            env = {
+                "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                "DOTFILES_SECLOG_DIR": str(log_dir),
+                "DOTFILES_SECLOG_STATE_DIR": str(state_dir),
+                "DOTFILES_SECLOG_HMAC_KEY": str(hmac_file),
+            }
+            payload = json.dumps({
+                "ts": "2027-01-01T00:00:00Z",
+                "sev": "info",
+                "check": "selftest",
+                "summary": "first post-harden write",
+            }) + "\n"
+            res = subprocess.run(
+                ["/usr/bin/python3", "-I", str(seclog_bin)],
+                input=payload,
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            st_after = hmac_file.stat()
+            self.assertEqual(st_after.st_ino, st_before.st_ino)
+            self.assertEqual(hmac_file.read_bytes(), pre_key)
+
+            rec = json.loads(log_file.read_text(encoding="utf-8").strip())
+            got_hmac = rec.pop("hmac")
+            canon = json.dumps(rec, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+            expected = hmac.new(pre_key, canon.encode("utf-8"), hashlib.sha256).hexdigest()
+            self.assertEqual(got_hmac, expected)
+
+    def test_generic_os_5025_nvidia_glx_hook_handles_glvnd_with_usr_lib_nvidia_dir(self) -> None:
+        candidates = [REPO_ROOT.parent / "Generic-OS" / "iso", REPO_ROOT.parent / "iso"]
+        iso_dir = next((c for c in candidates if (c / "config/hooks/normal/5025-nvidia-glx.hook.chroot").is_file()), None)
+        if iso_dir is None:
+            self.skipTest("standalone dotfiles checkout without sibling Generic-OS/iso")
+        hook = iso_dir / "config/hooks/normal/5025-nvidia-glx.hook.chroot"
+
+        def _run_hook(
+            installed_pkgs: set[str],
+            glx_alts: list[str],
+            initrd_entries: str,
+            *,
+            create_usr_lib_nvidia: bool = True,
+            write_nvidia_conf: str | None = "blacklist nouveau\n",
+            create_glx_modprobe_on_set: bool = False,
+        ) -> tuple[subprocess.CompletedProcess[str], Path]:
+            td = tempfile.TemporaryDirectory(prefix="df-5025-")
+            self.addCleanup(td.cleanup)
+            root = Path(td.name) / "root"
+            bin_dir = Path(td.name) / "bin"
+            (root / "etc/modprobe.d").mkdir(parents=True)
+            (root / "boot").mkdir(parents=True)
+            (root / "boot/initrd.img-6.12.124+deb13-amd64").write_bytes(b"fake-initrd")
+            bin_dir.mkdir(parents=True)
+            if create_usr_lib_nvidia:
+                (root / "usr/lib/nvidia").mkdir(parents=True)
+                (root / "usr/lib/nvidia/alternate-install-present").write_text("installed\n", encoding="utf-8")
+            if write_nvidia_conf is not None:
+                (root / "etc/modprobe.d/nvidia.conf").write_text(write_nvidia_conf, encoding="utf-8")
+
+            ua_log = Path(td.name) / "ua.log"
+            pkg_list = " ".join(sorted(installed_pkgs))
+            (bin_dir / "dpkg").write_text(
+                f"#!/bin/sh\nfor p in {pkg_list}; do [ \"$2\" = \"$p\" ] && exit 0; done\nexit 1\n",
+                encoding="utf-8",
+            )
+            alts_body = "\\n".join(glx_alts)
+            on_set = ""
+            if create_glx_modprobe_on_set:
+                on_set = (
+                    f'touch "{root}/etc/modprobe.d/nvidia-blacklists-nouveau.conf" '
+                    f'"{root}/etc/modprobe.d/nvidia.conf"\n'
+                )
+            (bin_dir / "update-alternatives").write_text(
+                f"#!/bin/sh\necho \"$*\" >> \"{ua_log}\"\n"
+                f"if [ \"$1\" = \"--list\" ] && [ \"$2\" = \"glx\" ]; then\n"
+                f"  [ -n \"{alts_body}\" ] && printf '{alts_body}\\n'\n"
+                f"  exit 0\n"
+                f"fi\n"
+                f"{on_set}exit 0\n",
+                encoding="utf-8",
+            )
+            (bin_dir / "ldconfig").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (bin_dir / "update-initramfs").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (bin_dir / "lsinitramfs").write_text(
+                f"#!/bin/sh\nprintf '%s\\n' '{initrd_entries}'\n",
+                encoding="utf-8",
+            )
+            for tool in ("dpkg", "update-alternatives", "ldconfig", "update-initramfs", "lsinitramfs"):
+                (bin_dir / tool).chmod(0o755)
+
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "DOTFILES_TEST_ROOT": str(root),
+            }
+            res = subprocess.run(["/bin/sh", str(hook)], text=True, capture_output=True, env=env, timeout=15)
+            return res, ua_log
+
+        # 1. Official NVIDIA 620.x GLVND with /usr/lib/nvidia/alternate-install-present present
+        #    (even if glx-alternative-mesa registered /usr/lib/mesa-diverted).
+        r1, ua1 = _run_hook(
+            {"nvidia-driver", "nvidia-open", "nvidia-kernel-open-dkms"},
+            ["/usr/lib/mesa-diverted"],
+            "usr/lib/modules/6.12/updates/dkms/nvidia.ko.zst",
+            create_usr_lib_nvidia=True,
+            write_nvidia_conf="blacklist nouveau\nblacklist nova-core\n",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertIn("NVIDIA kernel modules embedded", r1.stdout)
+        self.assertNotIn("--set glx /usr/lib/nvidia", ua1.read_text(encoding="utf-8"))
+
+        # 2. Legacy Debian 550 glx-alternative-nvidia layout
+        r2, ua2 = _run_hook(
+            {"nvidia-driver", "nvidia-open-kernel-dkms"},
+            ["/usr/lib/mesa-diverted", "/usr/lib/nvidia"],
+            "usr/lib/modules/6.12/updates/dkms/nvidia-current-open.ko.xz",
+            create_usr_lib_nvidia=True,
+            write_nvidia_conf=None,
+            create_glx_modprobe_on_set=True,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("--quiet --set glx /usr/lib/nvidia", ua2.read_text(encoding="utf-8"))
+
+        # 3. Non-NVIDIA universal ISO cleanly skips
+        r3, _ = _run_hook(set(), [], "", create_usr_lib_nvidia=False, write_nvidia_conf=None)
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self.assertIn("skip", r3.stdout)
+
+        # 4. Missing blacklist nouveau fails closed
+        r4, _ = _run_hook(
+            {"nvidia-driver", "nvidia-open", "nvidia-kernel-open-dkms"},
+            [],
+            "usr/lib/modules/6.12/updates/dkms/nvidia.ko.zst",
+            create_usr_lib_nvidia=True,
+            write_nvidia_conf="# empty\n",
+        )
+        self.assertNotEqual(r4.returncode, 0)
+        self.assertIn("FATAL:", r4.stdout + r4.stderr)
 
 
 class TestPlasmaDesktopUsability(unittest.TestCase):

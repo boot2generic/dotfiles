@@ -4633,6 +4633,31 @@ chattr +i /etc/dotfiles/collector-hashes.sha256 2>/dev/null || true
   local log_grp
   log_grp="$(id -gn 2>/dev/null || echo adm)"
   sudo install -d -m 0700 -o root -g root /var/lib/dotfiles/seclog
+  # Pre-create and seal /etc/dotfiles/seclog.hmac (0600 root:root, +i) BEFORE
+  # harden_auditd activates watches on /etc/dotfiles and FS_IOC_SETFLAGS so the
+  # first post-harden seclog-append write emits zero policy_tamper/seclog_tamper
+  # noise. Preserve existing >=32-byte keys so existing log HMAC chains stay valid.
+  # Never pre-create ledger.hmac here: allowlist-ledgerctl creates ledger.hmac,
+  # allowlist-ledger.jsonl, and allowlist-anchor.state atomically together.
+  sudo bash -c '
+set -euo pipefail
+install -d -m 0755 -o root -g root /etc/dotfiles
+if [[ ! -f /etc/dotfiles/seclog.hmac ]] || (( $(stat -c "%s" /etc/dotfiles/seclog.hmac 2>/dev/null || echo 0) < 32 )); then
+  chattr -i /etc/dotfiles/seclog.hmac 2>/dev/null || true
+  umask 077
+  head -c 32 /dev/urandom > /etc/dotfiles/seclog.hmac
+  chown root:root /etc/dotfiles/seclog.hmac
+  chmod 0600 /etc/dotfiles/seclog.hmac
+else
+  st_meta="$(stat -c "%u:%g:%a" /etc/dotfiles/seclog.hmac 2>/dev/null || true)"
+  if [[ "$st_meta" != "0:0:600" ]]; then
+    chattr -i /etc/dotfiles/seclog.hmac 2>/dev/null || true
+    chown root:root /etc/dotfiles/seclog.hmac
+    chmod 0600 /etc/dotfiles/seclog.hmac
+  fi
+fi
+chattr +i /etc/dotfiles/seclog.hmac 2>/dev/null || true
+'
   # Migrate legacy state/lock files out of /var/log/dotfiles into root-only /var/lib/dotfiles/seclog
   # so normal seclog-append / allowlist-ledgerctl calls never trigger auditd rules on /var/log/dotfiles.
   sudo bash -c '
@@ -5429,7 +5454,6 @@ harden_phase() {
   local _optimistic_measures="${measures}auditd,narrow-sudo"
   _write_hardened_marker "${_optimistic_measures%,}" \
     || warn "(could not write ${HARDENED_MARKER}; status indicators may show install mode)"
-  _reconcile_policy_seal_if_needed "$_has_policy_key"
   if harden_auditd; then
     measures+="auditd,"
   else
@@ -5443,6 +5467,7 @@ harden_phase() {
     die "(sudoers step failed — refusing to leave system half-hardened)"
   fi
   measures+="narrow-sudo,"
+  _reconcile_policy_seal_if_needed "$_has_policy_key"
   _refresh_post_harden_baselines
   echo
   ok "Hardening complete."
@@ -5978,12 +6003,15 @@ security_baseline_phase() {
 
   log "applying missing baseline pieces (idempotent; existing rules preserved)…"
   echo
+  local _paused_audit_rules=0
+  if sudo test -f /etc/audit/rules.d/dotfiles.rules 2>/dev/null; then
+    _paused_audit_rules=1
+    sudo rm -f /etc/audit/rules.d/dotfiles.rules /etc/audit/rules.d/dotfiles-integrity.rules 2>/dev/null || true
+    have augenrules && sudo augenrules --load >/dev/null 2>&1 || true
+  fi
   local applied=""
   if _needs "$s_uu" unattended-upgrades; then
     harden_uu && applied+="unattended-upgrades " || warn "(unattended-upgrades step had warnings)"
-  fi
-  if _needs "$s_audit" auditd; then
-    harden_auditd && applied+="auditd " || warn "(auditd step had warnings)"
   fi
   if _needs "$s_sysctl" sysctl; then
     harden_sysctl && applied+="sysctl " || warn "(sysctl hardening step had warnings)"
@@ -6019,12 +6047,16 @@ security_baseline_phase() {
      && [[ " $applied " == *" egress-guard "* || " $applied " == *" usbguard "* || " $applied " == *" seclog-tier2 "* ]]; then
     sudo "$LEDGER_HELPER_DST" record --authorized --kind=init --actor="${USER}" >/dev/null 2>&1 || true
   fi
-  # Probe policy.key.enc and write /etc/dotfiles-hardened BEFORE harden_sudo
-  # narrows sudoers so install-mode --bypass runs never stall on sudo install/test.
+  # Probe policy.key.enc and write /etc/dotfiles-hardened BEFORE auditd &
+  # harden_sudo activate so policy writes never emit self-generated policy_tamper.
   local _has_policy_key=0
   sudo test -f /etc/dotfiles/policy.key.enc 2>/dev/null && _has_policy_key=1
   local _will_harden_sudo=0
   _needs "$s_sudo" narrow-sudo && _will_harden_sudo=1
+  local _will_harden_audit=0
+  if _needs "$s_audit" auditd || (( _paused_audit_rules )); then
+    _will_harden_audit=1
+  fi
 
   # Compose the marker from the FINAL state without re-probing: after
   # the sudoers narrow, the two root-gated probes (sudoers, ufw) would
@@ -6051,6 +6083,9 @@ security_baseline_phase() {
   for m in $applied; do
     [[ ",$final," == *",$m,"* ]] || final+="$m,"
   done
+  if (( _will_harden_audit )) && [[ ",$final," != *",auditd,"* ]]; then
+    final+="auditd,"
+  fi
   if (( _will_harden_sudo )) && [[ ",$final," != *",narrow-sudo,"* ]]; then
     final+="narrow-sudo,"
   fi
@@ -6059,6 +6094,19 @@ security_baseline_phase() {
   [[ -f "$HARDENED_MARKER" ]] && _had_marker=1
   _write_hardened_marker "${final%,}" \
     || warn "(could not write ${HARDENED_MARKER}; status indicators may show install mode)"
+  if (( _will_harden_audit )); then
+    if harden_auditd; then
+      _needs "$s_audit" auditd && applied+="auditd "
+    else
+      warn "(auditd step had warnings)"
+      if _needs "$s_audit" auditd; then
+        final="${final//auditd,/}"
+        _write_hardened_marker "${final%,}" \
+          || warn "(could not update ${HARDENED_MARKER} without auditd)"
+      fi
+    fi
+    sudo rm -f /run/dotfiles/audit.cursor 2>/dev/null || true
+  fi
   if (( _will_harden_sudo )); then
     if ! harden_sudo; then
       (( ! _had_marker )) && sudo rm -f "$HARDENED_MARKER" 2>/dev/null || true
