@@ -97,6 +97,8 @@ if [[ "$(id -u)" -ne 0 ]] && command -v unshare >/dev/null 2>&1 && unshare -r tr
   echo "=== 2b/3 Root-UID container parity check (unshare -r) ==="
   unshare -r /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc tests/test_app_correlation_and_alerts.py -v
   unshare -r /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc tests/test_ci_uid0_and_crashpad.py -v
+  unshare -r /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc tests/test_audit_regressions.py -v
+  unshare -r /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc tests/test_purple_team_and_usability.py -v
 fi
 
 echo

@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import importlib.machinery
 import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -405,24 +406,66 @@ class TestPurpleTeamFindings(unittest.TestCase):
                 "check": "selftest",
                 "summary": "first post-harden write",
             }) + "\n"
-            res = subprocess.run(
-                ["/usr/bin/python3", "-I", str(seclog_bin)],
-                input=payload,
-                text=True,
-                capture_output=True,
-                env=env,
-                timeout=15,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
+            # Execute seclog-append in-process with geteuid() mocked to non-root so
+            # DOTFILES_SECLOG_* test overrides work identically inside uid==0 CI
+            # containers (where production seclog-append intentionally ignores env overrides).
+            fake_stdin = io.TextIOWrapper(io.BytesIO(payload.encode("utf-8")), encoding="utf-8")
+            with mock.patch.object(os, "geteuid", return_value=1000), \
+                 mock.patch.dict(os.environ, env, clear=False), \
+                 mock.patch.object(sys, "argv", ["seclog-append"]), \
+                 mock.patch.object(sys, "stdin", fake_stdin):
+                loader = importlib.machinery.SourceFileLoader("seclog_append_test", str(seclog_bin))
+                spec = importlib.util.spec_from_loader("seclog_append_test", loader)
+                self.assertIsNotNone(spec)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                rc = mod.main()
+            self.assertEqual(rc, 0)
             st_after = hmac_file.stat()
             self.assertEqual(st_after.st_ino, st_before.st_ino)
             self.assertEqual(hmac_file.read_bytes(), pre_key)
 
             rec = json.loads(log_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(rec["seq"], 1)
             got_hmac = rec.pop("hmac")
             canon = json.dumps(rec, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
             expected = hmac.new(pre_key, canon.encode("utf-8"), hashlib.sha256).hexdigest()
             self.assertEqual(got_hmac, expected)
+
+            # Verify real /usr/bin/python3 -I entrypoint rejects CLI args in all UIDs
+            # without touching /var/log/dotfiles.
+            r_arg = subprocess.run(
+                ["/usr/bin/python3", "-I", str(seclog_bin), "--forbid-arg"],
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(r_arg.returncode, 1)
+            self.assertIn("arguments are not accepted", r_arg.stderr)
+
+            # When running non-root, also exercise chained record #2 via real subprocess.
+            if os.geteuid() != 0:
+                payload2 = json.dumps({
+                    "ts": "2027-01-01T00:00:01Z",
+                    "sev": "info",
+                    "check": "selftest",
+                    "summary": "second chained write",
+                }) + "\n"
+                r_sub = subprocess.run(
+                    ["/usr/bin/python3", "-I", str(seclog_bin)],
+                    input=payload2,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                )
+                self.assertEqual(r_sub.returncode, 0, r_sub.stderr)
+                lines = log_file.read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(len(lines), 2)
+                rec2 = json.loads(lines[1])
+                self.assertEqual(rec2["seq"], 2)
+                self.assertEqual(rec2["prev_hmac"], got_hmac)
 
     def test_generic_os_5025_nvidia_glx_hook_handles_glvnd_with_usr_lib_nvidia_dir(self) -> None:
         candidates = [REPO_ROOT.parent / "Generic-OS" / "iso", REPO_ROOT.parent / "iso"]
