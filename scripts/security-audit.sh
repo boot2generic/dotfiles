@@ -928,6 +928,36 @@ def gate_privilege_boundaries() -> None:
     if "_load_verified_root_proc_forensics" not in ndp_txt:
         findings.append("net-defense-probe missing _load_verified_root_proc_forensics shared delegation")
 
+    # 2ak. Purple Team empirical fixes & Plasma desktop usability invariants
+    if ebpf_svc.is_file() and "CAP_SYS_PTRACE" not in ebpf_svc.read_text(encoding="utf-8", errors="ignore"):
+        findings.append("dotfiles-ebpf-guard.service missing CAP_SYS_PTRACE (causes TAMPER_SNIFF against net-defense-probe)")
+    ebpf_sh = repo / "scripts/lib/ebpf-guard.sh"
+    if ebpf_sh.is_file():
+        esh_txt = ebpf_sh.read_text(encoding="utf-8", errors="ignore")
+        if "/run/dotfiles-cc." in esh_txt or "/usr/local/lib/dotfiles/.ebpf-cc." not in esh_txt:
+            findings.append("scripts/lib/ebpf-guard.sh must stage compilation under exec-capable /usr/local/lib/dotfiles/.ebpf-cc.*")
+    int_txt = (repo / "config/conky/integrity.py").read_text(encoding="utf-8", errors="ignore")
+    if "_stat_file" not in int_txt or "integrity_events" not in ndp_txt:
+        findings.append("integrity.py / net-defense-probe missing O_NOATIME kernel audit integrity_events detection")
+    lp_txt = (repo / "config/conky/listenports.py").read_text(encoding="utf-8", errors="ignore")
+    if "_is_wildcard_lolbin_listener" not in lp_txt:
+        findings.append("listenports.py missing _is_wildcard_lolbin_listener bind-shell guard")
+    if "is_verified_ide_electron_node_helper" not in pf_txt or "is_suspicious_node_options" not in pf_txt:
+        findings.append("proc_forensics.py missing IDE-safe ELECTRON_RUN_AS_NODE / NODE_OPTIONS helpers")
+    if 'b"ELECTRON_RUN_AS_NODE="' not in hp_txt or 'b"NODE_OPTIONS="' not in hp_txt:
+        findings.append("health.py check_runtime_integrity missing ELECTRON_RUN_AS_NODE / NODE_OPTIONS scan")
+    if "_is_verified_ebpf_runtime_sock_event" not in ndp_txt:
+        findings.append("net-defense-probe missing _is_verified_ebpf_runtime_sock_event strict filter")
+    if ti_py.is_file() and "_has_https_egress_connectivity" not in ti_py.read_text(encoding="utf-8", errors="ignore"):
+        findings.append("threat_intel.py missing _has_https_egress_connectivity fast offline preflight")
+    if gen_os:
+        cfg_env = gen_os / "iso/config.env"
+        mkk2 = gen_os / "iso/make-kali-key.sh"
+        if cfg_env.is_file() and "archive-key.asc" not in cfg_env.read_text(encoding="utf-8", errors="ignore"):
+            findings.append("Generic-OS/iso/config.env must use upstream https://archive.kali.org/archive-key.asc")
+        if mkk2.is_file() and "--dearmor" not in mkk2.read_text(encoding="utf-8", errors="ignore"):
+            findings.append("Generic-OS/iso/make-kali-key.sh must dearmor ASCII-armored Kali key to binary .gpg")
+
     record("2. Privilege-Boundary Static Invariants", len(findings) == 0,
            "all 6 boundary invariants verified" if not findings else f"{len(findings)} violation(s)",
            findings[:25])

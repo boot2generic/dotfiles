@@ -2515,6 +2515,91 @@ def _is_trusted_lib_dir(
     return False
 
 
+_IDE_ELECTRON_BINS = frozenset({"codium", "code", "code-oss"})
+_IDE_NODE_ABUSE_FLAGS = frozenset({
+    "-e", "--eval", "-p", "--print", "-i", "--interactive",
+    "--inspect", "--inspect-brk", "--inspect-port", "--remote-debugging-port",
+    "-r", "--require", "--import", "--loader", "--experimental-loader",
+})
+_NODE_OPT_HIJACK_FLAGS = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader",
+    "--inspect", "--inspect-brk", "--inspect-port", "--inspect-publish-uid",
+    "--openssl-config", "--icu-data-dir", "--title",
+})
+
+
+def is_verified_ide_electron_node_helper(
+    pid: str | int | None,
+    exe_clean: str,
+    cmd_tokens: list[str] | None = None,
+) -> bool:
+    """True ONLY for legitimate root-owned VSCodium/VS Code internal worker
+    processes (`ELECTRON_RUN_AS_NODE=1` executing an immutable root-owned
+    bootstrap/server script under `/usr/share/`, `/usr/lib/`, or `/opt/` with
+    zero inline-eval or debugger flags). Discord/Signal/Obsidian/user binaries
+    always return False."""
+    if not exe_clean:
+        return False
+    bname = os.path.basename(exe_clean).lower()
+    if bname not in _IDE_ELECTRON_BINS or not is_root_owned_immutable_bin(exe_clean):
+        return False
+    tokens = cmd_tokens
+    if tokens is None:
+        if pid is None:
+            return False
+        try:
+            raw_cmd = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+            tokens = [t.decode("utf-8", "replace") for t in raw_cmd.split(b"\x00") if t]
+        except (OSError, ValueError):
+            return False
+    if len(tokens) < 2:
+        return False
+    script_arg = ""
+    for tok in tokens[1:]:
+        low = tok.lower()
+        flag_head = low.split("=", 1)[0]
+        if flag_head in _IDE_NODE_ABUSE_FLAGS:
+            return False
+        if not script_arg and not tok.startswith("-"):
+            script_arg = tok
+    if not script_arg or not script_arg.startswith("/"):
+        return False
+    try:
+        real_script = os.path.realpath(script_arg)
+    except OSError:
+        return False
+    if not real_script.startswith(("/usr/share/", "/usr/lib/", "/opt/")):
+        return False
+    return is_root_owned_immutable_bin(real_script)
+
+
+def is_suspicious_node_options(val: str, exe_clean: str = "") -> bool:
+    """Flag code-injection/debugger flags (`--require`, `-r`, `--import`,
+    `--loader`, `--inspect*`, `--openssl-config`) in `NODE_OPTIONS`, as well as
+    any non-empty `NODE_OPTIONS` on non-IDE Electron apps (Discord/Signal/Obsidian),
+    while permitting benign developer memory/GC flags like
+    `--max-old-space-size=4096 --no-warnings` on `node`."""
+    s = (val or "").strip()
+    if not s:
+        return False
+    try:
+        import shlex
+        toks = shlex.split(s)
+    except ValueError:
+        return True
+    if not toks:
+        return False
+    for tok in toks:
+        head = tok.split("=", 1)[0].lower()
+        if head in _NODE_OPT_HIJACK_FLAGS:
+            return True
+    bname = os.path.basename(exe_clean).lower() if exe_clean else ""
+    if bname and bname not in ({"node", "nodejs", "npm", "npx", "pnpm", "yarn", "tsx", "esbuild"} | _IDE_ELECTRON_BINS):
+        if bname in DESKTOP_APP_PROFILES:
+            return True
+    return False
+
+
 def is_pid_runtime_hijacked(
     pid: str | int | None,
     exe_clean: str,
@@ -2615,8 +2700,16 @@ def is_pid_runtime_hijacked(
         val = env_map.get(key, b"").strip()
         if not val:
             continue
-        if key == b"ELECTRON_RUN_AS_NODE" and val.lower() in (b"0", b"false", b"no"):
-            continue
+        if key == b"ELECTRON_RUN_AS_NODE":
+            if val.lower() in (b"0", b"false", b"no"):
+                continue
+            if is_verified_ide_electron_node_helper(pid_i, exe_clean):
+                continue
+            return True
+        if key == b"NODE_OPTIONS":
+            if not is_suspicious_node_options(val.decode("utf-8", "replace"), exe_clean):
+                continue
+            return True
         if key in (b"PYTHONPATH", b"PYTHONSTARTUP") and not exe_b.startswith("python"):
             continue
         if key == b"PERL5OPT" and not exe_b.startswith("perl"):

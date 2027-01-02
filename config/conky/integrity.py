@@ -65,6 +65,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.pycache_prefix = "/dev/null/no-pyc"
+
 CONKY_DIR = Path.home() / ".config" / "conky"
 MANIFEST = CONKY_DIR / ".integrity-paths"
 BASELINE = CONKY_DIR / "baseline-integrity.txt"
@@ -448,6 +451,178 @@ def _save_tripped(tripped: dict[str, dict]) -> None:
             pass
 
 
+def _stat_file() -> Path:
+    """Resolve dynamically from CONKY_DIR so tests patching CONKY_DIR stay isolated."""
+    return CONKY_DIR / ".integrity-stat.json"
+
+
+def _load_stat_cache() -> dict[str, dict]:
+    try:
+        data = json.loads(_stat_file().read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_stat_cache(cache: dict[str, dict]) -> None:
+    sf = _stat_file()
+    tmp = sf.with_name(f"{sf.name}.tmp.{os.getpid()}")
+    try:
+        CONKY_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(CONKY_DIR, 0o700)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cache, f, separators=(",", ":"))
+        os.replace(tmp, sf)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _record_armed_stat(path: Path, cache: dict[str, dict]) -> None:
+    """Capture kernel-enforced stat metadata right after arming/rearming so
+    steady-state scans only call stat() (zero open() -> zero self audit events)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return
+    cache[str(path)] = {
+        "ino": st.st_ino,
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ctime_ns": st.st_ctime_ns,
+        "armed_ts": time.time(),
+    }
+
+
+def _query_audit_integrity_raw() -> str:
+    """Query kernel audit integrity watch once per scan (CLI fallback when
+    net-defense-probe payload is not supplied)."""
+    if not (
+        os.path.exists("/etc/dotfiles-hardened")
+        or os.path.exists("/etc/audit/rules.d/dotfiles-integrity.rules")
+    ):
+        return ""
+    for ausearch_bin in ("/usr/sbin/ausearch", "/usr/bin/ausearch"):
+        if not os.path.exists(ausearch_bin):
+            continue
+        try:
+            r = subprocess.run(
+                ["sudo", "-n", ausearch_bin, "--input-logs", "-i",
+                 "-k", AUDIT_KEY, "-ts", "recent"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=4,
+            )
+            if r.returncode == 0 and r.stdout:
+                return r.stdout
+        except Exception:
+            continue
+    return ""
+
+
+def _parse_ausearch_integrity_events(raw: str) -> list[dict]:
+    """Parse `ausearch --input-logs -i -k integrity -ts recent` blocks into
+    `{path, comm, exe, pid, uid, ts}` records."""
+    if not raw:
+        return []
+    out: list[dict] = []
+    for block in raw.split("----"):
+        ts_val = 0.0
+        comm = ""
+        exe = ""
+        pid = 0
+        uid: int | None = None
+        paths: list[str] = []
+        for ln in block.splitlines():
+            if "type=SYSCALL" in ln:
+                mts = re.search(r"msg=audit\((\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.(\d+))?:\d+\)", ln)
+                if mts:
+                    d_s, t_s, ms_s = mts.group(1), mts.group(2), mts.group(3) or "0"
+                    fmt = "%m/%d/%Y %H:%M:%S" if "/" in d_s else "%Y-%m-%d %H:%M:%S"
+                    try:
+                        ts_val = time.mktime(time.strptime(f"{d_s} {t_s}", fmt)) + float(f"0.{ms_s}")
+                    except ValueError:
+                        ts_val = 0.0
+                mc = re.search(r'\bcomm="?([^"\s]+)"?', ln)
+                me = re.search(r'\bexe="?([^"\s]+)"?', ln)
+                mp = re.search(r"\bpid=(\d+)", ln)
+                mu = re.search(r"\buid=(\d+)", ln)
+                if mc:
+                    comm = mc.group(1)
+                if me:
+                    exe = me.group(1)
+                if mp:
+                    pid = int(mp.group(1))
+                if mu:
+                    uid = int(mu.group(1))
+            elif "type=PATH" in ln:
+                mn = re.search(r'\bname="?([^"\s]+)"?', ln)
+                if mn and mn.group(1) != "(null)":
+                    paths.append(mn.group(1))
+        if ts_val > 0.0 and paths:
+            for p_s in paths:
+                out.append({
+                    "path": p_s, "comm": comm or "(unknown)", "exe": exe,
+                    "pid": pid, "uid": uid, "ts": ts_val,
+                })
+    return out
+
+
+def _match_audit_integrity_event(
+    path: Path,
+    armed_ts: float,
+    audit_events: list[dict],
+) -> dict | None:
+    """Return the latest kernel `-k integrity` audit event targeting `path`
+    strictly AFTER `armed_ts` (catches same-UID `O_NOATIME` and `noatime` reads)."""
+    if not audit_events:
+        return None
+    targets = {str(path)}
+    try:
+        targets.add(os.path.realpath(path))
+    except OSError:
+        pass
+    best: dict | None = None
+    best_ts = armed_ts + 0.05
+    for ev in audit_events:
+        try:
+            ev_ts = float(ev.get("ts", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if ev_ts <= best_ts:
+            continue
+        ev_p = str(ev.get("path") or "")
+        if not ev_p:
+            continue
+        if ev_p in targets:
+            best = ev
+            best_ts = ev_ts
+            continue
+        try:
+            if os.path.isabs(ev_p) and os.path.realpath(ev_p) in targets:
+                best = ev
+                best_ts = ev_ts
+        except OSError:
+            pass
+    return best
+
+
+def _format_audit_actor(ev: dict) -> str:
+    actor = str(ev.get("comm") or "") or str(ev.get("exe") or "(unknown)")
+    pid = ev.get("pid")
+    uid = ev.get("uid")
+    bits = actor
+    if pid:
+        bits += f"[{pid}]"
+    if uid is not None:
+        bits += f" uid={uid}"
+    return bits
+
+
 # ── Public API (used by health.py) ──────────────────────────
 def ensure() -> None:
     """Create sentinels that have NEVER been set up + baseline them.  A
@@ -456,7 +631,9 @@ def ensure() -> None:
     reports it and the operator re-arms explicitly."""
     token = _token()
     base = _load_baseline()
+    stat_cache = _load_stat_cache()
     changed = False
+    stat_changed = False
     for p in _sentinels():
         sp = str(p)
         if not p.exists():
@@ -466,29 +643,50 @@ def ensure() -> None:
                     if sha:
                         base[sp] = sha
                         changed = True
+                        _record_armed_stat(p, stat_cache)
+                        stat_changed = True
         elif sp not in base:
             sha = _hash_noatime(p)
             if sha:
                 base[sp] = sha
                 changed = True
+                _record_armed_stat(p, stat_cache)
+                stat_changed = True
+        elif sp not in stat_cache:
+            _record_armed_stat(p, stat_cache)
+            stat_changed = True
     if changed:
         _save_baseline(base)
+    if stat_changed:
+        _save_stat_cache(stat_cache)
 
 
 def count() -> int:
     return sum(1 for p in _sentinels() if p.exists())
 
 
-def scan() -> list[dict]:
+def scan(probe: dict | None = None) -> list[dict]:
     """Check every sentinel; return trip events (empty == clean).  Each
     event: {path, kind: read|modified|deleted, [atime], + attribution}.
     Persists read trips in TRIPPED_FILE so a one-shot read stays red on
-    the panel until the operator investigates and runs `--reset`."""
+    the panel until the operator investigates and runs `--reset`.
+
+    Zero-open steady state: once armed, untouched sentinels are polled via
+    `stat()` only (never calling `open()` or `utime()`), so any post-arming
+    kernel `auditd -k integrity` event unconditionally catches stealth
+    `O_NOATIME` and `noatime` reads without self-tripping."""
     base = _load_baseline()
+    stat_cache = _load_stat_cache()
     tripped = _load_tripped()
     tripped_changed = False
     events: list[dict] = []
     changed_base = False
+    stat_changed = False
+
+    audit_events: list[dict] | None = None
+    if isinstance(probe, dict) and isinstance(probe.get("integrity_events"), list):
+        audit_events = list(probe.get("integrity_events") or [])
+
     for p in _sentinels():
         sp = str(p)
         if not p.exists():
@@ -498,27 +696,51 @@ def scan() -> list[dict]:
                 events.append(ev)
             continue
         try:
-            st = p.stat()              # stat does NOT bump atime
+            st = p.stat()              # stat does NOT bump atime or trigger audit -p rwa
         except OSError:
             continue
-        atime = st.st_atime            # captured BEFORE we hash
-        sha = _hash_noatime(p)
-        if sha is None:
-            continue
+        atime = st.st_atime
         known = base.get(sp)
+        meta = stat_cache.get(sp)
+        atime_tripped = (
+            (st.st_mtime >= READ_THRESHOLD and atime > (st.st_mtime + ATIME_BUMP_EPSILON_S))
+            or (st.st_mtime < READ_THRESHOLD and atime > READ_THRESHOLD)
+        )
+        meta_changed = (
+            meta is None
+            or st.st_ino != meta.get("ino")
+            or st.st_size != meta.get("size")
+            or st.st_mtime_ns != meta.get("mtime_ns")
+            or st.st_ctime_ns != meta.get("ctime_ns")
+        )
+
+        # Only open() the file to re-hash when newly baselined, stat metadata
+        # drifted (write/truncate/chmod/utime updates kernel ctime_ns), or atime tripped.
+        if known is None or meta_changed or atime_tripped:
+            sha = _hash_noatime(p)
+            if sha is None:
+                continue
+        else:
+            sha = known
+
         if known is None:
             base[sp] = sha
             changed_base = True
             _rearm(p, st.st_mtime_ns)
+            _record_armed_stat(p, stat_cache)
+            stat_changed = True
             continue
+
         if sha != known:
             ev = {"path": sp, "kind": "modified"}
             ev.update(_actor(p))
             events.append(ev)
-        elif (
-            (st.st_mtime >= READ_THRESHOLD and atime > (st.st_mtime + ATIME_BUMP_EPSILON_S))
-            or (st.st_mtime < READ_THRESHOLD and atime > READ_THRESHOLD)
-        ):
+            _rearm(p, st.st_mtime_ns)
+            _record_armed_stat(p, stat_cache)
+            stat_changed = True
+            continue
+
+        if atime_tripped:
             ev = {"path": sp, "kind": "read",
                   "atime": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                          time.gmtime(atime))}
@@ -526,12 +748,57 @@ def scan() -> list[dict]:
             tripped[sp] = ev
             tripped_changed = True
             events.append(ev)
-        elif sp in tripped:
+            _rearm(p, st.st_mtime_ns)
+            _record_armed_stat(p, stat_cache)
+            stat_changed = True
+            continue
+
+        if sp in tripped:
             # Previously read and not yet cleared via --reset.
             events.append(tripped[sp])
-        _rearm(p, st.st_mtime_ns)
+            continue
+
+        # Stealth O_NOATIME / noatime detection via kernel auditd (-k integrity):
+        # runs unconditionally even when st_atime did not change.
+        if audit_events is None:
+            audit_events = _parse_ausearch_integrity_events(_query_audit_integrity_raw())
+        armed_ts = float((meta or {}).get("armed_ts", 0.0))
+        if armed_ts > 0.0 and audit_events:
+            hit = _match_audit_integrity_event(p, armed_ts, audit_events)
+            if hit is not None:
+                ev_ts = float(hit.get("ts", time.time()))
+                ev = {
+                    "path": sp,
+                    "kind": "read",
+                    "atime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ev_ts)),
+                    "audit": _format_audit_actor(hit),
+                    "method": "audit_noatime",
+                }
+                openers = _proc_openers(p)
+                if openers:
+                    ev["open_now"] = openers
+                tripped[sp] = ev
+                tripped_changed = True
+                events.append(ev)
+                if isinstance(meta, dict):
+                    meta["armed_ts"] = max(time.time(), ev_ts)
+                    stat_changed = True
+                continue
+
+        # Re-park only if mtime is too recent (<48h) or metadata cache needed sync.
+        now_ns = int(time.time() * 1_000_000_000)
+        if (now_ns - st.st_mtime_ns) < 2 * 86400 * 1_000_000_000:
+            _rearm(p, st.st_mtime_ns)
+            _record_armed_stat(p, stat_cache)
+            stat_changed = True
+        elif meta_changed:
+            _record_armed_stat(p, stat_cache)
+            stat_changed = True
+
     if changed_base:
         _save_baseline(base)
+    if stat_changed:
+        _save_stat_cache(stat_cache)
     if tripped_changed:
         _save_tripped(tripped)
     return events
@@ -542,6 +809,7 @@ def reset() -> dict:
     tripped state).  Overwrites — investigate before running."""
     token = _token()
     base: dict[str, str] = {}
+    stat_cache: dict[str, dict] = {}
     regenerated = []
     for p in _sentinels():
         try:
@@ -558,10 +826,12 @@ def reset() -> dict:
             sha = _hash_noatime(p)
             if sha:
                 base[str(p)] = sha
+                _record_armed_stat(p, stat_cache)
                 regenerated.append(str(p))
         except OSError:
             pass
     _save_baseline(base)
+    _save_stat_cache(stat_cache)
     _save_tripped({})
     return {"regenerated": regenerated}
 
@@ -569,6 +839,9 @@ def reset() -> dict:
 # ── CLI ──────────────────────────────────────────────────────
 def main(argv: list[str]) -> int:
     args = argv[1:]
+    if args and args[0] == "--ensure":
+        ensure()
+        return 0
     if args and args[0] == "--reset":
         res = reset()
         print(f"re-baselined {len(res['regenerated'])} monitored file(s)")

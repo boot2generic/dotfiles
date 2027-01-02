@@ -28,6 +28,7 @@ import concurrent.futures
 import ipaddress
 import json
 import os
+import socket
 import ssl
 import stat
 import sys
@@ -501,6 +502,33 @@ def _atomic_write_json(path: str, doc: dict, mode: int = 0o644) -> None:
     _atomic_write_text(path, json.dumps(doc, separators=(",", ":")), mode=mode)
 
 
+def _has_https_egress_connectivity(timeout: float = 2.5) -> bool:
+    """Fast TCP:443 preflight across 3 distinct feed hosts so air-gapped or
+    offline hosts return in <= 2.5s instead of hanging across 8 HTTPS retries."""
+    probe_hosts = (
+        "feodotracker.abuse.ch",
+        "www.spamhaus.org",
+        "rules.emergingthreats.net",
+    )
+
+    def _probe(host: str) -> bool:
+        try:
+            with socket.create_connection((host, 443), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(probe_hosts)) as pool:
+        futs = [pool.submit(_probe, h) for h in probe_hosts]
+        for fut in concurrent.futures.as_completed(futs):
+            try:
+                if fut.result():
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def build_and_write_index(
     dest_dir: str,
     *,
@@ -522,7 +550,7 @@ def build_and_write_index(
 
     allow_nets = parse_feed_text(_read_optional_conf(local_allow_path), allow_doc=True)
 
-    if not skip_remote:
+    if not skip_remote and _has_https_egress_connectivity():
         def _worker(item: tuple[str, str, str]) -> tuple[str, str, list | None, str]:
             fname, fkey, url = item
             try:

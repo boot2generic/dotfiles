@@ -1842,7 +1842,7 @@ def check_pins() -> dict:
 
 
 # ── 21b. File-integrity sentinels ───────────────────────────
-def check_fs_integrity() -> dict:
+def check_fs_integrity(state_dir: str | None = None) -> dict:
     """Monitored files that nothing legitimate should ever read or modify;
     any access is a high-signal compromise indicator.  Delegates to
     integrity.py (creates the sentinels on first run, then polls).  Each
@@ -1856,7 +1856,8 @@ def check_fs_integrity() -> dict:
         return _row("file integrity", DIM, "module missing")
     try:
         integrity.ensure()
-        events = integrity.scan()
+        probe = _get_net_defense_probe(state_dir)
+        events = integrity.scan(probe=probe)
         n = integrity.count()
     except Exception as e:
         return _row("file integrity", DIM, f"err: {type(e).__name__}")
@@ -2206,6 +2207,42 @@ def _is_verified_ld_preload(
     return True
 
 
+def _check_electron_node_env_hijack(
+    var_name: str,
+    val: str,
+    pid: str,
+    *,
+    proc_exe_override: str | None = None,
+    cmd_tokens_override: list[str] | None = None,
+) -> bool:
+    """Evaluate `ELECTRON_RUN_AS_NODE` / `NODE_OPTIONS` for process-wide
+    `runtime guard` without false-positiving legitimate VSCodium Extension Host
+    workers or benign `NODE_OPTIONS=--max-old-space-size=...` dev tuning."""
+    s = (val or "").strip()
+    if not s:
+        return False
+    proc_exe = proc_exe_override
+    if proc_exe is None:
+        try:
+            proc_exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            proc_exe = ""
+    exe_clean = proc_exe[:-10] if proc_exe.endswith(" (deleted)") else proc_exe
+    if var_name == "ELECTRON_RUN_AS_NODE":
+        if s.lower() in ("0", "false", "no"):
+            return False
+        if _pf is not None and _pf.is_verified_ide_electron_node_helper(
+            pid, exe_clean, cmd_tokens=cmd_tokens_override
+        ):
+            return False
+        return True
+    if var_name == "NODE_OPTIONS":
+        if _pf is not None:
+            return _pf.is_suspicious_node_options(s, exe_clean)
+        return any(tok in s for tok in ("--require", "-r ", "--import", "--loader", "--inspect"))
+    return False
+
+
 def check_runtime_integrity(state_dir: str | None = None) -> dict:
     """Detect active process injection / sniffing indicators with zero root:
     /etc/ld.so.preload, per-process LD_PRELOAD, unexpected TracerPid ptrace
@@ -2277,6 +2314,12 @@ def check_runtime_integrity(state_dir: str | None = None) -> dict:
                         val = vraw.decode("utf-8", "replace").strip()
                         if val:
                             bad_hits.append(f"{vname.decode('ascii', 'ignore')} {comm}[{pid}]: {val[:32]}")
+                    elif kv.startswith((b"ELECTRON_RUN_AS_NODE=", b"NODE_OPTIONS=")):
+                        vname, vraw = kv.split(b"=", 1)
+                        vname_s = vname.decode("ascii", "ignore")
+                        val = vraw.decode("utf-8", "replace").strip()
+                        if val and _check_electron_node_env_hijack(vname_s, val, pid):
+                            bad_hits.append(f"{vname_s} {comm}[{pid}]: {val[:32]}")
             except OSError:
                 pass
     except OSError:
@@ -3634,7 +3677,8 @@ CHECKS = [
 # Checks that touch on-disk per-panel state (drift baselines / mullvad
 # toggle / fwupd cache / disk-boot probe) and therefore accept a `state_dir`.
 _STATE_CHECKS = {
-    check_policy_seal, check_egress_guard, check_ebpf_guard, check_allowlist_ledger, check_runtime_integrity,
+    check_policy_seal, check_egress_guard, check_ebpf_guard, check_allowlist_ledger,
+    check_fs_integrity, check_runtime_integrity,
     check_port_drift, check_module_drift, check_critical_file_drift,
     check_suid_drift, check_user_persist, check_boot_integrity,
     check_pkg_integrity, check_usb_guard, check_storage_health,

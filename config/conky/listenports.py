@@ -38,7 +38,7 @@ markup.  `python3 listenports.py` is byte-identical to the pre-split
 script.  The Plasma aggregator imports collect(state_dir=…) to run the
 same logic with its own baseline file.
 """
-import subprocess, re, json, os, sys, time
+import ipaddress, subprocess, re, json, os, sys, time
 
 sys.dont_write_bytecode = True
 sys.pycache_prefix = "/dev/null/no-pyc"
@@ -243,6 +243,63 @@ def _shorten_exe(p: str) -> str:
     return "…" + p[-(_EXE_MAX - 1):]
 
 
+_LOLBIN_EXACT_BINS = frozenset({
+    "sh", "bash", "dash", "zsh", "ksh", "ash", "csh", "tcsh", "fish",
+    "nc", "ncat", "netcat", "nc.openbsd", "nc.traditional", "socat", "cryptcat",
+    "busybox", "toybox", "awk", "gawk", "mawk", "nawk", "openssl", "telnetd",
+})
+_LOLBIN_INTERP_RE = re.compile(r"^(?:python|pypy|perl|ruby|php|lua)[0-9.]*$")
+_NODE_INLINE_FLAGS = frozenset({"-e", "--eval", "-p", "--print", "-i", "--interactive"})
+
+
+def _is_loopback_or_multicast_bind(bind: str) -> bool:
+    """True when `bind` is loopback (`127.*`, `::1`, `localhost`) or multicast
+    (`224.0.0.0/4`, `ff00::/8`), so local dev servers (`python3 -m http.server
+    --bind 127.0.0.1`, Vite `[::1]:5173`) never false-positive."""
+    raw = (bind or "").strip().strip("[]")
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    if not raw or raw in ("*", "0.0.0.0", "::"):
+        return False
+    if raw.lower() == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(raw)
+        return addr.is_loopback or addr.is_multicast
+    except ValueError:
+        return raw.startswith("127.")
+
+
+def _is_wildcard_lolbin_listener(
+    exe: str,
+    bind: str,
+    pid: str | None = None,
+    *,
+    cmd_tokens_override: list[str] | None = None,
+) -> bool:
+    """True when a shell/netcat/interpreter LOLBin binds to a wildcard or
+    non-loopback address (`0.0.0.0`, `::`, `*`, or NIC IP) — classic bind-shell
+    signature even when `/usr/bin/python3` or `/usr/bin/nc` is system-packaged."""
+    if not exe or exe == "?" or _is_loopback_or_multicast_bind(bind):
+        return False
+    clean = exe[:-10] if exe.endswith(" (deleted)") else (exe[:-9] if exe.endswith("(deleted)") else exe)
+    bname = os.path.basename(clean).lower()
+    if bname in _LOLBIN_EXACT_BINS or _LOLBIN_INTERP_RE.fullmatch(bname):
+        return True
+    if bname in ("node", "nodejs", "deno", "bun"):
+        tokens = cmd_tokens_override
+        if tokens is None and pid is not None:
+            try:
+                raw_cmd = open(f"/proc/{pid}/cmdline", "rb").read()
+                tokens = [t.decode("utf-8", "replace") for t in raw_cmd.split(b"\x00") if t]
+            except OSError:
+                tokens = []
+        for tok in (tokens or [])[1:]:
+            if tok in _NODE_INLINE_FLAGS or tok.startswith(("--eval=", "--print=")):
+                return True
+    return False
+
+
 def _classify_listener_exe(
     exe: str,
     pid: str | None,
@@ -309,8 +366,11 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> list[dict]
 
     allow_ub = telemetry_mode == "workstation"
 
-    def _is_suspect(exe: str, pid: str | None = None) -> bool:
-        return _classify_listener_exe(exe, pid, mounts, allow_user_bundle=allow_ub) == "bad"
+    def _is_suspect(exe: str, pid: str | None = None, bind: str = "") -> bool:
+        return (
+            _classify_listener_exe(exe, pid, mounts, allow_user_bundle=allow_ub) == "bad"
+            or _is_wildcard_lolbin_listener(exe, bind, pid)
+        )
 
     # In workstation mode, drop ephemeral UDP client UNCONN sockets
     # (32768..60999: HTTP/3 QUIC, WebRTC STUN/ICE, DNS/mDNS, notification
@@ -346,7 +406,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> list[dict]
     for port, (proc, proto, exe, bind, pid) in tcp.items():
         if port in merged:
             u_proc, _u_proto, u_exe, u_bind, u_pid = merged[port]
-            if _is_suspect(u_exe, u_pid) and not _is_suspect(exe, pid):
+            if _is_suspect(u_exe, u_pid, u_bind) and not _is_suspect(exe, pid, bind):
                 merged[port] = [u_proc, "T+U", u_exe, u_bind, u_pid]
             else:
                 merged[port] = [proc, "T+U", exe, bind, pid]
@@ -422,9 +482,10 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> list[dict]
 
         exe_deleted = exe.endswith("(deleted)")
         exe_cls = _classify_listener_exe(exe, pid, mounts, allow_user_bundle=allow_ub)
+        lolbin_exposed = _is_wildcard_lolbin_listener(exe, bind, pid)
         id_chk = _pf.verify_process_identity(pid, proc, mounts) if (_pf and pid) else {"ok": True}
         id_spoofed = not id_chk.get("ok", True)
-        exe_suspect = (exe_cls == "bad") or id_spoofed
+        exe_suspect = (exe_cls == "bad") or id_spoofed or lolbin_exposed
         proc_disp = proc
         if id_spoofed:
             badge_s = id_chk.get("badge") or "[SPOOF!]"
@@ -437,11 +498,15 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> list[dict]
         if exe_suspect:
             _suspect_listeners.append({"proto": proto, "port": port,
                                        "proc": proc_disp, "exe": exe,
+                                       "bind": bind,
                                        "deleted": exe_deleted,
-                                       "spoofed": id_spoofed})
+                                       "spoofed": id_spoofed,
+                                       "exposed_lolbin": lolbin_exposed})
         extra_l = [f"bind: {bind}:{port} ({proto})" + (f"  pid={pid}" if pid else "")]
         if id_spoofed and id_chk.get("reason"):
             extra_l.append(f"identity: {id_chk['reason']}")
+        if lolbin_exposed:
+            extra_l.append("anomaly: exposed shell/interpreter listener on non-loopback address")
         if exe_suspect:
             marker, sev = ("★" if is_new else "⚠"), "bad"
         elif exe_cls == "upgraded":

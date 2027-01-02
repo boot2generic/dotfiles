@@ -4383,7 +4383,7 @@ Cmnd_Alias DOTFILES_AUDITQ = \\
     /usr/sbin/ausearch --input-logs -i -k integrity -ts recent, \\
     /usr/sbin/ausearch --input-logs -i -k integrity
 
-Defaults!/usr/bin/ss, /usr/local/lib/dotfiles/critfile-hashes, /usr/local/lib/dotfiles/disk-boot-probe, /usr/local/lib/dotfiles/net-defense-probe !syslog, !pam_session
+Defaults!/usr/bin/ss, /usr/local/lib/dotfiles/critfile-hashes, /usr/local/lib/dotfiles/disk-boot-probe, /usr/local/lib/dotfiles/net-defense-probe, /usr/sbin/ausearch !syslog, !pam_session
 ${USER} ALL=(root) NOPASSWD: DOTFILES_VPN, DOTFILES_APT, DOTFILES_NET, DOTFILES_SECLOG, DOTFILES_CRITFILES, DOTFILES_AUDITQ
 EOF
 }
@@ -4598,7 +4598,7 @@ chattr +i "$dst" 2>/dev/null || true
       sudo systemctl enable --now dotfiles-threat-intel.timer >/dev/null 2>&1 || true
     fi
     if [[ "$HOME" != "/etc/skel" ]]; then
-      if sudo "$THREAT_HELPER_DST" --quiet 2>/dev/null; then
+      if timeout 25 sudo "$THREAT_HELPER_DST" --quiet 2>/dev/null; then
         ok "threat-intel: root index synced → /var/lib/dotfiles/threat-intel/index.json (12h timer active)"
       else
         warn "threat-intel: initial feed sync skipped (offline — 12h timer will retry)"
@@ -4629,7 +4629,7 @@ install -m 0644 -o root -g root /dev/stdin /etc/dotfiles/collector-hashes.sha256
 chattr +i /etc/dotfiles/collector-hashes.sha256 2>/dev/null || true
 '
   fi
-  harden_ebpf_guard || true
+  harden_ebpf_guard || warn "(dotfiles-ebpf-guard step had warnings)"
   local log_grp
   log_grp="$(id -gn 2>/dev/null || echo adm)"
   sudo install -d -m 0700 -o root -g root /var/lib/dotfiles/seclog
@@ -4877,6 +4877,10 @@ EOF
 # what gives `ausearch -k integrity` the comm/pid/uid of whoever touches a
 # monitored file, which health.py embeds into the alert.
 _install_integrity_audit_rules() {
+  if [[ "$HOME" != "/etc/skel" && -f "${HOME}/.config/conky/integrity.py" ]]; then
+    /usr/bin/python3 -I -B -X pycache_prefix=/dev/null/no-pyc \
+      "${HOME}/.config/conky/integrity.py" --ensure >/dev/null 2>&1 || true
+  fi
   local manifest="${HOME}/.config/conky/.integrity-paths"
   local tmp p
   local -a paths=()
@@ -4897,7 +4901,7 @@ _install_integrity_audit_rules() {
     # Manifest not bootstrapped yet (conky hasn't run) — fall back to the
     # documented defaults so the watches still land.
     paths=("${HOME}/.aws/credentials.bak" "${HOME}/.ssh/id_rsa_old" \
-           "${HOME}/Documents/passwords.txt")
+           "${HOME}/.config/gcloud/legacy_credentials.bak")
   fi
   (( ${#paths[@]} )) || return 0
   {
@@ -5391,12 +5395,18 @@ harden_phase() {
   ensure_sudo
   log "Running security-hardening pass — narrow sudoers, ufw, "
   log "unattended-upgrades, DNS-over-TLS.  Reverse with \`unharden\`."
+  # If re-hardening an already-hardened host, temporarily pause dotfiles audit
+  # watches while policy files are written so harden does not flood policy_tamper.
+  if sudo test -f /etc/audit/rules.d/dotfiles.rules 2>/dev/null; then
+    sudo rm -f /etc/audit/rules.d/dotfiles.rules /etc/audit/rules.d/dotfiles-integrity.rules 2>/dev/null || true
+    have augenrules && sudo augenrules --load >/dev/null 2>&1 || true
+  fi
   local measures=""
-  # NOTE: seclog MUST run before sudo — once sudoers is narrowed, the
-  # `sudo install/chattr` calls inside harden_seclog are no longer
-  # allowlisted and Tier-2 silently never arms.
+  # NOTE: seclog & auditd MUST run before sudo — once sudoers is narrowed, the
+  # `sudo install/chattr/augenrules` calls are no longer allowlisted.
+  # Load auditd rules AFTER all policy files & sentinels are written so harden
+  # never emits self-generated policy_tamper/seclog_tamper startup noise.
   harden_uu       && measures+="unattended-upgrades," || warn "(unattended-upgrades step had warnings)"
-  harden_auditd   && measures+="auditd,"              || warn "(auditd step had warnings)"
   harden_sysctl   && measures+="sysctl,"              || warn "(sysctl hardening step had warnings)"
   harden_dot      && measures+="dot,"                 || warn "(DNS-over-TLS step had warnings)"
   harden_ufw      && measures+="ufw,"                 || warn "(ufw step had warnings)"
@@ -5412,20 +5422,27 @@ harden_phase() {
   if [[ -x "$LEDGER_HELPER_DST" ]] && ! sudo test -s /var/log/dotfiles/allowlist-ledger.jsonl 2>/dev/null; then
     sudo "$LEDGER_HELPER_DST" record --authorized --kind=init --actor="${USER}" >/dev/null 2>&1 || true
   fi
-  # Probe policy.key.enc and write /etc/dotfiles-hardened BEFORE harden_sudo
-  # narrows sudoers (otherwise `sudo install` / `sudo test` prompt unexpectedly
-  # in --bypass mode; roll back the marker if harden_sudo fails).
+  # Probe policy.key.enc and write /etc/dotfiles-hardened BEFORE auditd & narrow
+  # sudo activate (roll back the marker if harden_sudo fails).
   local _has_policy_key=0
   sudo test -f /etc/dotfiles/policy.key.enc 2>/dev/null && _has_policy_key=1
-  local _optimistic_measures="${measures}narrow-sudo"
+  local _optimistic_measures="${measures}auditd,narrow-sudo"
   _write_hardened_marker "${_optimistic_measures%,}" \
     || warn "(could not write ${HARDENED_MARKER}; status indicators may show install mode)"
+  _reconcile_policy_seal_if_needed "$_has_policy_key"
+  if harden_auditd; then
+    measures+="auditd,"
+  else
+    warn "(auditd step had warnings)"
+    _write_hardened_marker "${measures}narrow-sudo" \
+      || warn "(could not update ${HARDENED_MARKER} without auditd)"
+  fi
+  sudo rm -f /run/dotfiles/audit.cursor 2>/dev/null || true
   if ! harden_sudo; then
     sudo rm -f "$HARDENED_MARKER" 2>/dev/null || true
     die "(sudoers step failed — refusing to leave system half-hardened)"
   fi
   measures+="narrow-sudo,"
-  _reconcile_policy_seal_if_needed "$_has_policy_key"
   _refresh_post_harden_baselines
   echo
   ok "Hardening complete."

@@ -225,12 +225,14 @@ def _parse_kernel_blocks(out: str) -> tuple[list[dict], list[dict]]:
 
 
 _AUDIT_KEY_RE = re.compile(r'\bkey="(proc_inject|shm_exec|tmp_exec|ld_preload|ssh_persist|cred_tamper|policy_tamper|collector_tamper|seclog_tamper)"')
-_AUDIT_EVENT_RE = re.compile(r"msg=audit\((\d+)\.\d+:(\d+)\):")
+_AUDIT_INTEGRITY_KEY_RE = re.compile(r'\bkey="integrity"')
+_AUDIT_EVENT_RE = re.compile(r"msg=audit\((\d+)\.(\d+):(\d+)\):")
 # Linux audit_string_contains_control() emits unquoted hex for any value
 # containing space (0x20), control chars, quotes, or non-ASCII bytes.
 _AUDIT_COMM_RE = re.compile(r'\bcomm=(?:"([^"]+)"|([0-9A-Fa-f]{2,}))(?=\s|$)')
 _AUDIT_EXE_RE = re.compile(r'\bexe=(?:"([^"]+)"|([0-9A-Fa-f]{2,}))(?=\s|$)')
 _AUDIT_PID_RE = re.compile(r"\bpid=(\d+)")
+_AUDIT_UID_RE = re.compile(r"\buid=(\d+)")
 _AUDIT_EUID_RE = re.compile(r"\beuid=(\d+)")
 _AUDIT_SYSCALL_RE = re.compile(r"\bsyscall=(\d+)")
 _AUDIT_PATH_NAME_RE = re.compile(r'\bname=(?:"([^"]+)"|([0-9A-Fa-f]{2,}))(?=\s|$)')
@@ -259,6 +261,30 @@ _SECLOG_ROTATE_BIN = "/usr/local/lib/dotfiles/dotfiles-seclog-rotate"
 _SECLOG_ALLOWED_PATH_RE = re.compile(
     r"^(?:/var/log/dotfiles/?|(?:/var/log/dotfiles/)?security\.log(?:\.[1-8])?)$"
 )
+_EBPF_RUNTIME_EXES = (
+    "/usr/local/lib/dotfiles/dotfiles-ebpf-guard",
+    "/usr/lib/systemd/systemd",
+    "/lib/systemd/systemd",
+)
+_EBPF_RUNTIME_PATH_RE = re.compile(
+    r"^(?:/run/dotfiles-ebpf/?|(?:/run/dotfiles-ebpf/)?events\.sock)$"
+)
+
+
+def _is_verified_ebpf_runtime_sock_event(ev: dict) -> bool:
+    """Strictly verify whether a `policy_tamper` audit event on `/run/dotfiles-ebpf`
+    came from the root-owned immutable `dotfiles-ebpf-guard` daemon or `systemd`
+    managing its own `RuntimeDirectory` socket. Never trusts `PROCTITLE` and never
+    exempts any path outside `/run/dotfiles-ebpf(/events.sock)`."""
+    if ev.get("key") != "policy_tamper" or ev.get("euid") != 0:
+        return False
+    exe = str(ev.get("exe") or "")
+    if exe not in _EBPF_RUNTIME_EXES:
+        return False
+    paths = ev.get("paths") or []
+    if not paths or not all(_EBPF_RUNTIME_PATH_RE.fullmatch(p) for p in paths):
+        return False
+    return _is_root_owned_immutable_path(exe)
 
 
 def _is_verified_seclog_helper_event(ev: dict) -> bool:
@@ -1089,6 +1115,17 @@ def _parse_audit_alerts(
     now_ts: float | None = None,
     verified_mount_devs: dict[str, list[int]] | None = None,
 ) -> list[dict]:
+    alerts, _ = _parse_audit_alerts_and_integrity(
+        text, now_ts=now_ts, verified_mount_devs=verified_mount_devs,
+    )
+    return alerts
+
+
+def _parse_audit_alerts_and_integrity(
+    text: str,
+    now_ts: float | None = None,
+    verified_mount_devs: dict[str, list[int]] | None = None,
+) -> tuple[list[dict], list[dict]]:
     now = now_ts if now_ts is not None else time.time()
     cutoff = now - 900.0
     vdevs: dict[str, tuple[int, int]] = {}
@@ -1107,17 +1144,21 @@ def _parse_audit_alerts(
         ts_int = int(mev.group(1))
         if ts_int < cutoff:
             continue
-        ev_id = (ts_int, mev.group(2))
+        ts_float = float(f"{mev.group(1)}.{mev.group(2)}")
+        ev_id = (ts_int, mev.group(3))
         ev = events.get(ev_id)
         if ev is None:
             ev = {
-                "ts": float(ts_int), "key": "", "comm": "", "exe": "",
-                "pid": 0, "paths": [], "path0_dev": None,
+                "ts": ts_float, "key": "", "is_integrity": False,
+                "comm": "", "exe": "", "pid": 0, "uid": None,
+                "paths": [], "path0_dev": None,
             }
             events[ev_id] = ev
         mk = _AUDIT_KEY_RE.search(ln)
         if mk and not ev["key"]:
             ev["key"] = mk.group(1)
+        elif _AUDIT_INTEGRITY_KEY_RE.search(ln):
+            ev["is_integrity"] = True
         mc = _AUDIT_COMM_RE.search(ln)
         if mc and not ev["comm"]:
             ev["comm"] = _decode_audit_field(mc, sanitize_ctrl=True)[:24]
@@ -1127,6 +1168,9 @@ def _parse_audit_alerts(
         mp = _AUDIT_PID_RE.search(ln)
         if mp and not ev["pid"]:
             ev["pid"] = int(mp.group(1))
+        mu = _AUDIT_UID_RE.search(ln)
+        if mu and ev.get("uid") is None:
+            ev["uid"] = int(mu.group(1))
         meu = _AUDIT_EUID_RE.search(ln)
         if meu and ev.get("euid") is None:
             ev["euid"] = int(meu.group(1))
@@ -1146,11 +1190,31 @@ def _parse_audit_alerts(
                     pass
 
     agg: dict[tuple[str, str], dict] = {}
+    integrity_out: list[dict] = []
     for ev in events.values():
         key = ev["key"]
+        if ev.get("is_integrity") and not key:
+            comm = ev["comm"] or (
+                "".join("?" if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in os.path.basename(ev["exe"]))[:24]
+                if ev["exe"] else "(unknown)"
+            )
+            for p_raw in ev["paths"]:
+                if not p_raw or p_raw == "(null)":
+                    continue
+                integrity_out.append({
+                    "path": p_raw,
+                    "comm": comm or "(unknown)",
+                    "exe": ev["exe"],
+                    "pid": ev["pid"],
+                    "uid": ev["uid"],
+                    "ts": ev["ts"],
+                })
+            continue
         if not key:
             continue
         if key == "seclog_tamper" and _is_verified_seclog_helper_event(ev):
+            continue
+        if key == "policy_tamper" and _is_verified_ebpf_runtime_sock_event(ev):
             continue
         # Only suppress tmp_exec under a verified AppImage mount when kernel
         # `type=PATH item=0 dev=MM:mm` matches the exact verified FUSE superblock
@@ -1172,21 +1236,26 @@ def _parse_audit_alerts(
             rec["last_ts"] = ev["ts"]
             if pid:
                 rec["pid"] = pid
-    return sorted(agg.values(), key=lambda r: r["last_ts"], reverse=True)[:15]
+    alerts_res = sorted(agg.values(), key=lambda r: r["last_ts"], reverse=True)[:15]
+    integrity_out.sort(key=lambda r: float(r.get("ts", 0.0)), reverse=True)
+    return alerts_res, integrity_out[:25]
 
 
-def _collect_audit_alerts(verified_mount_devs: dict[str, list[int]] | None = None) -> list[dict]:
+def _collect_audit_data(
+    verified_mount_devs: dict[str, list[int]] | None = None,
+) -> tuple[list[dict], list[dict]]:
     """Read audit.log incrementally using a root-owned (inode, offset) cursor
     under /run/dotfiles/audit.cursor (up to 4 MiB per poll) so a 256 KiB log
-    flood cannot evict real tamper/injection alerts between polls."""
+    flood cannot evict real tamper/injection/integrity alerts between polls."""
     p = Path("/var/log/audit/audit.log")
     if not p.is_file():
-        return []
+        return [], []
     cursor_path = Path("/run/dotfiles/audit.cursor")
     now = time.time()
     prev_ino = -1
     prev_off = 0
     saved_alerts: list[dict] = []
+    saved_integrity: list[dict] = []
     if os.geteuid() == 0 and cursor_path.is_file():
         try:
             st_c = cursor_path.lstat()
@@ -1198,8 +1267,12 @@ def _collect_audit_alerts(verified_mount_devs: dict[str, list[int]] | None = Non
                     a for a in (cd.get("alerts") or [])
                     if isinstance(a, dict) and (now - float(a.get("last_ts", 0))) <= 900.0
                 ]
+                saved_integrity = [
+                    ie for ie in (cd.get("integrity_events") or [])
+                    if isinstance(ie, dict) and (now - float(ie.get("ts", 0))) <= 900.0
+                ]
         except Exception:
-            prev_ino, prev_off, saved_alerts = -1, 0, []
+            prev_ino, prev_off, saved_alerts, saved_integrity = -1, 0, [], []
 
     try:
         st = p.stat()
@@ -1215,7 +1288,7 @@ def _collect_audit_alerts(verified_mount_devs: dict[str, list[int]] | None = Non
             chunk = fh.read(4 * 1024 * 1024)
             new_off = fh.tell()
         tail = chunk.decode("utf-8", errors="ignore")
-        fresh = _parse_audit_alerts(
+        fresh, fresh_int = _parse_audit_alerts_and_integrity(
             tail,
             now_ts=now,
             verified_mount_devs=verified_mount_devs if verified_mount_devs is not None else _verified_appimage_state()[2],
@@ -1232,19 +1305,37 @@ def _collect_audit_alerts(verified_mount_devs: dict[str, list[int]] | None = Non
                     cur["last_ts"] = a["last_ts"]
                     cur["pid"] = a.get("pid", cur.get("pid", 0))
         res = sorted(merged.values(), key=lambda r: float(r.get("last_ts", 0)), reverse=True)[:15]
+        # Keep latest integrity event per (path, pid, ts) deduplicated
+        seen_ie: set[tuple[str, int, float]] = set()
+        merged_ie: list[dict] = []
+        for ie in sorted(saved_integrity + fresh_int, key=lambda r: float(r.get("ts", 0.0)), reverse=True):
+            ik = (str(ie.get("path", "")), int(ie.get("pid", 0) or 0), round(float(ie.get("ts", 0.0)), 3))
+            if ik in seen_ie:
+                continue
+            seen_ie.add(ik)
+            merged_ie.append(ie)
+            if len(merged_ie) >= 25:
+                break
         if os.geteuid() == 0:
             try:
                 cursor_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 tmp = f"{cursor_path}.tmp.{os.getpid()}"
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as cf:
-                    json.dump({"inode": ino, "offset": new_off, "alerts": res}, cf)
+                    json.dump(
+                        {"inode": ino, "offset": new_off, "alerts": res, "integrity_events": merged_ie},
+                        cf,
+                    )
                 os.replace(tmp, cursor_path)
             except OSError:
                 pass
-        return res
+        return res, merged_ie
     except OSError:
-        return []
+        return [], []
+
+
+def _collect_audit_alerts(verified_mount_devs: dict[str, list[int]] | None = None) -> list[dict]:
+    return _collect_audit_data(verified_mount_devs)[0]
 
 
 def _extract_nft_block(nft_text: str, kind: str, name: str) -> str | None:
@@ -1695,6 +1786,7 @@ def main() -> int:
     ufw_blocks, pivot_blocks = _collect_ufw_and_pivot_blocks()
     egress_active, egress_tampered, egress_reason = _egress_guard_posture()
     appimage_mounts, appimage_daemons, appimage_mount_devs = _verified_appimage_state()
+    audit_alerts, integrity_events = _collect_audit_data(appimage_mount_devs)
     payload = {
         "privileged": os.geteuid() == 0,
         "ufw_active": _ufw_active(),
@@ -1705,7 +1797,8 @@ def main() -> int:
         "ufw_blocks": ufw_blocks,
         "pivot_blocks": pivot_blocks,
         "ssh_probes": _collect_ssh_probes(),
-        "audit_alerts": _collect_audit_alerts(appimage_mount_devs),
+        "audit_alerts": audit_alerts,
+        "integrity_events": integrity_events,
         "tampered_collectors": _verify_collector_hashes(),
         "allowlists": _collect_allowlists_ledger(),
         "ebpf": _probe_ebpf_guard(),
