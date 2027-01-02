@@ -3510,6 +3510,74 @@ def correlate_process_app(
     }
 
 
+def classify_exited_ebpf_proc(
+    ebpf_exe: str,
+    comm: str = "",
+    mounts: dict[str, str] | None = None,
+) -> tuple[dict | None, dict | None]:
+    """Classify a short-lived process observed by root `dotfiles-ebpf-guard`
+    whose PID already exited before the 5s `netstat.py` poll.
+
+    Uses the kernel/root-captured `ebpf_exe` (from SO_PEERCRED-protected socket)
+    with the exact same provenance verification as live PIDs: verified desktop
+    apps fold cleanly into their app drawer; unverified paths (`/tmp/Discord`,
+    `(deleted)`) return `status="unverified"` so they break out RED; CLI tools
+    (`python3`, `curl`) return `(None, None)` and never collapse."""
+    exe = (ebpf_exe or "").strip()
+    if not exe or exe == "?":
+        return None, None
+    exe_clean, was_del = strip_deleted(exe)
+    bname = os.path.basename(exe_clean).lower()
+    rname = ""
+    if not was_del:
+        try:
+            rname = os.path.basename(os.path.realpath(exe_clean)).lower()
+        except OSError:
+            rname = ""
+    prof = (
+        DESKTOP_APP_PROFILES.get(bname)
+        or DESKTOP_APP_PROFILES.get(bname.removesuffix(".appimage"))
+        or (DESKTOP_APP_PROFILES.get(rname) if rname else None)
+        or (DESKTOP_APP_PROFILES.get(rname.removesuffix(".appimage")) if rname else None)
+    )
+    if prof is None:
+        return None, None
+    m_map = mounts if mounts is not None else get_verified_appimage_mounts()
+    canon, cat, tcp_p, udp_p, udp_r, label = prof
+    backing = exe_clean
+    for mp, ap in m_map.items():
+        if exe_clean.startswith(mp + "/"):
+            backing = ap
+            break
+    is_sys = (not was_del) and is_verified_system_or_appimage_exe(exe_clean, m_map, pid=None)
+    is_ub = False if (is_sys or was_del) else is_verified_user_vendor_bundle_exe(exe_clean, pid=None)
+    if not (is_sys or is_ub):
+        app_info = {
+            "status": "unverified", "app": canon, "category": cat,
+            "exe": exe, "actual_exe": os.path.basename(exe_clean) or exe,
+            "profile_label": label, "tcp_ports": tcp_p,
+            "udp_ports": udp_p, "udp_ranges": udp_r,
+            "reason": f"unverified binary path ({exe})",
+        }
+        corr_info = {
+            "app": canon, "root_pid": None, "exe": exe,
+            "backing_exe": backing, "verified": False, "app_info": app_info,
+        }
+        return app_info, corr_info
+    app_info = {
+        "status": "verified", "provenance": "system" if is_sys else "user-bundle",
+        "app": canon, "category": cat, "exe": exe_clean,
+        "actual_exe": os.path.basename(exe_clean) or exe_clean,
+        "profile_label": label, "tcp_ports": tcp_p,
+        "udp_ports": udp_p, "udp_ranges": udp_r, "reason": None,
+    }
+    corr_info = {
+        "app": canon, "root_pid": None, "exe": exe_clean,
+        "backing_exe": backing, "verified": True, "app_info": app_info,
+    }
+    return app_info, corr_info
+
+
 def evaluate_app_conn(
     app_info: dict,
     proto: str,
@@ -3519,6 +3587,8 @@ def evaluate_app_conn(
     is_lan: bool,
     rip: str = "",
     local_policy: dict | None = None,
+    *,
+    from_ebpf: bool = False,
 ) -> tuple[bool, str | None, str | None]:
     """Evaluate one socket of a classified desktop app against its expected
     network envelope and known local/LAN egress rules.
@@ -3591,6 +3661,12 @@ def evaluate_app_conn(
 
     if pr == "UDP":
         if rp in udp_ports or any(lo <= rp <= hi for lo, hi in udp_ranges):
+            return True, None, None
+        # glibc getaddrinfo(host, service) RFC 6724 address sorting opens a
+        # zero-packet UDP connect() using the target TCP service port (e.g.
+        # Thunderbird IMAPS :993 or Spotify :4070). Accept ONLY for ephemeral
+        # zero-byte eBPF connect events whose port is in this app's tcp_ports.
+        if from_ebpf and rp in tcp_ports:
             return True, None, None
         return False, f"[PORT!:{rp}]", f"unexpected UDP destination :{rp} for {app} (expected {label})"
 

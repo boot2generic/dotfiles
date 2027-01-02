@@ -1662,6 +1662,17 @@ static void handle_ebpf_event(struct guard_state *st, const struct ebpf_event *e
     memcpy(raw_comm, ev->comm, 16);
     raw_comm[16] = '\0';
     sanitize_str(comm, sizeof(comm), raw_comm);
+    /* Resolve process leader comm (/proc/<tgid>/comm) so multi-threaded apps
+     * report their real app name (zen-bin, Discord, spotify) instead of worker
+     * thread names like ThreadPoolForeg / DNS Res~r #1042, unless the thread
+     * itself is impersonating a bracketed kernel thread like [kworker/0:1]. */
+    if (comm[0] != '[') {
+        char proc_comm[16];
+        if (read_proc_comm((pid_t)ev->pid, proc_comm) &&
+            proc_comm[0] != '\0' && strcmp(proc_comm, "?") != 0) {
+            snprintf(comm, sizeof(comm), "%s", proc_comm);
+        }
+    }
 
     char raw_exe[PATH_MAX];
     char exe[192];
@@ -1706,24 +1717,39 @@ static void handle_ebpf_event(struct guard_state *st, const struct ebpf_event *e
         if (!inet_ntop(fam, ev->dst, dst, sizeof(dst))) {
             snprintf(dst, sizeof(dst), "?");
         }
-        /* Skip loopback noise (127.0.0.0/8, ::1) unless blocked */
+        /* Skip zero-packet route probes (dport == 0) & loopback/unspecified noise unless blocked */
         if (!ev->blocked) {
-            if (fam == AF_INET && ev->dst[0] == 127) return;
+            uint16_t dp_chk = ntohs(ev->dport);
+            if (dp_chk == 0) return;
+            if (fam == AF_INET) {
+                if (ev->dst[0] == 127) return;
+                if (ev->dst[0] == 0 && ev->dst[1] == 0 && ev->dst[2] == 0 && ev->dst[3] == 0) return;
+            }
             if (fam == AF_INET6) {
+                bool all_zero = true;
                 bool lo = true;
-                for (int i = 0; i < 15; ++i) if (ev->dst[i] != 0) lo = false;
+                for (int i = 0; i < 15; ++i) {
+                    if (ev->dst[i] != 0) { all_zero = false; lo = false; }
+                }
+                if (all_zero && ev->dst[15] == 0) return;
                 if (lo && ev->dst[15] == 1) return;
+                /* IPv4-mapped loopback ::ffff:127.0.0.0/8 or ::ffff:0.0.0.0 */
+                bool v4_mapped = true;
+                for (int i = 0; i < 10; ++i) if (ev->dst[i] != 0) v4_mapped = false;
+                if (v4_mapped && ev->dst[10] == 0xff && ev->dst[11] == 0xff) {
+                    if (ev->dst[12] == 127) return;
+                    if (ev->dst[12] == 0 && ev->dst[13] == 0 && ev->dst[14] == 0 && ev->dst[15] == 0) return;
+                }
             }
             /* Deduplicate chatty per-datagram UDP sendmsg flows within 5s */
             if ((ev->kind == EV_KIND_SENDMSG4 || ev->kind == EV_KIND_SENDMSG6) &&
                 st->recent_conns_count > 0) {
                 size_t scan = st->recent_conns_count < 16 ? st->recent_conns_count : 16;
-                uint16_t dp = ntohs(ev->dport);
                 for (size_t i = 0; i < scan; ++i) {
                     size_t idx = (st->recent_conns_head + MAX_RECENT_CONNS - 1 - i) % MAX_RECENT_CONNS;
                     struct conn_rec *prev = &st->recent_conns[idx];
                     if ((now - prev->ts) <= 5 && prev->pid == ev->pid &&
-                        prev->dport == dp && prev->proto == IPPROTO_UDP &&
+                        prev->dport == dp_chk && prev->proto == IPPROTO_UDP &&
                         strcmp(prev->dst, dst) == 0) {
                         prev->ts = now;
                         return;
@@ -2286,6 +2312,34 @@ static int run_selftest(void) {
         is_suspicious_exec_path("/usr/bin/ls")) {
         fprintf(stderr, "FAIL: suspicious exec path classifier mismatch\n");
         return 1;
+    }
+
+    /* 2a-ter. Verify zero-packet UDP dport=0 route probes are dropped when unblocked
+     * while blocked Tier-1 C2 dport=0 probes are still recorded in recent_blocks. */
+    {
+        struct guard_state st_ev;
+        memset(&st_ev, 0, sizeof(st_ev));
+        struct ebpf_event ev_probe;
+        memset(&ev_probe, 0, sizeof(ev_probe));
+        ev_probe.kind = EV_KIND_CONNECT4;
+        ev_probe.proto = IPPROTO_UDP;
+        ev_probe.pid = (uint32_t)getpid();
+        ev_probe.uid = (uint32_t)geteuid();
+        ev_probe.dport = htons(0);
+        ev_probe.blocked = 0;
+        inet_pton(AF_INET, "35.186.224.9", ev_probe.dst);
+        snprintf(ev_probe.comm, sizeof(ev_probe.comm), "ThreadPoolForeg");
+        handle_ebpf_event(&st_ev, &ev_probe);
+        if (st_ev.recent_conns_count != 0 || st_ev.blocked_total != 0) {
+            fprintf(stderr, "FAIL: unblocked UDP dport=0 route probe leaked into recent_conns\n");
+            return 1;
+        }
+        ev_probe.blocked = 1;
+        handle_ebpf_event(&st_ev, &ev_probe);
+        if (st_ev.recent_blocks_count != 1 || st_ev.blocked_total != 1) {
+            fprintf(stderr, "FAIL: blocked Tier-1 C2 dport=0 probe was dropped\n");
+            return 1;
+        }
     }
 
     /* 2b. Verify integer-tag index.json parser loads Tier-1 exact + CIDR and skips Tier-2/3 */

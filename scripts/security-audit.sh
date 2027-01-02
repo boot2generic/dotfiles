@@ -950,6 +950,10 @@ def gate_privilege_boundaries() -> None:
         findings.append("net-defense-probe missing _is_verified_ebpf_runtime_sock_event strict filter")
     if ti_py.is_file() and "_has_https_egress_connectivity" not in ti_py.read_text(encoding="utf-8", errors="ignore"):
         findings.append("threat_intel.py missing _has_https_egress_connectivity fast offline preflight")
+    if "classify_exited_ebpf_proc" not in pf_txt:
+        findings.append("proc_forensics.py missing classify_exited_ebpf_proc for exited short-lived eBPF threads")
+    if "dp_chk == 0" not in (repo / "config/system/usr/local/lib/dotfiles/dotfiles-ebpf-guard.c").read_text(encoding="utf-8", errors="ignore"):
+        findings.append("dotfiles-ebpf-guard.c missing zero-packet dport==0 route-probe filter")
     if gen_os:
         cfg_env = gen_os / "iso/config.env"
         mkk2 = gen_os / "iso/make-kali-key.sh"

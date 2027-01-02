@@ -264,6 +264,75 @@ class TestPurpleTeamFindings(unittest.TestCase):
             m_fetch.assert_not_called()
             self.assertLess(elapsed, 2.0, "offline preflight must exit immediately without hanging")
 
+    def test_ebpf_filters_udp_port0_route_probes_and_resolves_worker_thread_names(self) -> None:
+        now = time.time()
+        pol = {
+            "gateways": frozenset({ipaddress.ip_address("192.168.1.1")}),
+            "dns": frozenset({ipaddress.ip_address("192.168.1.1")}),
+            "onlink_nets": (ipaddress.ip_network("192.168.1.0/24"),),
+            "vm_bridge_nets": (),
+            "trusted_nets": (),
+        }
+        fake_ebpf = {
+            "active": True,
+            "enforce": True,
+            "hooks_attached": 5,
+            "recent_blocked": [
+                # Even dport=0 MUST still break out RED if kernel eBPF blocked a Tier-1 C2 IP!
+                {
+                    "ts": now - 1, "pid": 777777, "uid": 1000,
+                    "dst": "198.51.100.254", "dport": 0, "proto": "udp",
+                    "comm": "python3", "exe": "/usr/bin/python3.13",
+                },
+            ],
+            "recent_connects": [
+                # Real-world glibc getaddrinfo() RFC 6724 zero-packet UDP :0 probes from desktop apps
+                {"ts": now - 1, "pid": 999991, "uid": 1000, "dst": "35.186.224.9", "dport": 0, "proto": "udp", "comm": "ThreadPoolForeg", "exe": str(Path.home() / ".local/share/spotify-launcher/install/usr/share/spotify/spotify")},
+                {"ts": now - 1, "pid": 999991, "uid": 1000, "dst": "2600:1901:1:365::", "dport": 0, "proto": "udp", "comm": "ThreadPoolForeg", "exe": str(Path.home() / ".local/share/spotify-launcher/install/usr/share/spotify/spotify")},
+                {"ts": now - 1, "pid": 999992, "uid": 1000, "dst": "44.240.1.1", "dport": 0, "proto": "udp", "comm": "DNS Res~r #1042", "exe": "/tmp/.mount_zenABC/zen-bin"},
+                {"ts": now - 1, "pid": 999993, "uid": 1000, "dst": "162.159.138.232", "dport": 0, "proto": "udp", "comm": "updater-client-", "exe": str(Path.home() / ".config/discord/app-1.0.175/Discord")},
+                # Exited short-lived Zen thread doing real TCP :443 -> must fold into zen
+                {"ts": now - 1, "pid": 999994, "uid": 1000, "dst": "104.18.10.99", "dport": 443, "proto": "tcp", "comm": "DNS Res~r #1042", "exe": "/tmp/.mount_zenABC/zen-bin"},
+                # Exited Thunderbird glibc RFC 6724 UDP :993 probe for IMAPS -> must fold into thunderbird
+                {"ts": now - 1, "pid": 999995, "uid": 1000, "dst": "142.251.111.108", "dport": 993, "proto": "udp", "comm": "DNS Res~r #1042", "exe": "/usr/lib/thunderbird/thunderbird"},
+                # Exited masquerading /tmp/Discord -> MUST break out RED [UNVERIFIED!]
+                {"ts": now - 1, "pid": 999996, "uid": 1000, "dst": "162.159.133.234", "dport": 443, "proto": "tcp", "comm": "ThreadPoolForeg", "exe": "/tmp/Discord"},
+            ],
+        }
+        with tempfile.TemporaryDirectory(prefix="df-ebpf-ephm-") as td:
+            with mock.patch.object(netstat, "parse_ss", return_value=[]), \
+                 mock.patch.object(netstat, "_listening_ports", return_value=set()), \
+                 mock.patch.object(pf, "get_verified_appimage_mounts", return_value={"/tmp/.mount_zenABC": "/usr/local/bin/zen-browser.AppImage"}), \
+                 mock.patch.object(pf, "get_local_network_policy", return_value=pol), \
+                 mock.patch.object(pf, "is_root_owned_immutable_bin", side_effect=lambda p: p == "/usr/lib/thunderbird/thunderbird"), \
+                 mock.patch.object(os.path, "realpath", side_effect=lambda p: p), \
+                 mock.patch.object(pf, "describe_pid", return_value={}), \
+                 mock.patch.object(ebpf_client, "get_status", return_value=fake_ebpf), \
+                 mock.patch.dict(os.environ, {"DOTFILES_PERSIST_DIR": td}):
+                d1 = netstat.collect(state_dir=td, mode="workstation")
+                # Tick 2 after ephemeral events age out -> no :0 or folded apps in recent_closed
+                with mock.patch.object(ebpf_client, "get_status", return_value={"active": True, "recent_blocked": [], "recent_connects": []}):
+                    d2 = netstat.collect(state_dir=td, mode="workstation")
+
+        # Tick 1: ONLY the blocked Tier-1 C2 and /tmp/Discord masquerade break out!
+        row_procs = [r["proc"] for r in d1["rows"]]
+        self.assertEqual(len(d1["rows"]), 2, f"unexpected rows: {d1['rows']}")
+        self.assertTrue(any("[BLOCKED:eBPF!]" in p for p in row_procs))
+        self.assertTrue(any("[UNVERIFIED!]" in p for p in row_procs))
+        self.assertFalse(any("ThreadPoolForeg" in p or "DNS Res" in p or "updater-client" in p for p in row_procs))
+        self.assertFalse(any(str(r.get("full_remote", "")).endswith(":0") and "[BLOCKED:eBPF!]" not in r["proc"] for r in d1["rows"]))
+
+        # Exited verified Zen :443 and Thunderbird :993 folded cleanly into their apps
+        coll = {c["proc"]: c["count"] for c in d1["collapsed"]}
+        self.assertEqual(coll.get("zen"), 1)
+        self.assertEqual(coll.get("thunderbird"), 1)
+
+        # Tick 2: zero :0 or raw worker thread names in recent_closed
+        for rc in d2["recent_closed"]:
+            self.assertNotIn("ThreadPoolForeg", rc["proc"])
+            self.assertNotIn("DNS Res", rc["proc"])
+            self.assertNotIn("updater-client", rc["proc"])
+
     def test_generic_os_kali_keyring_uses_armored_url_and_dearmor(self) -> None:
         # Locate Generic-OS sibling or parent when present
         candidates = [REPO_ROOT.parent / "Generic-OS" / "iso", REPO_ROOT.parent / "iso"]
@@ -347,6 +416,21 @@ class TestPlasmaDesktopUsability(unittest.TestCase):
             _c("UDP", "55101", "162.254.193.47", "27015", "steam", "5001"),
         ]
 
+        now = time.time()
+        live_ebpf_noise = {
+            "active": True,
+            "enforce": True,
+            "hooks_attached": 5,
+            "recent_blocked": [],
+            "recent_connects": [
+                # Live glibc getaddrinfo() UDP :0 route probes + ::ffff: dual-stack dup of live ss socket
+                {"ts": now - 1, "pid": 3001, "uid": 1000, "dst": "35.186.224.9", "dport": 0, "proto": "udp", "comm": "ThreadPoolForeg", "exe": sp_i["exe"]},
+                {"ts": now - 1, "pid": 3001, "uid": 1000, "dst": "2600:1901:1:365::", "dport": 0, "proto": "udp", "comm": "ThreadPoolForeg", "exe": sp_i["exe"]},
+                {"ts": now - 1, "pid": 1001, "uid": 1000, "dst": "44.240.1.1", "dport": 0, "proto": "udp", "comm": "DNS Res~r #1042", "exe": zen_i["exe"]},
+                {"ts": now - 1, "pid": 2001, "uid": 1000, "dst": "::ffff:162.159.133.234", "dport": 443, "proto": "tcp", "comm": "ThreadPoolForeg", "exe": disc_i["exe"]},
+            ],
+        }
+
         with tempfile.TemporaryDirectory(prefix="df-usability-") as td:
             with mock.patch.object(netstat, "parse_ss", side_effect=[tcp_conns, udp_conns, []]), \
                  mock.patch.object(netstat, "_listening_ports", return_value=set()), \
@@ -355,7 +439,7 @@ class TestPlasmaDesktopUsability(unittest.TestCase):
                  mock.patch.object(pf, "verify_process_identity", return_value={"ok": True}), \
                  mock.patch.object(pf, "correlate_process_app", side_effect=lambda pid, *a, **kw: corr_map.get(str(pid))), \
                  mock.patch.object(pf, "describe_pid", return_value={}), \
-                 mock.patch.object(ebpf_client, "get_status", return_value={}), \
+                 mock.patch.object(ebpf_client, "get_status", return_value=live_ebpf_noise), \
                  mock.patch.dict(os.environ, {"DOTFILES_PERSIST_DIR": td}):
                 ns_data = netstat.collect(state_dir=td, mode="workstation")
 

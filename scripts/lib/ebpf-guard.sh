@@ -87,7 +87,7 @@ unharden_ebpf_guard() {
 
 ebpf_guard_status() {
   echo "=== DOTFILES FIRST-PARTY eBPF GUARD ==="
-  if [[ -x "$EBPF_GUARD_DST" ]]; then
+  if [[ -x "$EBPF_GUARD_DST" || -f "$EBPF_GUARD_DST" ]] || sudo -n test -f "$EBPF_GUARD_DST" 2>/dev/null; then
     echo "  binary:  $EBPF_GUARD_DST (installed)"
   else
     echo "  binary:  not installed (run \`./local_setup.sh harden\`)"

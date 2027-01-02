@@ -480,14 +480,17 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         _ebpf = None
     ebpf_data = _ebpf.get_status(state_dir) if _ebpf else {}
     if isinstance(ebpf_data, dict):
-        seen_live_endpoints = {(c.get("rip"), str(c.get("rport"))) for c in conns}
+        seen_live_endpoints = {
+            (re.sub(r"^::ffff:", "", str(c.get("rip") or "")).lower(), str(c.get("rport")))
+            for c in conns
+        }
         for blk in (ebpf_data.get("recent_blocked") or [])[:12]:
             if not isinstance(blk, dict):
                 continue
             bts = float(blk.get("ts", 0) or 0)
             if (now - bts) > 120:
                 continue
-            dst_ip = str(blk.get("dst") or "?")
+            dst_ip = re.sub(r"^::ffff:", "", str(blk.get("dst") or "?"))
             dport_s = str(int(blk.get("dport", 0) or 0))
             bproto = str(blk.get("proto") or "tcp").upper()[:3]
             bcomm = str(blk.get("comm") or "?")[:40]
@@ -498,6 +501,7 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
                 "raddr": short_addr(frem), "full_remote": frem,
                 "local": "eBPF", "rip": dst_ip, "rport": dport_s,
                 "proc": f"[BLOCKED:eBPF!]{bcomm}", "pid": bpid or None,
+                "ebpf_exe": str(blk.get("exe") or ""),
                 "sent": 0, "recv": 0, "key": f"ebpf-blk:{bproto}:{frem}:{bpid}:{int(bts)}",
                 "age": max(0.0, now - bts), "is_new": True, "is_long": False,
                 "is_public": not is_private(dst_ip), "is_lan": _is_lan_peer(dst_ip),
@@ -513,23 +517,46 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             ets = float(ec.get("ts", 0) or 0)
             if (now - ets) > 10:
                 continue
-            dst_ip = str(ec.get("dst") or "")
+            dst_ip = re.sub(r"^::ffff:", "", str(ec.get("dst") or ""))
             if not dst_ip or is_private(dst_ip):
                 continue
-            dport_s = str(int(ec.get("dport", 0) or 0))
+            dport_i = int(ec.get("dport", 0) or 0)
+            # Zero-packet glibc getaddrinfo() RFC 6724 route probes and AF_UNSPEC
+            # socket disconnects use dport == 0 and transmit zero wire packets.
+            if dport_i <= 0:
+                continue
+            dport_s = str(dport_i)
             eproto = str(ec.get("proto") or "tcp").upper()[:3]
             ecomm = str(ec.get("comm") or "?")[:40]
-            if (dst_ip, dport_s) in seen_live_endpoints:
+            eexe = str(ec.get("exe") or "")
+            epid = str(ec.get("pid") or "") or None
+            if (dst_ip.lower(), dport_s) in seen_live_endpoints:
                 continue
-            seen_live_endpoints.add((dst_ip, dport_s))
+            seen_live_endpoints.add((dst_ip.lower(), dport_s))
+            proc_name = ecomm
+            if epid and not ecomm.startswith("["):
+                try:
+                    lead_comm = open(f"/proc/{int(epid)}/comm", encoding="utf-8", errors="replace").read().strip()[:40]
+                    if lead_comm:
+                        proc_name = lead_comm
+                except (OSError, ValueError):
+                    if eexe and eexe != "?":
+                        base_ex = os.path.basename(eexe[:-10] if eexe.endswith(" (deleted)") else eexe)
+                        if base_ex:
+                            proc_name = base_ex[:40]
+            elif (not epid) and eexe and eexe != "?" and not ecomm.startswith("["):
+                base_ex = os.path.basename(eexe[:-10] if eexe.endswith(" (deleted)") else eexe)
+                if base_ex:
+                    proc_name = base_ex[:40]
             frem = f"[{dst_ip}]:{dport_s}" if ":" in dst_ip else f"{dst_ip}:{dport_s}"
             conns.append({
                 "proto": eproto, "dir": "→ OUT", "lport": "ephm",
                 "raddr": short_addr(frem), "full_remote": frem,
                 "local": "eBPF", "rip": dst_ip, "rport": dport_s,
-                "proc": ecomm, "pid": str(ec.get("pid") or "") or None,
+                "proc": proc_name, "pid": epid,
+                "ebpf_exe": eexe, "ebpf_thread_comm": ecomm,
                 "_from_ebpf": True,
-                "sent": 0, "recv": 0, "key": f"ebpf-con:{eproto}:{frem}:{ecomm}",
+                "sent": 0, "recv": 0, "key": f"ebpf-con:{eproto}:{frem}:{proc_name}",
             })
 
     # Load previous snapshot.  Schema:
@@ -640,24 +667,36 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
         in_envelope = False
         anom_badge = None
         anom_reason = None
-        if telemetry_mode == "workstation" and pid_s and _pf:
-            ck = (str(pid_s), proc_base)
-            if ck not in corr_cache:
-                corr_cache[ck] = (
-                    _pf.correlate_process_app(pid_s, proc_base, mounts)
-                    if hasattr(_pf, "correlate_process_app") else None
-                )
-            corr_info = corr_cache[ck]
-            if corr_info and corr_info.get("app_info") is not None:
-                app_info = corr_info["app_info"]
-            else:
-                if ck not in app_cache:
-                    app_cache[ck] = _pf.classify_desktop_app_pid(pid_s, proc_base, mounts)
-                app_info = app_cache[ck]
+        if telemetry_mode == "workstation" and _pf:
+            if pid_s:
+                ck = (str(pid_s), proc_base)
+                if ck not in corr_cache:
+                    corr_cache[ck] = (
+                        _pf.correlate_process_app(pid_s, proc_base, mounts)
+                        if hasattr(_pf, "correlate_process_app") else None
+                    )
+                corr_info = corr_cache[ck]
+                if corr_info and corr_info.get("app_info") is not None:
+                    app_info = corr_info["app_info"]
+                else:
+                    if ck not in app_cache:
+                        app_cache[ck] = _pf.classify_desktop_app_pid(pid_s, proc_base, mounts)
+                    app_info = app_cache[ck]
+            # Short-lived eBPF helper whose PID already exited before this 5s poll:
+            # classify using root-captured `ebpf_exe` (same provenance rules).
+            if (
+                c.get("_from_ebpf")
+                and app_info is None
+                and corr_info is None
+                and c.get("ebpf_exe")
+                and (not pid_s or not os.path.exists(f"/proc/{pid_s}"))
+                and hasattr(_pf, "classify_exited_ebpf_proc")
+            ):
+                app_info, corr_info = _pf.classify_exited_ebpf_proc(c["ebpf_exe"], proc_base, mounts)
             if app_info is not None:
                 in_envelope, anom_badge, anom_reason = _pf.evaluate_app_conn(
                     app_info, c["proto"], c["dir"], c["rport"], c["is_public"], c["is_lan"],
-                    rip=c["rip"], local_policy=local_policy,
+                    rip=c["rip"], local_policy=local_policy, from_ebpf=bool(c.get("_from_ebpf")),
                 )
         c["app_info"] = app_info
         c["corr_info"] = corr_info
@@ -682,6 +721,8 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             if (app_info and app_info.get("status") == "verified" and app_info.get("category") == "browser" and id_spoof is None)
             else None
         )
+        if app_group and c.get("_from_ebpf") and not c.get("_ebpf_blocked"):
+            c["proc"] = app_group
         c["app_group"] = app_group
         c["app_group_key"] = (app_group, stable_exe) if app_group else None
         _corr_app_low = str(corr_info["app"]).lower() if corr_info else ""
@@ -1246,6 +1287,10 @@ def collect(state_dir: str | None = None, mode: str | None = None) -> dict:
             ]
             if ep_tag:
                 extra_l.append(f"org:     {ep_tag} (passive CIDR/hosts, 0 packets)")
+            if c.get("ebpf_thread_comm") and c["ebpf_thread_comm"] != c["proc"]:
+                extra_l.append(f"thread:  {c['ebpf_thread_comm']}")
+            if c.get("ebpf_exe") and c["ebpf_exe"] != "?":
+                extra_l.append(f"ebpf_exe:{c['ebpf_exe']}")
             if c.get("ti_hit"):
                 th = c["ti_hit"]
                 extra_l.append(f"threat:  {th['badge']} {th['desc']} (matched {th['matched']})")
